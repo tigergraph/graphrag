@@ -267,6 +267,18 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
           param_descriptions: changedParams,
         }),
       });
+      if (data.status === "installing") {
+        // A new query installs in the background; wait for the outcome.
+        setMessage("Installing the query. This can take a few minutes…");
+        const deadline = Date.now() + 35 * 60 * 1000;
+        let state: any = { status: "installing" };
+        while (state.status === "installing" && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 3000));
+          state = await call(`/ui/${graph}/query_descriptions/${encodeURIComponent(n)}/install`);
+        }
+        if (state.status === "failed") throw new Error(state.error || "The query was not installed.");
+        if (state.status !== "done") throw new Error("The query is still installing. Open it again later.");
+      }
       if (data.created) {
         setNewMode(false);
         setInstalledNames(null);
@@ -515,8 +527,7 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                   </div>
                   {matching.length === 0 && (
                     <div className="text-xs text-gray-500 dark:text-gray-400">
-                      None. Write a tool description on the Describe tab, or in TigerGraph in the
-                      format the README describes.
+                      None. Write a tool description on the Describe tab.
                     </div>
                   )}
                   {matching.map((m) => (

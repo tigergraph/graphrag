@@ -80,6 +80,9 @@ def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
     # Customizable system prompt (fixed rules + user "Additional Instructions");
     # the default lives in base_llm.
     system_prompt = llm.agentic_agent_prompt
+    from tools.gsql_query_tools import REACT_RULES, has_registered_tools
+    if has_registered_tools(ctx):
+        system_prompt += REACT_RULES
     # The terminal turn returns a structured {generated_answer, citation}
     # object, so the trace records the selected citations and the chat gets a
     # clean answer. Inject the output contract + format instructions here; the
