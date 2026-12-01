@@ -20,11 +20,22 @@ nothing is written to the graph. One index is kept in memory per graph and
 saved with the graph's data (``configs/graph_data/<graph>/``), so a
 restart loads it instead of building it again.
 
+Words are stemmed by the language of their script. Latin-script words are
+stemmed by the language most of the documents' Latin-script text is written
+in, detected when the index is built (``keyword_language`` sets it instead). The index also keeps the abbreviation
+pairs the documents define ("Return on Equity (ROE)") and the initials of
+the capitalized names in the text ("Martin Luther King"). A query word that
+no chunk contains is searched as the closest indexed word. An abbreviation
+also searches its long form (and the other way round), and a query word in
+capitals ("MLK") also searches the names with those initials, with a lower
+weight.
+
 An index is built by ``build_keyword_index`` or on first use, and checked
 again at most every ``_RECHECK_SECONDS``: when the graph's chunk count
-changed, it is built again. A saved index is used only when its tokenizer
-version and chunk count match. ``invalidate_keyword_index`` drops the index
-and its file after a rebuild.
+changed, it is built again. A saved index is used only when its
+tokenizer, chunk count and, when the graph sets ``keyword_language``,
+language match.
+``invalidate_keyword_index`` drops the index and its file after a rebuild.
 """
 
 from __future__ import annotations
@@ -40,9 +51,19 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 
+import regex
+
 from common.config import get_graphrag_config
 from common.utils.chunk_context import HEADING_PATH_ATTR
-from common.utils.keyword_tokens import TOKENIZER_VERSION, tokenize
+from common.utils.keyword_text import find_abbreviations, find_name_initials
+from common.utils import keyword_tokens
+from common.utils.keyword_tokens import (
+    DEFAULT_LANGUAGE,
+    Analyzer,
+    detect_language,
+    is_word,
+    stem_languages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +74,12 @@ _INDEX_FILE = "keyword_index.json.gz"
 _INDEX_CONTENT = "path+text"
 K1 = 1.2
 B = 0.75
+# Weight of a term added from an abbreviation pair, against 1 for a query term.
+EXPANSION_WEIGHT = 0.5
+# Long forms kept for each abbreviation: the most frequent ones.
+_MAX_LONG_FORMS = 2
+# Names kept for the same initials: the most frequent ones.
+_MAX_NAMES = 3
 
 
 @dataclass
@@ -61,6 +88,15 @@ class BM25Index:
     lengths: list[int] = field(default_factory=list)
     postings: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     avg_length: float = 0.0
+    # Abbreviation term -> the term lists of its long forms, from the text.
+    abbreviations: dict[str, list[list[str]]] = field(default_factory=dict)
+    # Initials term -> the term lists of the names they stand for: "mlk" for
+    # "Martin Luther King". Used only for a query word written in capitals.
+    initials: dict[str, list[list[str]]] = field(default_factory=dict)
+    # The analyzer version the index was built with.
+    version: str = ""
+    _long_forms: dict | None = field(default=None, repr=False, compare=False)
+    _vocab: dict | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def build(cls, docs: list[tuple[str, list[str]]]) -> "BM25Index":
@@ -77,18 +113,23 @@ class BM25Index:
     def __len__(self) -> int:
         return len(self.ids)
 
-    def search(self, tokens: list[str], top_k: int) -> list[tuple[str, float]]:
-        """``(chunk_id, score)`` of the ``top_k`` best chunks for ``tokens``."""
+    def search(self, tokens: list[str], top_k: int,
+               extra: dict[str, float] | None = None) -> list[tuple[str, float]]:
+        """``(chunk_id, score)`` of the ``top_k`` best chunks for ``tokens``,
+        and for the ``extra`` terms with their weights."""
         n = len(self.ids)
         if not n or top_k <= 0:
             return []
+        weights = dict.fromkeys(tokens, 1.0)
+        for term, w in (extra or {}).items():
+            weights.setdefault(term, w)
         scores: dict[int, float] = {}
-        for term in dict.fromkeys(tokens):
+        for term, weight in weights.items():
             posting = self.postings.get(term)
             if not posting:
                 continue
             df = len(posting)
-            idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+            idf = weight * math.log(1 + (n - df + 0.5) / (df + 0.5))
             for pos, tf in posting:
                 norm = K1 * (1 - B + B * self.lengths[pos] / self.avg_length)
                 scores[pos] = scores.get(pos, 0.0) + idf * tf * (K1 + 1) / (tf + norm)
@@ -100,19 +141,30 @@ class BM25Index:
         df = len(self.postings.get(term) or ())
         return math.log(1 + (n - df + 0.5) / (df + 0.5))
 
-    def match(self, tokens: list[str], top_k: int) -> KeywordMatch:
-        """``search`` with the term coverage of its results."""
-        chunks = self.search(tokens, top_k)
+    def _holders(self, term: str) -> set[int]:
+        return {p for p, _ in self.postings.get(term) or ()}
+
+    def match(self, tokens: list[str], top_k: int, extra: dict[str, float] | None = None,
+              forms: dict[str, list[list[str]]] | None = None) -> KeywordMatch:
+        """``search`` with the term coverage of its results. Coverage counts
+        the query terms only, not the ``extra`` terms. A chunk that holds all
+        the terms of one of a query term's ``forms`` (the long form of an
+        abbreviation) counts as holding that query term."""
+        chunks = self.search(tokens, top_k, extra)
         terms = list(dict.fromkeys(tokens))
         out = KeywordMatch(chunks=chunks, query_terms=len(terms))
-        out.absent_terms = [t for t in terms if not self.postings.get(t)]
+        holders = {t: self._holders(t) for t in terms}
+        for t, alternatives in (forms or {}).items():
+            if t in holders:
+                for form in alternatives:
+                    holders[t] |= set.intersection(*(self._holders(x) for x in form))
+        out.absent_terms = [t for t in terms if not holders[t]]
         if not terms or not chunks:
             out.missing_terms = terms
             return out
         weight = {t: self._idf(t) for t in terms}
         total = sum(weight.values()) or 1.0
         positions = {cid: pos for pos, cid in enumerate(self.ids)}
-        holders = {t: {p for p, _ in self.postings.get(t) or ()} for t in terms}
         found = {cid: {t for t in terms if positions[cid] in holders[t]} for cid, _ in chunks}
         best = found[chunks[0][0]]
         union = set().union(*found.values())
@@ -122,6 +174,67 @@ class BM25Index:
         out.missing_terms = sorted((t for t in terms if t not in union),
                                    key=lambda t: -weight[t])
         return out
+
+    def forms_of(self, term: str, capitals: frozenset = frozenset()) -> list[list[str]]:
+        """The long forms of ``term`` as an abbreviation the documents define;
+        for a term in ``capitals`` (written in capitals in the query) that no
+        pair defines, the names with those initials."""
+        forms = self.abbreviations.get(term)
+        if not forms and term in capitals:
+            forms = self.initials.get(term)
+        return list(forms or ())
+
+    def expansions(self, terms: list[str], capitals: frozenset = frozenset()) -> dict[str, float]:
+        """Terms to add with a lower weight: the long forms of an
+        abbreviation (see ``forms_of``), and the abbreviation of a long form."""
+        present = set(terms)
+        extra: dict[str, float] = {}
+        for term in present:
+            for form in self.forms_of(term, capitals):
+                for t in form:
+                    if t not in present:
+                        extra[t] = EXPANSION_WEIGHT
+        if not self.abbreviations:
+            return extra
+        if self._long_forms is None:
+            by_first: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+            for abbr, forms in self.abbreviations.items():
+                for form in forms:
+                    by_first.setdefault(form[0], []).append((tuple(form), abbr))
+            self._long_forms = by_first
+        for i, term in enumerate(terms):
+            for form, abbr in self._long_forms.get(term, ()):
+                if tuple(terms[i:i + len(form)]) == form and abbr not in present:
+                    extra[abbr] = EXPANSION_WEIGHT
+        return extra
+
+    def correction(self, term: str) -> str | None:
+        """The indexed word closest to ``term`` (edit distance 1, or 2 for
+        words of 8 letters or more), the most frequent one on a tie. Only for
+        whole words of 4 letters or more without digits."""
+        if (len(term) < 4 or not is_word(term) or any(c.isdigit() for c in term)
+                or term in self.postings):
+            return None
+        if self._vocab is None:
+            by_len: dict[int, list[str]] = {}
+            for t in self.postings:
+                if len(t) >= 3 and is_word(t) and not any(c.isdigit() for c in t):
+                    by_len.setdefault(len(t), []).append(t)
+            self._vocab = by_len
+        from rapidfuzz import process
+        from rapidfuzz.distance import Levenshtein
+        max_dist = 1 if len(term) < 8 else 2
+        best = None
+        for length in range(len(term) - max_dist, len(term) + max_dist + 1):
+            choices = self._vocab.get(length)
+            if not choices:
+                continue
+            for cand, dist, _ in process.extract(term, choices, scorer=Levenshtein.distance,
+                                                 score_cutoff=max_dist, limit=5):
+                key = (dist, -len(self.postings[cand]))
+                if best is None or key < best[0]:
+                    best = (key, cand)
+        return best[1] if best else None
 
 
 @dataclass
@@ -144,6 +257,8 @@ class KeywordMatch:
     # Query words that no chunk of the graph contains.
     absent_terms: list[str] = field(default_factory=list)
     query_terms: int = 0
+    # (query word, indexed word searched instead) for misspelled words.
+    corrections: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def strength(self) -> str:
@@ -190,7 +305,7 @@ def _index_path(graphname: str) -> str:
 def _save(graphname: str, entry: _Entry) -> None:
     path = _index_path(graphname)
     data = {
-        "tokenizer": TOKENIZER_VERSION,
+        "tokenizer": entry.index.version,
         "content": _INDEX_CONTENT,
         "chunk_count": entry.chunk_count,
         "built_at": entry.built_at,
@@ -198,6 +313,8 @@ def _save(graphname: str, entry: _Entry) -> None:
         "ids": entry.index.ids,
         "lengths": entry.index.lengths,
         "postings": entry.index.postings,
+        "abbreviations": entry.index.abbreviations,
+        "initials": entry.index.initials,
     }
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -210,7 +327,7 @@ def _save(graphname: str, entry: _Entry) -> None:
 
 
 def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
-    """The saved index, if it matches the tokenizer and the chunk count."""
+    """The saved index, if it matches the analyzer and the chunk count."""
     path = _index_path(graphname)
     if not os.path.exists(path):
         return None
@@ -220,8 +337,8 @@ def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
     except (OSError, ValueError) as e:
         logger.warning(f"saved keyword index for {graphname} unreadable: {e}")
         return None
-    if (data.get("tokenizer") != TOKENIZER_VERSION or data.get("content") != _INDEX_CONTENT
-            or data.get("chunk_count") != chunk_count):
+    if (not _version_fits(str(data.get("tokenizer") or ""), graphname)
+            or data.get("content") != _INDEX_CONTENT or data.get("chunk_count") != chunk_count):
         return None
     ids, lengths = data["ids"], data["lengths"]
     index = BM25Index(
@@ -229,6 +346,9 @@ def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
         lengths=lengths,
         postings={t: [tuple(p) for p in ps] for t, ps in data["postings"].items()},
         avg_length=(sum(lengths) / len(lengths)) if lengths else 0.0,
+        abbreviations=data.get("abbreviations") or {},
+        initials=data.get("initials") or {},
+        version=data["tokenizer"],
     )
     logger.info(f"keyword index for {graphname}: loaded {len(index)} chunks from {path}")
     return _Entry(index, chunk_count, now, data.get("built_at", now), data.get("build_seconds", 0.0))
@@ -245,6 +365,43 @@ def _remove_saved(graphname: str) -> None:
 
 def keyword_search_enabled(graphname: str) -> bool:
     return bool(get_graphrag_config(graphname).get("keyword_search", False))
+
+
+_analyzers: dict[str, Analyzer] = {}
+
+
+def _analyzer(language: str) -> Analyzer:
+    analyzer = _analyzers.get(language)
+    if analyzer is None:
+        analyzer = _analyzers.setdefault(language, Analyzer(language))
+    return analyzer
+
+
+def language_setting(graphname: str) -> str | None:
+    """The graph's ``keyword_language`` setting, or ``None`` when the
+    language is detected from the documents (the default)."""
+    value = str(get_graphrag_config(graphname).get("keyword_language") or "").strip().lower()
+    if not value or value == "auto":
+        return None
+    if value != "none" and value not in stem_languages():
+        logger.warning(f"keyword_language '{value}' of {graphname} is unknown; "
+                       "the language is detected from the documents")
+        return None
+    return value
+
+
+def _version_fits(version: str, graphname: str) -> bool:
+    """An index built with ``version`` can serve the graph: same tokenizer,
+    and the language of the graph's setting when it has one."""
+    if not version.startswith(keyword_tokens.TOKENIZER_VERSION + "/"):
+        return False
+    language = language_setting(graphname)
+    return language is None or version == _analyzer(language).version
+
+
+def index_analyzer(index: BM25Index) -> Analyzer:
+    """The analyzer the index was built with; queries use it too."""
+    return _analyzer(index.version.partition("/")[2] or DEFAULT_LANGUAGE)
 
 
 def _chunk_paths(conn) -> dict[str, str]:
@@ -271,8 +428,36 @@ def _load(conn) -> BM25Index:
     texts: dict[str, str] = {}
     for i in range(0, len(ids), _LOAD_BATCH):
         texts.update(_texts_within_limit(conn, ids[i:i + _LOAD_BATCH]))
-    docs = [(c, tokenize(paths[c]) + tokenize(texts.get(c, ""))) for c in ids if c in texts]
-    return BM25Index.build(docs)
+    language = language_setting(conn.graphname) or detect_language(texts.values())
+    analyzer = _analyzer(language)
+    docs = []
+    pairs: dict[str, Counter] = {}
+    names: dict[str, Counter] = {}
+    for c in ids:
+        if c not in texts:
+            continue
+        text = texts[c]
+        docs.append((c, analyzer.terms(paths[c]) + analyzer.terms(text)))
+        for abbr, long_form in find_abbreviations(text):
+            abbr_terms, form_terms = analyzer.terms(abbr), analyzer.terms(long_form)
+            if len(abbr_terms) == 1 and form_terms and form_terms != abbr_terms:
+                pairs.setdefault(abbr_terms[0], Counter())[tuple(form_terms)] += 1
+        for initials, name in find_name_initials(text):
+            abbr_terms = analyzer.terms(initials)
+            name_terms = [t for t in analyzer.terms(name) if len(t) > 1]
+            if len(abbr_terms) == 1 and len(name_terms) >= 2:
+                names.setdefault(abbr_terms[0], Counter())[tuple(name_terms)] += 1
+    index = BM25Index.build(docs)
+    index.version = analyzer.version
+    index.abbreviations = {
+        abbr: [list(form) for form, _ in forms.most_common(_MAX_LONG_FORMS)]
+        for abbr, forms in pairs.items()
+    }
+    index.initials = {
+        abbr: [list(name) for name, _ in found.most_common(_MAX_NAMES)]
+        for abbr, found in names.items()
+    }
+    return index
 
 
 # 200 chunks at the default chunk size stay well under TigerGraph's default
@@ -308,7 +493,8 @@ def _build(conn, chunk_count: int, now: float) -> _Entry:
     seconds = time.perf_counter() - started
     logger.info(
         f"keyword index for {conn.graphname}: {len(index)} chunks, "
-        f"{len(index.postings)} terms in {seconds:.2f}s"
+        f"{len(index.postings)} terms, {len(index.abbreviations)} abbreviations "
+        f"in {seconds:.2f}s ({index.version})"
     )
     entry = _Entry(index, chunk_count, now, now, seconds)
     _save(conn.graphname, entry)
@@ -332,15 +518,15 @@ def get_keyword_index(conn) -> BM25Index | None:
         return None
     now = time.time()
     entry = _indexes.get(graph)
-    if entry and now - entry.checked_at < _RECHECK_SECONDS:
+    if entry and now - entry.checked_at < _RECHECK_SECONDS and _current(entry, graph):
         return entry.index if len(entry.index) else None
     with _lock:
         entry = _indexes.get(graph)
-        if entry and now - entry.checked_at < _RECHECK_SECONDS:
+        if entry and now - entry.checked_at < _RECHECK_SECONDS and _current(entry, graph):
             return entry.index if len(entry.index) else None
         try:
             chunk_count = int(conn.getVertexCount("DocumentChunk"))
-            if entry is None:
+            if entry is None or not _current(entry, graph):
                 entry = _load_saved(graph, chunk_count, now)
             if entry is None or entry.chunk_count != chunk_count:
                 entry = _build(conn, chunk_count, now)
@@ -351,6 +537,13 @@ def get_keyword_index(conn) -> BM25Index | None:
             entry = _Entry(BM25Index(), -1, now, 0.0, 0.0)
         _indexes[graph] = entry
     return entry.index if len(entry.index) else None
+
+
+def _current(entry: _Entry, graphname: str) -> bool:
+    """The entry was built with the current tokenizer and the graph's
+    language setting (an entry for an unreadable index is kept until its
+    recheck)."""
+    return entry.chunk_count < 0 or _version_fits(entry.index.version, graphname)
 
 
 def invalidate_keyword_index(graphname: str) -> None:
@@ -394,7 +587,46 @@ def keyword_index_status(graphname: str, connect=None) -> dict:
         "terms": len(entry.index.postings) if built else 0,
         "built_at": entry.built_at if built else None,
         "build_seconds": round(entry.build_seconds, 2) if built else None,
+        "abbreviations": len(entry.index.abbreviations) if built else 0,
+        "names": len(entry.index.initials) if built else 0,
+        "language": index_analyzer(entry.index).language if built else None,
+        "current": built and _version_fits(entry.index.version, graphname),
     }
+
+
+@dataclass
+class _Query:
+    terms: list[str]
+    extra: dict[str, float]
+    words: dict[str, str]
+    corrections: list[tuple[str, str]]
+    forms: dict[str, list[list[str]]]
+
+
+# A query word written in capitals: "MLK", "IMF".
+_CAPITALS = regex.compile(r"(?<![\p{L}\p{N}])\p{Lu}{2,6}(?![\p{L}\p{N}])")
+
+
+def _query(index: BM25Index, analyzer: Analyzer, question: str) -> _Query:
+    """The query terms of ``question``: misspelled words replaced by the
+    closest indexed word, and the other form of each abbreviation pair
+    added with a lower weight."""
+    capitals = set()
+    for word in _CAPITALS.findall(question or ""):
+        found = analyzer.terms(word)
+        if len(found) == 1:
+            capitals.add(found[0])
+    terms, words, corrections = [], {}, []
+    for term, word in analyzer.terms_with_words(question):
+        fixed = None if term in capitals and term in index.initials else index.correction(term)
+        if fixed:
+            corrections.append((word, fixed))
+            term = fixed
+        terms.append(term)
+        words.setdefault(term, word)
+    caps = frozenset(capitals)
+    forms = {t: f for t in dict.fromkeys(terms) if (f := index.forms_of(t, caps))}
+    return _Query(terms, index.expansions(terms, caps), words, corrections, forms)
 
 
 def keyword_search(conn, question: str, top_k: int) -> list[tuple[str, float]]:
@@ -403,16 +635,23 @@ def keyword_search(conn, question: str, top_k: int) -> list[tuple[str, float]]:
     index = get_keyword_index(conn)
     if index is None:
         return []
-    return index.search(tokenize(question), top_k)
+    q = _query(index, index_analyzer(index), question)
+    return index.search(q.terms, top_k, q.extra)
 
 
 def keyword_match(conn, question: str, top_k: int) -> KeywordMatch | None:
     """``keyword_search`` with how well the results match ``question``;
-    ``None`` when keyword search is off for the graph."""
+    ``None`` when keyword search is off for the graph. Terms are reported
+    as the query words they came from."""
     index = get_keyword_index(conn)
     if index is None:
         return None
-    return index.match(tokenize(question), top_k)
+    q = _query(index, index_analyzer(index), question)
+    match = index.match(q.terms, top_k, q.extra, q.forms)
+    match.missing_terms = [q.words.get(t, t) for t in match.missing_terms]
+    match.absent_terms = [q.words.get(t, t) for t in match.absent_terms]
+    match.corrections = q.corrections
+    return match
 
 
 def chunk_texts(conn, chunk_ids: list[str]) -> dict[str, str]:
