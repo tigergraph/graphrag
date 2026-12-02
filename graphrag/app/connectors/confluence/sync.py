@@ -11,6 +11,7 @@ from typing import Any
 
 from common.config import get_embedding_store
 from connectors.records import EdgeRecord, VertexRecord
+from connectors.stored import stored_values, stored_vertex_exists
 from connectors.upsert import upsert_payload
 
 from .client import (
@@ -367,16 +368,10 @@ class ConfluenceSyncService:
 
     def _stored_hash(self, vertex_id: str) -> str:
         try:
-            rows = self.conn.getVerticesById("ConfluencePage", [vertex_id]) or []
+            stored = stored_values(self.conn, "ConfluencePage", [vertex_id], "content_hash")
         except Exception:
             return ""
-        for row in rows:
-            if isinstance(row, dict):
-                value = (row.get("attributes") or {}).get("content_hash")
-                if isinstance(value, dict):
-                    value = value.get("value")
-                return str(value or "")
-        return ""
+        return str(stored.get(vertex_id) or "")
 
     def _replace_edges(self, vertex_id: str, vertex_type: str, edge_types: list[str]) -> None:
         for edge_type in edge_types:
@@ -554,13 +549,7 @@ def _has_type(conn, name: str) -> bool:
 
 
 def _vertex_exists(conn, vertex_type: str, vertex_id: str) -> bool:
-    try:
-        found = conn.getVerticesById(vertex_type, [vertex_id]) or []
-    except Exception as exc:
-        if "not a valid vertex" in str(exc).lower():
-            return False
-        raise
-    return bool(found)
+    return stored_vertex_exists(conn, vertex_type, vertex_id)
 
 
 def _organization_id(conn, domain: str) -> str | None:
