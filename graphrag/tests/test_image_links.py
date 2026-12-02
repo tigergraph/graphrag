@@ -64,7 +64,7 @@ class TestAgenticEngine(unittest.TestCase):
         a.conn = SimpleNamespace(graphname="G", username="u")
         a.llm = SimpleNamespace(config={})
         a.model_name = "m"
-        a.embedding_model = a.embedding_store = a.mq2s = a.gen_func = a.cypher_gen = None
+        a.embedding_model = a.embedding_store = a.mq2s = a.gen_func = a.cypher_gen = a.gsql_gen = None
         a.use_cypher = False
         a.q = None
         a._ws = None

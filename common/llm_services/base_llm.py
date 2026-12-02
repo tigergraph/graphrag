@@ -1072,8 +1072,10 @@ You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieve
 
 ## Construction Rules
 - Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.
-- Compare with `==`, not `=`.
+- Compare with `==`, not `=`. Stored text may differ in case from the question, so compare text values in lower case, e.g. `lower(a.status) == "done"`.
+- Keep every filter the question names (project, type, status, dates, people) in the `WHERE`.
 - Edges: an undirected edge is `-(EDGE:e)-`. A directed edge is `-(EDGE>:e)-` in its direction, and `-(<EDGE:e)-` when walked from its target end. Give each hop its own alias, or none.
+- To list what is linked across two or more hops, walk them in one path and collect each row: `SetAccum<STRING> @@rows; R = SELECT b FROM A:a -(E1>:e1)- B:b -(E2>:e2)- C:c ACCUM @@rows += a.name + " | " + b.name + " | " + c.name; PRINT @@rows;`
 - A vertex set: `S = SELECT s FROM Type:s WHERE ...;` then `PRINT S;`, or `PRINT S[S.attr AS name];` for chosen attributes.
 - A table of values: `SELECT a.x AS x, count(*) AS n INTO T FROM Type:a GROUP BY a.x ORDER BY n DESC LIMIT 10;` then `PRINT T;`. `GROUP BY` repeats the expression, never its alias; `ORDER BY` and `LIMIT` go in the `SELECT`, never in `PRINT`.
 - Declare accumulators first, e.g. `SumAccum<INT> @@total;`, `SetAccum<VERTEX> @@seen;`. `ACCUM` runs once per matched path, so a sum over two or more hops counts a value once per path: collect the vertices into a set first, then sum over the set.

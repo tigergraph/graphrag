@@ -213,6 +213,16 @@ class TestGenerator(unittest.TestCase):
         self.assertIn("Person(name STRING)", text)
         self.assertIn("inside the query's braces", text)
 
+    def test_prompt_has_the_tips_from_the_eval(self):
+        from common.llm_services.base_llm import LLM_Model
+        fake = mock.Mock(prompt_path="", _read_prompt_file=mock.Mock(return_value=None))
+        text = LLM_Model.generate_gsql_prompt.fget(fake)
+        self.assertIn('lower(a.status) == "done"', text)
+        self.assertIn("Keep every filter the question names", text)
+        self.assertIn("-(E1>:e1)- B:b -(E2>:e2)- C:c", text)
+        walk = text[text.index("SetAccum<STRING> @@rows;"):].split("`", 1)[0]
+        self.assertEqual(gg.write_check(walk), [])
+
     def test_reply_without_a_query_is_an_error(self):
         snap = mock.Mock(schema_rep="", schema_version=1)
         with mock.patch.object(gg, "render_schema_rep", return_value=snap):

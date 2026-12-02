@@ -336,8 +336,11 @@ class _CypherArgs(BaseModel):
 class _GsqlArgs(BaseModel):
     gsql: str = Field(description="Only the statements of a read-only GSQL query, as they go "
                       "inside the query's braces, with no header and no USE GRAPH, using the "
-                      "exact type and attribute names of the schema. Compare with ==, PRINT "
-                      "the results, and add LIMIT when listing.")
+                      "exact type and attribute names of the schema. Compare with ==, and "
+                      "compare text in lower case, e.g. lower(a.status) == \"done\". Keep "
+                      "every filter the question names. To list what is linked across hops, "
+                      "walk them in one path and collect rows in a SetAccum<STRING> in ACCUM. "
+                      "PRINT the results, and add LIMIT when listing.")
 
 
 def _limit(value) -> int:

@@ -155,6 +155,13 @@ class TestDeepAgent(unittest.TestCase):
         self.assertIn("run_cypher_query", on)
         self.assertNotIn("run_gsql_query", on)
 
+    def test_gsql_tool_carries_the_tips(self):
+        args = self._tools(False, mock.Mock(graphname="G"))["run_gsql_query"].args_schema
+        text = args.model_json_schema()["properties"]["gsql"]["description"]
+        self.assertIn("lower(", text)
+        self.assertIn("every filter the question names", text)
+        self.assertIn("one path", text)
+
     def test_prompts_name_the_tool_that_is_offered(self):
         from deep_agent import prompts
         self.assertIn("run_gsql_query", prompts.main_prompt("G", "2026-01-01", False))
