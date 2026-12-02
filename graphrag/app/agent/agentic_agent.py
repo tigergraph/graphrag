@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from agent.Q import Q, DONE
 from agent.agentic_graph import run_agentic
 from agent.agentic_react import run_react
-from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+from tools import GenerateCypher, GenerateFunction, GenerateGSQL, MapQuestionToSchema
 from tools.graphrag_tools import GraphRAGToolContext
 
 from common.config import get_graphrag_config
@@ -129,10 +129,11 @@ class AgenticAgent:
             self.conn, self.llm, embedding_model, embedding_store
         )
         # Structural retrieval uses generate_function first and falls back to
-        # cypher on empty results (matches classic capability), so wire cypher
-        # whenever the deployment enables it.
+        # a generated query on empty results (matches classic capability):
+        # openCypher when the deployment enables it, GSQL otherwise.
         self.use_cypher = use_cypher
         self.cypher_gen = GenerateCypher(self.conn, self.llm) if use_cypher else None
+        self.gsql_gen = None if use_cypher else GenerateGSQL(self.conn, self.llm)
 
         self.q = Q() if ws is not None else None
         self._ws = ws
@@ -235,6 +236,7 @@ class AgenticAgent:
                 graphrag_cfg=get_graphrag_config(self.conn.graphname),
                 cypher_gen=self.cypher_gen,
                 use_cypher=self.use_cypher,
+                gsql_gen=self.gsql_gen,
                 conversation=convo,
                 progress=self.emit_progress,
                 external_tools=external_tools,
