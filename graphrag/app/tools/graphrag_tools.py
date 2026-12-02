@@ -338,12 +338,18 @@ def describe_keyword_match(match) -> dict:
     search."""
     absent = match.absent_terms[:8]
     missing = [t for t in match.missing_terms if t not in match.absent_terms][:8]
+    corrections = list(getattr(match, "corrections", None) or [])[:8]
     parts = []
+    if corrections:
+        parts.append("Searched for " + ", ".join(f"'{new}' instead of '{old}'" for old, new in corrections)
+                     + ", because no passage contains the query word")
     if absent:
         parts.append(f"No passage in the knowledge graph contains these query words: {', '.join(absent)}")
     if missing:
         parts.append(f"The returned passages do not contain these query words: {', '.join(missing)}")
-    return {"absent_terms": absent, "missing_terms": missing, "text": ". ".join(parts)}
+    return {"absent_terms": absent, "missing_terms": missing,
+            "corrections": [{"query_word": o, "searched": n} for o, n in corrections],
+            "text": ". ".join(parts)}
 
 
 def community_search(
