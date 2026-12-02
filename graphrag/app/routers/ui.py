@@ -411,9 +411,10 @@ def _is_document_admin(global_roles, graph_roles: dict, graphname: str) -> bool:
     return "admin" in [r.lower() for r in (graph_roles or {}).get(graphname, [])]
 
 
-def _require_document_admin(credentials: HTTPBasicCredentials, graphname: str) -> None:
-    """Raise 403 unless the user can upload, list, delete and ingest the
-    documents of ``graphname``."""
+def _require_document_admin(credentials: HTTPBasicCredentials, graphname: str,
+                            action: str = "manage its documents") -> None:
+    """Raise 403 unless the user is an admin of ``graphname``: a superuser, a
+    globaldesigner, or a user with the admin role on the graph."""
     validate_graphname(graphname)
     try:
         global_roles, graph_roles, _ = _get_user_role_details(
@@ -425,7 +426,7 @@ def _require_document_admin(credentials: HTTPBasicCredentials, graphname: str) -
     if not _is_document_admin(global_roles, graph_roles, graphname):
         raise HTTPException(
             status_code=403,
-            detail=f"Only an admin of graph '{graphname}' can manage its documents.",
+            detail=f"Only an admin of graph '{graphname}' can {action}.",
         )
 
 
@@ -521,6 +522,27 @@ def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
     username = resolved or creds.username
     encoded = base64.b64encode(f"{username}:{creds.password}".encode()).decode()
     return f"Basic {encoded}"
+
+
+CHAT_HISTORY_LOCKED = "Chat history is locked. An admin must provide the encryption key."
+
+
+def _encrypted_message(message: Message) -> dict:
+    """The message as sent to chat-history, with its text encrypted."""
+    import data_encryption
+    from data_encryption.chat_crypto import encrypt_message
+    return encrypt_message(data_encryption.manager(), message.model_dump())
+
+
+def _decrypted(data):
+    """A chat-history response with its message text decrypted (423 if the
+    chat history is locked)."""
+    import data_encryption
+    from data_encryption.chat_crypto import decrypt_messages
+    try:
+        return decrypt_messages(data_encryption.manager(), data)
+    except data_encryption.Locked:
+        raise HTTPException(status_code=423, detail=CHAT_HISTORY_LOCKED)
 
 
 def _ecc_auth_header(creds: HTTPBasicCredentials) -> str:
@@ -827,10 +849,15 @@ def add_feedback(
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
 ):
     creds = creds[1]
+    import data_encryption
+    try:
+        payload = _encrypted_message(message)
+    except data_encryption.Locked:
+        raise HTTPException(status_code=423, detail=CHAT_HISTORY_LOCKED)
     try:
         res = httpx.post(
             f"{graphrag_config['chat_history_api']}/conversation",
-            json=message.model_dump(),
+            json=payload,
             headers={"Authorization": _chat_history_auth_header(creds)},
         )
         res.raise_for_status()
@@ -1349,7 +1376,7 @@ def migration_status(
     cred_obj = creds[1]
     conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
 
-    schema_compatible, schema_check_failed = _schema_compatibility(conn, graphname)
+    schema_compatible, schema_check_failed, missing_pairs = _schema_compatibility(conn, graphname)
 
     # Read live domain schema once for templated-retriever rendering.
     domain_vts, domain_edges, include_entity, chunk_context = _get_domain_schema_for_render(conn, graphname)
@@ -1471,6 +1498,7 @@ def migration_status(
         "schema": {
             "compatible": schema_compatible,
             "check_failed": schema_check_failed,
+            "missing_pairs": [f"{e}: {f} -> {t}" for e, f, t in missing_pairs],
         },
         "prompts": prompt_issues,
         "embeddings": {
@@ -1485,28 +1513,34 @@ def migration_status(
         "document_versions_missing": _document_versions_missing(conn),
         "chunk_context": chunk_context,
         "chunk_context_missing": bool(chunk_context) and not chunk_context.get("schema_ready"),
-        "needs_repair": bool(outdated) or bool(not_installed) or bool(prompt_issues),
+        "needs_repair": bool(outdated) or bool(not_installed) or bool(prompt_issues) or bool(missing_pairs),
         "repairable": schema_compatible,
     }
 
 
-def _schema_compatibility(conn, graphname) -> tuple[bool, bool]:
-    """``(compatible, check_failed)`` for the graph's schema; differences are
-    logged, not returned, since they are only useful to an administrator
-    reading the server log."""
+def _schema_compatibility(conn, graphname) -> tuple[bool, bool, list]:
+    """``(compatible, check_failed, missing_pairs)`` for the graph's schema.
+    ``missing_pairs`` lists the structural (edge, from, to) pairs that Repair
+    adds. Differences are logged, not returned, since they are only useful to
+    an administrator reading the logs."""
     from common.db.migrate import check_schema_compatibility
 
     try:
         result = check_schema_compatibility(conn)
     except Exception as e:
         logger.warning(f"migration: schema check for {graphname} failed: {e}")
-        return False, True
+        return False, True, []
     if not result.compatible:
         logger.warning(
             f"migration: graph {graphname} does not match the current base schema "
             f"and cannot be repaired in place: {'; '.join(result.differences)}"
         )
-    return result.compatible, False
+    if result.missing_pairs:
+        logger.warning(
+            f"migration: graph {graphname} lacks edge pairs: "
+            + ", ".join(f"{e} {f}->{t}" for e, f, t in result.missing_pairs)
+        )
+    return result.compatible, False, result.missing_pairs
 
 
 async def _proxy_regen(graphname, creds, action):
@@ -1573,11 +1607,13 @@ def _add_chunk_context_schema(graphname, creds) -> dict:
     conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
     if _graph_has_chunk_context(conn):
         return {}
-    compatible, check_failed = _schema_compatibility(conn, graphname)
+    compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
     if check_failed:
         raise HTTPException(status_code=503, detail="The graph's schema could not be checked. Try again shortly.")
     if not compatible:
         raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
+    if missing_pairs:
+        raise HTTPException(status_code=409, detail=_MISSING_PAIRS_MESSAGE)
     if not acquire_graph_lock(graphname, "migration"):
         current = get_current_operation(graphname) or "another operation"
         raise HTTPException(
@@ -1726,6 +1762,48 @@ async def keyword_index_update(
     return keyword_index_status(graphname)
 
 
+def _add_edge_pairs(conn, graphname: str, pairs: list) -> list[str]:
+    """Add the structural edge ``pairs`` in one schema change job, wait until
+    the graph has them, and install again the queries outside the shipped
+    set that the schema change uninstalled. Returns those query names; the
+    caller repairs the shipped queries. Runs under the graph lock."""
+    from common.db.migrate import (
+        EDGE_PAIRS_JOB, add_edge_pairs_gsql, check_schema_compatibility, get_installed_query_names,
+    )
+
+    started = time.time()
+    installed = get_installed_query_names(conn, graphname)
+    if EDGE_PAIRS_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+        # Left by an earlier attempt that did not finish.
+        conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {EDGE_PAIRS_JOB}")
+    logger.info(f"migration: adding {len(pairs)} edge pair(s) to {graphname} (job {EDGE_PAIRS_JOB})")
+    try:
+        err = gsql_output_error(conn.gsql(add_edge_pairs_gsql(graphname, pairs)))
+    except Exception as e:
+        # TigerGraph can close a long schema-change request while the change
+        # goes on; wait for the pairs below.
+        logger.warning(f"edge pair schema change on {graphname}: {e}")
+        err = None
+    if err:
+        logger.error(f"edge pair schema change failed on {graphname}: {err}")
+        raise HTTPException(status_code=500, detail="Could not add the missing edge pairs to the graph schema.")
+    deadline = time.time() + _SCHEMA_CHANGE_WAIT_SECONDS
+    while check_schema_compatibility(conn).missing_pairs:
+        if time.time() > deadline:
+            raise HTTPException(status_code=504, detail="Adding the edge pairs did not finish. Check again later.")
+        time.sleep(15)
+    if EDGE_PAIRS_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+        conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {EDGE_PAIRS_JOB}")
+    logger.info(f"migration: edge pairs added to {graphname} in {time.time() - started:.0f}s")
+
+    managed = {os.path.splitext(os.path.basename(p))[0] for p in _MIGRATION_QUERY_PATHS}
+    others = sorted((installed - get_installed_query_names(conn, graphname)) - managed)
+    if others:
+        logger.info(f"Reinstalling {len(others)} other queries on {graphname} after the schema change")
+        conn.installQueries(others)
+    return others
+
+
 @router.post(route_prefix + "/{graphname}/migration/apply")
 def migration_apply(
     graphname: ValidGraphName,
@@ -1797,7 +1875,7 @@ def migration_apply(
     try:
         cred_obj = creds[1]
         conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
-        compatible, check_failed = _schema_compatibility(conn, graphname)
+        compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
         if check_failed:
             raise HTTPException(
                 status_code=503,
@@ -1805,15 +1883,32 @@ def migration_apply(
             )
         if not compatible:
             raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
-        return _migration_apply_inner(
+        others_reinstalled: list[str] = []
+        if missing_pairs:
+            others_reinstalled = _add_edge_pairs(conn, graphname, missing_pairs)
+            # The schema change uninstalled queries and changes how the
+            # templated retrievers render, so the lists from the status check
+            # are out of date: detect the repair set again.
+            queries_outdated = queries_not_installed = None
+        result = _migration_apply_inner(
             graphname, conn,
             queries_outdated=queries_outdated,
             queries_not_installed=queries_not_installed,
             apply_schema=apply_schema,
         )
+        if missing_pairs:
+            result["edge_pairs_added"] = [f"{e}: {f} -> {t}" for e, f, t in missing_pairs]
+        if others_reinstalled:
+            result["queries_reinstalled"] = list(result.get("queries_reinstalled") or []) + others_reinstalled
+        return result
     finally:
         release_graph_lock(graphname, "migration")
 
+
+_MISSING_PAIRS_MESSAGE = (
+    "The graph's schema is missing connections between some vertex types. "
+    "Run Repair in the Migration Assistant first, then try again."
+)
 
 _INCOMPATIBLE_SCHEMA_MESSAGE = (
     "This graph was created with an older version of GraphRAG and can't be "
@@ -1851,11 +1946,13 @@ def _add_document_versions_schema(graphname: str, creds) -> dict:
     conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
     if supportai.graph_has_document_versions(conn):
         return {}
-    compatible, check_failed = _schema_compatibility(conn, graphname)
+    compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
     if check_failed:
         raise HTTPException(status_code=503, detail="The graph's schema could not be checked. Try again shortly.")
     if not compatible:
         raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
+    if missing_pairs:
+        raise HTTPException(status_code=409, detail=_MISSING_PAIRS_MESSAGE)
     if not acquire_graph_lock(graphname, "migration"):
         current = get_current_operation(graphname) or "another operation"
         raise HTTPException(
@@ -2087,6 +2184,285 @@ def _migration_apply_inner(
     }
 
 
+_CREATE_QUERY_NAME_RE = re.compile(
+    r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?QUERY\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _user_query_gsql(header: str, gsql: str, graphname: str) -> str:
+    """Normalize pasted GSQL into a CREATE OR REPLACE QUERY statement."""
+    text = re.sub(r"(?im)^\s*USE\s+GRAPH\s+\S+\s*;?\s*", "", (gsql or "").strip()).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail=f"GSQL is empty for query '{header}'.")
+    m = _CREATE_QUERY_NAME_RE.match(text)
+    if m:
+        qname = m.group(1)
+        if qname != header:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"GSQL query name '{qname}' does not match the name field "
+                    f"'{header}'."
+                ),
+            )
+        if not re.match(r"(?is)^\s*CREATE\s+OR\s+REPLACE\s+QUERY\b", text):
+            text = re.sub(
+                r"(?is)^\s*CREATE\s+QUERY\b",
+                "CREATE OR REPLACE QUERY",
+                text,
+                count=1,
+            )
+        return text
+    return (
+        f"CREATE OR REPLACE QUERY {header}() FOR GRAPH {graphname} {{\n{text}\n}}\n"
+    )
+
+
+def _create_user_query(conn, graphname: str, header: str, query_body: str) -> None:
+    """CREATE OR REPLACE via createQuery REST, with GSQL fallback."""
+    conn.graphname = graphname
+    tg_err = None
+    try:
+        res = conn.createQuery(query_body)
+        tg_err = create_response_error(res)
+    except Exception as create_exc:
+        tg_err = create_response_error(http_error_response_body(create_exc))
+        if not tg_err:
+            logger.info(
+                "Register: createQuery transport error for '%s'; gsql fallback: %s",
+                header,
+                create_exc,
+            )
+            gres = conn.gsql(f"USE GRAPH {graphname}\nBEGIN\n{query_body}\nEND\n")
+            if gsql_output_error(gres):
+                logger.debug("Register: full gsql result for '%s': %s", header, gres)
+                tg_err = concise_gsql_error(gres)
+    if tg_err:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to create query '{header}': {tg_err}",
+        )
+
+
+def _require_query_tool_admin(credentials, graphname: str) -> None:
+    _require_document_admin(credentials, graphname, "manage its query tools")
+
+
+def _query_tool_conn(creds, graphname: str):
+    cred_obj = creds[1]
+    conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
+    conn.graphname = graphname
+    return conn
+
+
+def _query_name_or_400(name) -> str:
+    from tools.gsql_query_tools import valid_query_name
+
+    name = str(name or "").strip()
+    if not valid_query_name(name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid query name '{name}'. Use letters, digits and underscores; "
+            "start with a letter or underscore.",
+        )
+    return name
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions")
+def ui_list_installed_queries(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: the names of the installed queries, to pick one to describe."""
+    from common.db.migrate import get_installed_query_names
+
+    _require_query_tool_admin(creds[1], graphname)
+    try:
+        names = get_installed_query_names(_query_tool_conn(creds, graphname), graphname)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not list queries: {exc}") from exc
+    return {"queries": sorted(names)}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}")
+def ui_get_query_description(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: a query's tool block, the other description text, and its
+    parameters with their types, descriptions and defaults."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    conn = _query_tool_conn(creds, graphname)
+    try:
+        row = qt.read_descriptions(conn, graphname, [name]).get(name)
+        typed = qt.read_param_types(conn, name) if row is not None else []
+    except Exception as exc:
+        # TigerGraph raises "does not exist" for an unknown query name.
+        if "does not exist" in str(exc).lower():
+            row = None
+        else:
+            raise HTTPException(status_code=400, detail=f"Could not read query '{name}': {exc}") from exc
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Query '{name}' is not on graph '{graphname}'.")
+    fields, other, problem = qt.parse_tool_block(row.get("description"))
+    return {
+        "name": name,
+        "fields": fields,
+        "problem": problem if qt.BLOCK_START in (row.get("description") or "") else None,
+        "other_text": other,
+        "params": qt.build_params(row.get("parameters"), typed),
+    }
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions")
+def ui_save_query_description(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 1: write a query's tool block and parameter descriptions. With
+    ``gsql``, create and install the query first. Does not register a tool."""
+    from common.db.migrate import get_installed_query_names
+    from common.db.query_install import install_query_set
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    body = payload or {}
+    name = _query_name_or_400(body.get("name"))
+    fields = {key: str(body.get(key) or "").strip() for key, _ in qt.FIELDS}
+    for key, label in qt.FIELDS:
+        if key in qt.REQUIRED_FIELDS and not fields[key]:
+            raise HTTPException(status_code=400, detail=f'"{label}" is required.')
+    param_descriptions = body.get("param_descriptions") or {}
+    if not isinstance(param_descriptions, dict):
+        raise HTTPException(status_code=400, detail="param_descriptions must be an object.")
+    gsql = str(body.get("gsql") or "").strip()
+    conn = _query_tool_conn(creds, graphname)
+    created = False
+    if gsql and name in get_installed_query_names(conn, graphname):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query '{name}' already exists on graph '{graphname}'. GSQL is only for "
+            "a new query; change an existing query in TigerGraph.",
+        )
+    if gsql:
+        _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
+        try:
+            install_query_set(conn, [name])
+        except Exception as exc:
+            logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Created but failed to install: {concise_gsql_error(exc)}",
+            ) from exc
+        created = True
+    if name not in get_installed_query_names(conn, graphname):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query '{name}' is not installed on graph '{graphname}'. "
+            "Paste its GSQL to create and install it, or install it first.",
+        )
+    try:
+        qt.write_description(conn, graphname, name, fields, param_descriptions)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name, "created": created, "registered": name in qt.load_registered(graphname)}
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions/remove")
+def ui_remove_query_description(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 1: remove only the tool block of a query description."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400((payload or {}).get("name"))
+    try:
+        qt.remove_description_block(_query_tool_conn(creds, graphname), graphname, name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name}
+
+
+@router.get(route_prefix + "/{graphname}/query_tools")
+def ui_list_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 2: the registered tools of the graph, from the stored list."""
+    from tools import gsql_query_tools as qt
+
+    tools = qt.load_registered(graphname)
+    return {"tools": [tools[k] for k in sorted(tools)]}
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/discover")
+def ui_discover_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 2: read the installed queries once; list those with a valid tool
+    block and the others with the reason they were skipped."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    try:
+        return qt.discover(_query_tool_conn(creds, graphname), graphname,
+                           qt.load_registered(graphname))
+    except Exception as exc:
+        logger.warning("Query tool discovery failed on %s: %s", graphname, exc)
+        raise HTTPException(status_code=400, detail=f"Discover failed: {exc}") from exc
+
+
+def _names_from(payload) -> list[str]:
+    names = (payload or {}).get("names") or []
+    if isinstance(names, str):
+        names = [names]
+    names = [_query_name_or_400(n) for n in names]
+    if not names:
+        raise HTTPException(status_code=400, detail="Select at least one query.")
+    return names
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/register")
+def ui_register_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 2: register the selected queries as tools and save them."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    names = _names_from(payload)
+    try:
+        return qt.register(_query_tool_conn(creds, graphname), graphname, names, creds[1].username)
+    except Exception as exc:
+        logger.warning("Query tool registration failed on %s: %s", graphname, exc)
+        raise HTTPException(status_code=400, detail=f"Register failed: {exc}") from exc
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/unregister")
+def ui_unregister_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 2: remove tools from the stored list. The query and its
+    description in TigerGraph are not changed."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    return {"unregistered": qt.unregister(graphname, _names_from(payload))}
+
+
 @router.post(route_prefix + "/{graphname}/initialize_graph")
 def init_graph(
     graphname: ValidGraphName,
@@ -2208,27 +2584,43 @@ def init_graph(
         )
 
     def _run_init():
+        setup_started = time.time()
         try:
+            # Check a pasted schema before the graph changes, so a bad
+            # schema fails the setup with the graph untouched.
+            proposal = None
+            if isinstance(schema_gsql, str) and schema_gsql.strip():
+                proposal = schema_utils_mod.parse_gsql_schema(schema_gsql)
+                problems = schema_utils_mod.check_pasted_schema(schema_gsql, proposal)
+                if problems:
+                    LogWriter.error(f"Pasted schema for {graphname} rejected: {'; '.join(problems)}")
+                    _set_init_state(
+                        graphname, state="error",
+                        message="The pasted schema has errors",
+                        error=" ".join(problems),
+                        completed_at=time.time(),
+                    )
+                    return
+                proposal.drop_dangling_pairs()
+            # With a domain schema, the queries are created and installed
+            # once, after the final schema (GraphRAG schema, domain types and
+            # edge pairs) exists.
+            defer_queries = proposal is not None or bool(use_existing_schema)
+
             _set_init_state(
                 graphname, state="running",
                 message="Initializing structural schema",
             )
             _, conn = ws_basic_auth(auth_header, graphname)
             LogWriter.info(f"Initializing graph: {graphname}")
-            resp = supportai.init_supportai(conn, graphname)
+            resp = supportai.init_supportai(conn, graphname, install_queries=not defer_queries)
             schema_res, index_res, query_res = resp[0], resp[1], resp[2]
 
-            domain_schema_status: dict | None = None
-            proposal = None
-            if isinstance(schema_gsql, str) and schema_gsql.strip():
-                proposal = schema_utils_mod.parse_gsql_schema(schema_gsql)
-                proposal.drop_dangling_pairs()
-            elif use_existing_schema:
+            if proposal is None and use_existing_schema:
                 # Build a proposal from the live user-defined types so
-                # apply_proposal registers them as the domain schema and
-                # installs retrievers. The diff is a no-op because the
-                # types already exist; this run only writes type
-                # metadata (descriptions) and re-creates retriever queries.
+                # apply_proposal registers them as the domain schema. The
+                # diff is a no-op because the types already exist; this run
+                # only writes type metadata (descriptions).
                 proposal = _build_proposal_from_live_schema(
                     conn,
                     vertex_descriptions=existing_vertex_descs,
@@ -2240,41 +2632,63 @@ def init_graph(
                     f"{len(proposal.edges)} edge types"
                 )
 
+            domain_schema_status: dict | None = None
+            domain_failed = False
             if proposal is not None:
                 _set_init_state(graphname, message="Applying domain schema")
                 LogWriter.info(
                     f"Applying domain schema proposal for graph: {graphname}"
                 )
-                # Surface apply_proposal's sub-phases (schema-change,
-                # metadata, retriever installs) in the init-dialog
-                # poll instead of a static "Applying domain schema".
                 domain_schema_status = schema_utils_mod.apply_proposal(
                     conn, graphname, proposal,
                     progress=lambda msg: _set_init_state(
                         graphname, message=msg
                     ),
+                    install_retrievers=False,
                 )
                 LogWriter.info(
                     f"Domain schema status for {graphname}: "
                     f"{domain_schema_status['status']} "
                     f"({len(domain_schema_status['statements'])} stmts)"
                 )
-                if domain_schema_status.get("status") == "error":
+                domain_failed = domain_schema_status.get("status") == "error"
+                if domain_failed:
                     LogWriter.error(
                         f"Domain schema apply failed for {graphname}: "
                         f"{domain_schema_status.get('error')}"
                     )
-                    _set_init_state(
-                        graphname,
-                        state="error",
-                        message="Domain schema apply failed",
-                        error=domain_schema_status.get("error"),
-                        completed_at=time.time(),
-                        result={"domain_schema_status": domain_schema_status},
-                    )
-                    return
 
-            LogWriter.info(f"Graph initialization completed for: {graphname}")
+            query_errors: list = []
+            if defer_queries:
+                _set_init_state(graphname, message="Installing queries")
+                render = {"domain_vts": [], "domain_edges": [], "include_entity": True}
+                if not domain_failed:
+                    render = schema_utils_mod.retriever_render_args(conn, graphname, proposal)
+                # After a failed domain apply, the GraphRAG queries are still
+                # installed for the GraphRAG schema, so the graph is usable.
+                qres = supportai.install_graph_queries(
+                    conn, graphname, render["domain_vts"], render["domain_edges"],
+                    render["include_entity"],
+                )
+                query_errors = qres["errors"]
+                query_res = (f"created {len(qres['created'])}, installed {len(qres['installed'])}"
+                             + (f", errors: {query_errors}" if query_errors else ""))
+
+            if domain_failed:
+                _set_init_state(
+                    graphname,
+                    state="error",
+                    message="Domain schema apply failed",
+                    error=domain_schema_status.get("error"),
+                    completed_at=time.time(),
+                    result={"domain_schema_status": domain_schema_status},
+                )
+                return
+
+            LogWriter.info(
+                f"Graph initialization completed for: {graphname} "
+                f"in {time.time() - setup_started:.1f}s"
+            )
 
             result = {
                 "status": "success",
@@ -2285,6 +2699,8 @@ def init_graph(
                 "index_creation_status": json.dumps(index_res),
                 "query_creation_status": json.dumps(query_res),
             }
+            if query_errors:
+                result["query_errors"] = query_errors
             if domain_schema_status is not None:
                 result["domain_schema_status"] = domain_schema_status
 
@@ -3141,7 +3557,7 @@ async def get_conversation_contents(
         )
         raise e
 
-    return res.json()
+    return _decrypted(res.json())
 
 @router.get(route_prefix + "/get_feedback")
 async def get_conversation_feedback(
@@ -3165,7 +3581,7 @@ async def get_conversation_feedback(
         )
         raise HTTPException(status_code=500, detail="Internal server error")
 
-    return res.json()
+    return _decrypted(res.json())
 
 
 @router.delete(route_prefix + "/conversation/{conversation_id}")
@@ -3244,6 +3660,10 @@ def _trace_error_text(e: BaseException) -> str:
 
 def _agent_error_text(e: Exception, is_superadmin: bool = False) -> str:
     e = _root_error(e)
+    from data_encryption import Locked
+    if isinstance(e, Locked):
+        return ("The agent memory of this graph is locked. "
+                "An admin must provide the encryption key.")
     error_msg = str(e)
     if "does not exist" in error_msg or "not found" in error_msg.lower():
         return f"Error: {error_msg}. Please check the knowledge graph name and try again."
@@ -3285,11 +3705,9 @@ async def run_agent(
                 # TODO: make num mesages in history configureable
                 a_question_for_agent(data, conversation_history[-4:])
             )
-            # sample Q and emit events
+            # sample Q and emit events (only a WebSocket caller gets progress)
             if ws:
                 tg.create_task(emit_progress(agent, ws))
-            else:
-                emit_progress(agent, ws)
         pmetrics.llm_success_response_total.labels(embedding_service.model_name).inc()
         resp = a_resp.result()
         if ws:
@@ -3354,7 +3772,7 @@ async def load_conversation_history(
                 headers=headers,
             )
             res.raise_for_status()
-            conversation_data = res.json()
+            conversation_data = _decrypted(res.json())
             # Convert conversation messages to the format expected by the agent
             history = []
             for msg in conversation_data:
@@ -3386,11 +3804,18 @@ async def write_message_to_history(
 ):
     ch = graphrag_config.get("chat_history_api")
     if ch is not None:
+        import data_encryption
+        try:
+            payload = _encrypted_message(message)
+        except data_encryption.Locked:
+            LogWriter.warning("chat history is locked (encryption key missing); "
+                              "the message is not saved")
+            return
         headers = {"Authorization": _chat_history_auth_header(usr_creds)}
         try:
             async with httpx.AsyncClient() as client:
                 res = await client.post(
-                    f"{ch}/conversation", headers=headers, json=message.model_dump()
+                    f"{ch}/conversation", headers=headers, json=payload
                 )
                 res.raise_for_status()
         except Exception:  # catch all exceptions to log them, but don't raise

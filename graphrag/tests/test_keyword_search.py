@@ -1,12 +1,14 @@
 """BM25 keyword search: tokenizer, index, saved index and per-graph enablement
-(GML-2367)."""
+(GML-2367); scripts, stemming, abbreviations, name initials and
+spelling."""
 import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from common.utils.keyword_tokens import tokenize
+from common.utils.keyword_text import find_abbreviations, find_name_initials
+from common.utils.keyword_tokens import Analyzer, detect_language, tokenize
 
 try:
     from supportai import keyword_index
@@ -20,8 +22,13 @@ class TestTokenize(unittest.TestCase):
     def test_latin_words_numbers_and_stopwords(self):
         self.assertEqual(
             tokenize("The State Aid decision (Note 5) for U.S. e-commerce"),
-            ["state", "aid", "decision", "note", "5", "u.s", "e-commerce"],
+            ["state", "aid", "decision", "note", "5", "u.s", "e-commerce", "commerce"],
         )
+
+    def test_compound_words_also_give_their_parts(self):
+        self.assertEqual(tokenize("headcount-related keyword_search"),
+                         ["headcount-related", "headcount", "related",
+                          "keyword_search", "keyword", "search"])
 
     def test_possessive_matches_the_plain_name(self):
         self.assertEqual(tokenize("Apple’s"), tokenize("Apple's"))
@@ -268,7 +275,7 @@ class TestSavedIndex(_CacheTest):
         conn = _Conn({"c1": "state aid"})
         keyword_index.build_keyword_index(conn)
         keyword_index._indexes.clear()
-        with mock.patch.object(keyword_index, "TOKENIZER_VERSION", "other"):
+        with mock.patch("common.utils.keyword_tokens.TOKENIZER_VERSION", "other"):
             keyword_index.keyword_search(conn, "aid", 5)
         self.assertEqual(conn.loads, 2)
 
@@ -375,3 +382,263 @@ class TestIndexBuildInBatches(_CacheTest):
         with mock.patch.object(keyword_index, "_LOAD_BATCH", 4):
             entry = keyword_index.build_keyword_index(conn)
         self.assertEqual(len(entry.index), 4)
+
+
+class TestTokenizeScripts(unittest.TestCase):
+    """Words keep their combining marks; scripts without spaces become
+    character pairs; spelling variants are unified."""
+
+    def test_indic_words_keep_their_vowel_signs(self):
+        self.assertEqual(tokenize("शेयरधारकों की इक्विटी"), ["शेयरधारकों", "की", "इक्विटी"])
+
+    def test_thai_becomes_pairs_of_whole_characters(self):
+        tokens = tokenize("ผู้ถือหุ้น")
+        self.assertEqual(tokens, ["ผู้ถื", "ถือ", "อหุ้", "หุ้น"])
+
+    def test_arabic_vowel_points_and_letter_variants(self):
+        self.assertEqual(tokenize("الْعَائِد"), tokenize("العائد"))
+        self.assertEqual(tokenize("إدارة مدرسة"), tokenize("ادارة مدرسه"))
+
+    def test_arabic_conjunction_before_the_article(self):
+        self.assertEqual(tokenize("والمستثمرين"), tokenize("المستثمرين"))
+        self.assertEqual(tokenize("وزارة"), ["وزاره"])  # not a conjunction here
+
+    def test_hebrew_points(self):
+        self.assertEqual(tokenize("הַתְּשׁוּאָה"), tokenize("התשואה"))
+
+    def test_case_folding(self):
+        self.assertEqual(tokenize("İSTANBUL"), tokenize("istanbul"))
+        self.assertEqual(tokenize("Straße"), tokenize("STRASSE"))
+
+    def test_korean_and_japanese_stay_pairs(self):
+        self.assertEqual(tokenize("자기자본"), ["자기", "기자", "자본"])
+        self.assertEqual(tokenize("東京都"), ["東京", "京都"])
+
+
+class TestAnalyzer(unittest.TestCase):
+    def test_english_word_forms_match(self):
+        a = Analyzer("english")
+        self.assertEqual(a.terms("plans"), a.terms("planned"))
+        self.assertEqual(a.terms("planning"), a.terms("plan"))
+
+    def test_words_with_digits_are_not_stemmed(self):
+        self.assertEqual(Analyzer("english").terms("IFRS16 2026s"), ["ifrs16", "2026s"])
+
+    def test_script_selects_the_stemmer(self):
+        a = Analyzer("english")
+        self.assertEqual(a.terms("المساهمين"), a.terms("المساهم"))
+        self.assertEqual(a.terms("акционеров"), a.terms("акционеры"))
+
+    def test_latin_language_setting(self):
+        self.assertEqual(Analyzer("french").terms("actionnaires"), Analyzer("french").terms("actionnaire"))
+        self.assertEqual(Analyzer("none").terms("plans"), ["plans"])
+
+    def test_a_cyrillic_language_replaces_russian(self):
+        self.assertEqual(Analyzer("serbian").by_script["Cyrillic"], "serbian")
+        self.assertEqual(Analyzer("serbian").by_script["Latin"], "english")
+
+    def test_version_names_the_language(self):
+        self.assertNotEqual(Analyzer("english").version, Analyzer("french").version)
+
+    def test_character_pairs_are_not_stemmed(self):
+        self.assertEqual(Analyzer("english").terms("東京都"), ["東京", "京都"])
+
+
+class TestAbbreviations(unittest.TestCase):
+    def test_long_form_before_the_abbreviation(self):
+        self.assertEqual(find_abbreviations("The Return on Equity (ROE) rose."),
+                         [("ROE", "Return on Equity")])
+
+    def test_japanese_long_form_without_the_particle(self):
+        self.assertEqual(find_abbreviations("当社の自己資本利益率（ROE）は上昇"), [("ROE", "自己資本利益率")])
+
+    def test_an_abbreviation_does_not_contain_japanese(self):
+        self.assertEqual(find_abbreviations("技術（AI等）と勧告（CA勧告）"), [])
+
+    def test_a_name_in_parentheses_is_not_an_abbreviation(self):
+        self.assertEqual(find_abbreviations("the company (Apple) said"), [])
+        self.assertEqual(find_abbreviations("net income (in USD)"), [])
+
+
+class TestNameInitials(unittest.TestCase):
+    def test_a_name_gives_its_initials(self):
+        self.assertEqual(find_name_initials("She met Martin Luther King there."),
+                         [("MLK", "Martin Luther King")])
+        self.assertIn(("MLK", "Martin L. King"), find_name_initials("Martin L. King spoke."))
+
+    def test_a_small_word_inside_a_name(self):
+        self.assertEqual(find_name_initials("The Bank of Japan raised rates."),
+                         [("BJ", "Bank of Japan"), ("BOJ", "Bank of Japan")])
+
+    def test_the_first_word_of_a_sentence_is_optional(self):
+        self.assertIn(("MLK", "Martin Luther King"),
+                      find_name_initials("Yesterday Martin Luther King spoke."))
+
+    def test_names_are_separate_at_and_and_punctuation(self):
+        self.assertEqual(find_name_initials("we saw Jane Doe and John Smith, Mary Ann Lee."),
+                         [("JD", "Jane Doe"), ("JS", "John Smith"), ("MAL", "Mary Ann Lee")])
+
+    def test_single_words_and_long_headings_give_nothing(self):
+        self.assertEqual(find_name_initials("Revenue rose in Japan."), [])
+        self.assertEqual(find_name_initials("Segment Operating Income Total Net Sales"), [])
+
+
+class TestQueryExpansionAndSpelling(_CacheTest):
+    def _conn(self):
+        return _Conn({
+            "c1": "The Return on Equity (ROE) rose to 12 percent.",
+            "c2": "Management discussed investment in new plants.",
+            "c3": "Dividends were paid in March.",
+            "c4": "当社の自己資本利益率（ROE）は上昇した。",
+        })
+
+    def test_abbreviation_finds_its_long_form(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        hits = [c for c, _ in keyword_index.keyword_search(conn, "ROE", 5)]
+        self.assertIn("c1", hits)
+        self.assertIn("c4", hits)
+        hits = [c for c, _ in keyword_index.keyword_search(conn, "自己資本利益率", 5)]
+        self.assertEqual(hits[0], "c4")
+
+    def test_long_form_also_searches_the_abbreviation(self):
+        index = keyword_index.BM25Index.build([("x", ["roe"])])
+        index.abbreviations = {"roe": [["return", "equiti"]]}
+        self.assertEqual(index.expansions(["return", "equiti"]), {"roe": keyword_index.EXPANSION_WEIGHT})
+        self.assertEqual(index.expansions(["roe"]),
+                         {"return": keyword_index.EXPANSION_WEIGHT, "equiti": keyword_index.EXPANSION_WEIGHT})
+
+    def test_expansion_does_not_change_the_coverage(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        match = keyword_index.keyword_match(conn, "ROE", 5)
+        self.assertEqual(match.query_terms, 1)
+        self.assertAlmostEqual(match.coverage, 1.0)
+
+    def test_misspelled_word_is_searched_as_the_closest_word(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        match = keyword_index.keyword_match(conn, "dividnds", 5)
+        self.assertEqual(match.chunks[0][0], "c3")
+        self.assertEqual(match.corrections, [("dividnds", "dividend")])
+        self.assertEqual(match.absent_terms, [])
+
+    def test_short_words_and_numbers_are_not_corrected(self):
+        index = keyword_index.BM25Index.build([("x", ["plant", "march", "2025"])])
+        self.assertIsNone(index.correction("pla"))
+        self.assertIsNone(index.correction("2024"))
+        self.assertEqual(index.correction("plnt"), "plant")
+
+    def test_words_are_reported_as_typed(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        match = keyword_index.keyword_match(conn, "dividends escrows", 5)
+        self.assertEqual(match.absent_terms, ["escrows"])
+
+    def test_tool_text_names_the_correction(self):
+        from tools.graphrag_tools import describe_keyword_match
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        view = describe_keyword_match(keyword_index.keyword_match(conn, "dividnds escrow", 5))
+        self.assertIn("'dividend' instead of 'dividnds'", view["text"])
+
+    def test_status_reports_abbreviations(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        status = keyword_index.keyword_index_status("G")
+        self.assertEqual(status["abbreviations"], 1)
+        self.assertEqual(status["language"], "english")
+        self.assertTrue(status["current"])
+
+
+class TestInitialsFindTheName(_CacheTest):
+    def _conn(self):
+        return _Conn({
+            "c1": "Yesterday Martin Luther King spoke at the town hall.",
+            "c2": "The town hall was built in 1901.",
+            "c3": "The Return on Equity (ROE) rose. Rita Olsen Evans joined.",
+        })
+
+    def test_initials_in_capitals_find_the_name(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        match = keyword_index.keyword_match(conn, "MLK", 5)
+        self.assertEqual(match.chunks[0][0], "c1")
+        self.assertEqual(match.absent_terms, [])
+        self.assertAlmostEqual(match.coverage, 1.0)
+
+    def test_lowercase_word_does_not_use_initials(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        self.assertEqual(keyword_index.keyword_search(conn, "mlk", 5), [])
+
+    def test_a_defined_abbreviation_wins(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        index = keyword_index.get_keyword_index(conn)
+        self.assertIn("roe", index.initials)
+        self.assertEqual(index.forms_of("roe", frozenset({"roe"})), [["return", "equiti"]])
+
+    def test_initials_are_saved(self):
+        conn = self._conn()
+        keyword_index.build_keyword_index(conn)
+        keyword_index._indexes.clear()
+        index = keyword_index.get_keyword_index(conn)
+        self.assertEqual(index.initials["mlk"], [["martin", "luther", "king"]])
+        self.assertEqual(keyword_index.keyword_index_status("G")["names"], len(index.initials))
+
+
+_FRENCH = ("Les actionnaires de la société ont approuvé le plan et les comptes pour "
+           "l'exercice. Le conseil est composé de membres qui sont élus pour trois ans "
+           "et la direction présente les résultats dans le rapport annuel avec les "
+           "chiffres du marché. ")
+
+
+class TestDocumentLanguage(_CacheTest):
+    def test_french_documents_stem_as_french(self):
+        conn = _Conn({"c1": _FRENCH * 2, "c2": "Le marché des obligations est stable et les taux sont bas."})
+        keyword_index.build_keyword_index(conn)
+        index = keyword_index.get_keyword_index(conn)
+        self.assertEqual(index.version.partition("/")[2], "french")
+        self.assertEqual(keyword_index.keyword_index_status("G")["language"], "french")
+        # "annuelle" matches "annuel" only with French stemming.
+        hits = keyword_index.keyword_search(conn, "annuelle", 5)
+        self.assertEqual([c for c, _ in hits], ["c1"])
+        self.assertNotEqual(Analyzer("english").stem("annuelle"), Analyzer("english").stem("annuel"))
+
+    def test_little_latin_text_is_english(self):
+        self.assertEqual(detect_language(["当社の自己資本利益率（ROE）は上昇した。Net sales rose."]), "english")
+        self.assertEqual(detect_language([]), "english")
+
+    def test_english_wins_over_a_few_foreign_words(self):
+        text = "The company said that the sales of the new plans in the market were up. " * 3
+        self.assertEqual(detect_language([text, "le plan"]), "english")
+
+    def test_detected_language_is_kept_after_a_restart(self):
+        conn = _Conn({"c1": _FRENCH * 2})
+        keyword_index.build_keyword_index(conn)
+        keyword_index._indexes.clear()
+        keyword_index.keyword_search(conn, "actionnaire", 5)
+        self.assertEqual(conn.loads, 1)
+
+    def test_unknown_setting_uses_the_detected_language(self):
+        with mock.patch.object(keyword_index, "get_graphrag_config",
+                               side_effect=lambda g=None: {"keyword_search": True,
+                                                           "keyword_language": "klingon"}):
+            self.assertIsNone(keyword_index.language_setting("G"))
+
+
+class TestLanguageSettingRebuilds(_CacheTest):
+    def test_another_language_builds_the_index_again(self):
+        conn = _Conn({"c1": "les actionnaires", "c2": "net sales"})
+        keyword_index.build_keyword_index(conn)
+        language = {"value": "french"}
+        with mock.patch.object(keyword_index, "get_graphrag_config",
+                               side_effect=lambda g=None: {"keyword_search": True,
+                                                           "keyword_language": language["value"]}):
+            hits = keyword_index.keyword_search(conn, "actionnaire", 5)
+            self.assertEqual([c for c, _ in hits], ["c1"])
+            self.assertEqual(conn.loads, 2)
+            keyword_index._indexes.clear()  # a restart keeps the french index
+            keyword_index.keyword_search(conn, "actionnaire", 5)
+            self.assertEqual(conn.loads, 2)
