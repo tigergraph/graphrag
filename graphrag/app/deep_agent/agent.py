@@ -366,6 +366,20 @@ class DeepGraphRAGAgent:
             logger.warning(f"deep_agent: mcp tool discovery skipped: {exc}")
         return {}
 
+    def _registered_queries(self) -> Dict[str, object]:
+        """The graph's registered query tools, from its stored list
+        (empty when none). Makes no TigerGraph call."""
+        try:
+            from tools.gsql_query_tools import registered_query_tools
+            tools = registered_query_tools(self.graphname)
+            if tools:
+                logger.info(f"deep_agent: {len(tools)} registered query tool(s) "
+                            f"for graph={self.graphname}")
+            return tools
+        except Exception as exc:
+            logger.warning(f"deep_agent: registered query tools skipped: {exc}")
+            return {}
+
     def _instructions(self) -> tuple:
         """Operator-customized prompt text: the answer guidance of the chatbot
         response prompt and the Deep Agent's additional instructions."""
@@ -381,16 +395,18 @@ class DeepGraphRAGAgent:
                 extra = text
         return style, extra
 
-    def build(self, env: ToolEnv, external_tools: Dict[str, object], checkpointer, store):
+    def build(self, env: ToolEnv, external_tools: Dict[str, object], checkpointer, store,
+              registered_queries: Optional[Dict[str, object]] = None):
         """Assemble the Deep Agent graph for one request."""
         from deepagents import create_deep_agent
         from deepagents.backends import CompositeBackend, StateBackend, StoreBackend
         from langchain.agents.structured_output import ToolStrategy
 
         settings = agent_settings(self.graphrag_cfg)
-        groups = build_tools(env, external_tools)
+        groups = build_tools(env, external_tools, registered_queries)
         graphrag_tools, tg_tools, mcp_tools = groups["graphrag"], groups["tigergraph"], groups["mcp"]
-        all_tools = graphrag_tools + tg_tools + mcp_tools
+        registered_tools = groups["registered"]
+        all_tools = graphrag_tools + tg_tools + registered_tools + mcp_tools
         tool_names = {t.name for t in graphrag_tools}
 
         style, extra = self._instructions()
@@ -399,6 +415,7 @@ class DeepGraphRAGAgent:
         system_prompt = prompts.main_prompt(
             self.graphname, date.today().isoformat(), env.use_cypher, style, extra,
             long_term_memory=ltm, keyword_search="keyword_search" in tool_names,
+            registered_queries=bool(registered_tools),
             connector_guidance=connector,
         )
 
@@ -413,7 +430,8 @@ class DeepGraphRAGAgent:
                                    "installed analytics queries).",
                     "system_prompt": prompts.graph_analyst_prompt(
                         self.graphname, env.use_cypher, connector_guidance=connector),
-                    "tools": [by_name["get_graph_schema"], by_name["query_graph"]] + tg_tools,
+                    "tools": [by_name["get_graph_schema"], by_name["query_graph"]]
+                             + tg_tools + registered_tools,
                 },
                 {
                     "name": "document-researcher",
@@ -476,6 +494,7 @@ class DeepGraphRAGAgent:
                 progress=self.emit_progress,
             )
             external = self._external_tools(graph_ctx)
+            registered = self._registered_queries()
 
             # STM: a conversation id maps to a persistent thread. A request
             # without one (REST /query, /query_with_history) runs on a private
@@ -493,7 +512,7 @@ class DeepGraphRAGAgent:
             env.user_question = guidance_question(question, convo, prior)
             env.question = question or ""
 
-            agent = self.build(env, external, checkpointer, backends.store)
+            agent = self.build(env, external, checkpointer, backends.store, registered)
             config = {
                 "configurable": {"thread_id": tid},
                 "recursion_limit": settings.recursion_limit,
@@ -599,6 +618,7 @@ class DeepGraphRAGAgent:
     def _response(self, values: dict, env: ToolEnv, usage: _UsageCallback, tid: str,
                   hit_limit: bool, elapsed: float):
         from common.py_schemas import GraphRAGResponse
+        from common.utils.image_links import resolve_image_links
 
         answer, citations, answered = final_answer(values.get("messages") or [])
         if hit_limit and not answer:
@@ -641,7 +661,7 @@ class DeepGraphRAGAgent:
             query_sources["structured_source"] = {"tool": structured_rows["tool"],
                                                   "query": structured_rows.get("query", "")}
         return GraphRAGResponse(
-            natural_language_response=answer,
+            natural_language_response=resolve_image_links(answer, self.conn.graphname, self.llm),
             answered_question=answered,
             response_type="deep_agent",
             query_sources=query_sources,
