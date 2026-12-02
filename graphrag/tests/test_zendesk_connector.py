@@ -114,6 +114,24 @@ class Graph:
             if (vertex_type, vertex_id) in self.present
         ]
 
+    restppUrl = "http://tigergraph:14240/restpp"
+
+    def _req(self, method, url, skipCheck=False, resKey="results", **_kwargs):
+        # TigerGraph's REST read of one vertex, as connectors.stored sends it.
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        parts = urlparse(url)
+        vertex_type, vertex_id = (unquote(p) for p in parts.path.split("/vertices/", 1)[1].split("/", 1))
+        select = parse_qs(parts.query, keep_blank_values=True).get("select", [""])[0]
+        rows = self.getVerticesById(vertex_type, [vertex_id])
+        if not rows:
+            return {"error": True, "code": "601", "message": "not a valid vertex id"}
+        return {"error": False, "results": [
+            {"v_id": row["v_id"],
+             "attributes": {select: row["attributes"].get(select)} if select else {}}
+            for row in rows
+        ]}
+
     def getEdges(self, vertex_type, vertex_id, edge_type):
         targets = self.edges.get((vertex_type, vertex_id, edge_type), set())
         return [
