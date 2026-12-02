@@ -1059,28 +1059,30 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
             return result
         return """# GSQL Query Generation
 
-You are an expert in TigerGraph GSQL. Generate the GSQL query that retrieves the answer to: **{question}**.
+You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieves the answer to: **{question}**.
 
 ## Schema and History
 - **Schema**: {schema}
 - **History**: {history}
 
-## Construction Rules
-- Only use attributes in the schema. Never invent attributes.
-- Prefer attributes over primary IDs when the attribute name is more similar to a keyword in the question.
-- Keep the query minimal — fewest vertex types, edge types, and attributes possible.
-- Do NOT return attributes the question doesn't mention. If only a vertex is mentioned, return only the vertex.
-- Always use **double quotes** for strings.
-- Use aliases for `ORDER BY`. Aliases / attributes used in `ORDER BY` must also be in `PRINT`. Always specify `ASC` / `DESC` based on data type.
-- Avoid invalid queries based on errors in the history above.
-
-## Unsupported
-- **Clauses**: `CREATE`, `DELETE`, `INSERT`, `UPDATE`, `UPSERT`
-
 ## Output
-- The query must return both the entity from the question AND the requested data.
-- Aliases must NOT match vertex / edge types, operator / function names, or reserved keywords. Use multi-word underscore identifiers.
-- Output ONLY the GSQL query — no explanation.
+- Write ONLY the statements that go inside the query's braces. No `CREATE QUERY` or `INTERPRET QUERY` header, no `USE GRAPH`, no code fence, no explanation: the header is added for you.
+- The query only reads. Never `INSERT`, `UPDATE`, `DELETE` or `UPSERT`, never assign an attribute, never write to a file or the log. Keep results in accumulators.
+- Write strings in double quotes, with no single quotes or backslashes.
+
+## Construction Rules
+- Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.
+- Compare with `==`, not `=`.
+- Edges: an undirected edge is `-(EDGE:e)-`. A directed edge is `-(EDGE>:e)-` in its direction, and `-(<EDGE:e)-` when walked from its target end. Give each hop its own alias, or none.
+- A vertex set: `S = SELECT s FROM Type:s WHERE ...;` then `PRINT S;`, or `PRINT S[S.attr AS name];` for chosen attributes.
+- A table of values: `SELECT a.x AS x, count(*) AS n INTO T FROM Type:a GROUP BY a.x ORDER BY n DESC LIMIT 10;` then `PRINT T;`. `GROUP BY` repeats the expression, never its alias; `ORDER BY` and `LIMIT` go in the `SELECT`, never in `PRINT`.
+- Declare accumulators first, e.g. `SumAccum<INT> @@total;`, `SetAccum<VERTEX> @@seen;`. `ACCUM` runs once per matched path, so a sum over two or more hops counts a value once per path: collect the vertices into a set first, then sum over the set.
+- Count different things with `count(DISTINCT x)` or the size of a vertex set.
+- For the most or the least, `LIMIT 1` hides ties: find the top value, then every row equal to it.
+- Dates: `to_datetime("YYYY-MM-DD hh:mm:ss")`; date parts are `year(d)`, `month(d)`, `day(d)`, `hour(d)`.
+- Loops: `FOREACH` only over a collection, and a `WHILE` needs `LIMIT n DO` with n at most 10. No `FOREACH` over a `RANGE`, no loop inside a loop.
+- Return the entity from the question together with the requested data, and only the attributes the question needs. Add a `LIMIT` when listing many rows.
+- Avoid invalid queries based on errors in the history above. Each error gives the line and column of the problem.
 
 {query_guidance}"""
 

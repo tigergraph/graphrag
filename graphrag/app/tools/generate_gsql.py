@@ -24,6 +24,7 @@ from common.db.connections import get_schema_ver
 from common.db.schema_utils import render_schema_rep
 from common.logs.logwriter import LogWriter
 from common.logs.log import req_id_cv
+from tools.generate_cypher import strip_code_fence
 from tools.gsql_safety import write_check
 from tools.gsql_text import body_line, wrap_interpreted
 
@@ -41,6 +42,24 @@ _LINE_IN_ERROR = re.compile(r"\bline (\d+)")
 # Hints for run errors, as (error pattern, query pattern, hint). Added only for
 # mistakes seen in test and eval runs.
 _RUN_HINTS: tuple = ()
+
+
+_HEADER = re.compile(r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:DISTRIBUTED\s+)?|INTERPRET\s+)QUERY\b[^{]*\{",
+                     re.I)
+_USE_GRAPH = re.compile(r"^\s*USE\s+GRAPH\s+\w+\s*;?\s*\n?", re.I)
+
+
+def query_body(text: str) -> str:
+    """The query body in a model reply: without a code fence, a
+    ``USE GRAPH`` line or a query header the model wrote anyway. A body
+    that still holds anything else is left as it is for the write check to
+    refuse."""
+    body = strip_code_fence((text or "").replace("\r\n", "\n"))
+    body = _USE_GRAPH.sub("", body, count=1)
+    header = _HEADER.match(body)
+    if header and body.rstrip().endswith("}"):
+        body = body[header.end():body.rstrip().rfind("}")]
+    return body.strip()
 
 
 def run_error_hints_gsql(error: str, body: str) -> list:
@@ -225,7 +244,8 @@ class GenerateGSQL(BaseTool):
                 conversation history for context.
         Returns:
             str:
-                GSQL query for the question.
+                The statements inside the query's braces, with no header:
+                see ``tools.gsql_text`` for the header added around them.
         """
         PROMPT = PromptTemplate(
             template=self.llm.generate_gsql_prompt,
@@ -250,17 +270,16 @@ class GenerateGSQL(BaseTool):
             PROMPT, StrOutputParser(),
             {"question": question, "schema": schema, "history": history},
             caller_name="generate_gsql",
-        ).strip("```gsql").strip("```").strip()
+        )
+        body = query_body(out)
 
-        # Validate the LLM output looks like a GSQL query
-        out_upper = out.upper()
-        if not any(kw in out_upper for kw in ("SELECT", "FROM", "WHERE", "ACCUM", "INSTALL", "CREATE", "INTERPRET")):
+        # Validate the LLM output looks like a GSQL query body
+        if not re.search(r"\b(SELECT|PRINT)\b", body, re.I):
             LogWriter.info(f"request_id={req_id_cv.get()} EXIT generate_gsql - LLM did not produce a valid GSQL query")
-            raise ValueError(f"LLM did not produce a valid GSQL query: {out[:200]}")
+            raise ValueError(f"LLM did not produce a valid GSQL query: {body[:200]}")
 
-        gsql = "USE GRAPH " + self.conn.graphname + " "+ "\n" + out + "\n"
-        LogWriter.info(f"request_id={req_id_cv.get()} EXIT generate_gsql with:\n{gsql}")
-        return gsql
+        LogWriter.info(f"request_id={req_id_cv.get()} EXIT generate_gsql with:\n{body}")
+        return body
 
     def _run(self, question: str, history: Iterable[str]):
         """Run the GenerateGSQL tool.

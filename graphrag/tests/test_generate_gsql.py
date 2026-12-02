@@ -171,3 +171,51 @@ class TestGenerateAndRun(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQueryBody(unittest.TestCase):
+    def test_reply_forms(self):
+        cases = {
+            "plain": GOOD,
+            "fenced": f"```gsql\n{GOOD}\n```",
+            "use graph": f"USE GRAPH G\n{GOOD}",
+            "interpret header": f"INTERPRET QUERY () FOR GRAPH G {{\n{GOOD}\n}}",
+            "create header": f"```\nCREATE OR REPLACE QUERY q(STRING x) FOR GRAPH G {{\n{GOOD}\n}}\n```",
+            "windows lines": GOOD.replace("\n", "\r\n"),
+        }
+        for name, reply in cases.items():
+            with self.subTest(name):
+                self.assertEqual(gg.query_body(reply), GOOD)
+
+    def test_anything_else_is_left_for_the_write_check(self):
+        reply = f"{GOOD}\n}}\nCREATE QUERY evil() FOR GRAPH G {{ PRINT 1;"
+        self.assertTrue(gg.write_check(gg.query_body(reply)))
+
+
+class TestGenerator(unittest.TestCase):
+    def _tool(self, reply):
+        from common.llm_services.base_llm import LLM_Model
+        llm = mock.Mock(query_guidance_block="")
+        fake = mock.Mock(prompt_path="", _read_prompt_file=mock.Mock(return_value=None))
+        llm.generate_gsql_prompt = LLM_Model.generate_gsql_prompt.fget(fake)
+        llm.invoke_with_parser.return_value = reply
+        tool = gg.GenerateGSQL(mock.Mock(graphname="G"), llm)
+        return tool, llm
+
+    def test_returns_only_the_body(self):
+        snap = mock.Mock(schema_rep="Person(name STRING)", schema_version=1)
+        with mock.patch.object(gg, "render_schema_rep", return_value=snap):
+            tool, llm = self._tool(f"```gsql\nUSE GRAPH G\n{GOOD}\n```")
+            self.assertEqual(tool._run("who?", []), GOOD)
+        prompt, _, values = llm.invoke_with_parser.call_args[0][:3]
+        text = prompt.invoke(values).to_string()
+        self.assertIn("who?", text)
+        self.assertIn("Person(name STRING)", text)
+        self.assertIn("inside the query's braces", text)
+
+    def test_reply_without_a_query_is_an_error(self):
+        snap = mock.Mock(schema_rep="", schema_version=1)
+        with mock.patch.object(gg, "render_schema_rep", return_value=snap):
+            tool, _ = self._tool("I cannot answer that.")
+            with self.assertRaises(ValueError):
+                tool._run("who?", [])
