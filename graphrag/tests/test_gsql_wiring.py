@@ -141,5 +141,42 @@ class TestAgentBuilds(unittest.TestCase):
         self.assertIsNone(on.gsql_gen)
 
 
+class TestDeepAgent(unittest.TestCase):
+    def _tools(self, use_cypher, conn):
+        from deep_agent.tools import ToolEnv, build_tools
+        env = ToolEnv(graph_ctx=types.SimpleNamespace(conn=conn, graphrag_cfg={}), use_cypher=use_cypher)
+        return {t.name: t for t in build_tools(env)["tigergraph"]}
+
+    def test_gsql_tool_replaces_the_cypher_tool(self):
+        off = self._tools(False, mock.Mock(graphname="G"))
+        on = self._tools(True, mock.Mock(graphname="G"))
+        self.assertIn("run_gsql_query", off)
+        self.assertNotIn("run_cypher_query", off)
+        self.assertIn("run_cypher_query", on)
+        self.assertNotIn("run_gsql_query", on)
+
+    def test_prompts_name_the_tool_that_is_offered(self):
+        from deep_agent import prompts
+        self.assertIn("run_gsql_query", prompts.main_prompt("G", "2026-01-01", False))
+        self.assertNotIn("run_cypher_query", prompts.main_prompt("G", "2026-01-01", False))
+        self.assertIn("run_cypher_query", prompts.main_prompt("G", "2026-01-01", True))
+        self.assertIn("run_gsql_query", prompts.graph_analyst_prompt("G", False))
+
+    def test_gsql_tool_runs_a_read_and_refuses_a_write(self):
+        import json
+        conn = mock.Mock(graphname="G")
+        conn.checkQuerySemantic.return_value = {"warnings": [], "errors": []}
+        conn.runInterpretedQuery.return_value = _ROWS
+        tool = self._tools(False, conn)["run_gsql_query"]
+        ok = json.loads(tool.invoke({"gsql": f"```gsql\n{_BODY}\n```"}))
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["query"], _BODY)
+        self.assertIn("CREATE QUERY answer_question()", ok["saveable_query"])
+        refused = json.loads(tool.invoke({"gsql": "DELETE d FROM Document:d;"}))
+        self.assertFalse(refused["ok"])
+        self.assertIn("Refused", refused["errors"][0])
+        self.assertEqual(conn.runInterpretedQuery.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
