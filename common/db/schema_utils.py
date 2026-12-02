@@ -1485,14 +1485,17 @@ def build_allowed_schema(conn) -> AllowedSchema:
 
 
 async def render_schema_rep_async(
-    conn, exclude_structural: bool = False,
+    conn, exclude_structural: bool = False, exclude_types: Iterable[str] = (),
 ) -> AllowedSchema:
     """Async counterpart to :func:`render_schema_rep`. Used by the ECC
     pipeline where ``conn`` is an ``AsyncTigerGraphConnection`` (whose
     ``getVertexType`` / ``getEdgeType`` are coroutines).
 
     Same semantics as the sync version — see :func:`render_schema_rep`.
+    Vertex types in ``exclude_types`` are left out, with the edge pairs that
+    touch them.
     """
+    excluded = {str(t).casefold() for t in exclude_types or ()}
     from common.db.connections import get_schema_ver_async as _get_schema_ver_async
 
     try:
@@ -1513,6 +1516,7 @@ async def render_schema_rep_async(
         [v for v in all_verts if not is_structural_type(v)]
         if exclude_structural else list(all_verts)
     )
+    domain_verts = [v for v in domain_verts if str(v).casefold() not in excluded]
 
     vertex_attributes: dict = {}
     vertex_blocks: List[str] = []
@@ -1549,6 +1553,13 @@ async def render_schema_rep_async(
         except Exception:
             continue
         pairs = _collect_edge_pairs(einfo, exclude_structural)
+        if excluded:
+            pairs = [
+                (src, tgt) for src, tgt in pairs
+                if str(src).casefold() not in excluded and str(tgt).casefold() not in excluded
+            ]
+            if not pairs:
+                continue
         if exclude_structural and not pairs:
             continue
         domain_edge_types.append(edge)
@@ -1586,8 +1597,15 @@ async def render_schema_rep_async(
 
 # Back-compat alias for the ECC pipeline.
 async def build_allowed_schema_async(conn) -> AllowedSchema:
-    """Back-compat alias for ``render_schema_rep_async(conn, exclude_structural=True)``."""
-    return await render_schema_rep_async(conn, exclude_structural=True)
+    """The domain types entity extraction may create: the graph's
+    non-structural types, without the types its data-source connectors write
+    (see ``common.db.connector_types``)."""
+    from common.db.connector_types import connector_vertex_types
+
+    return await render_schema_rep_async(
+        conn, exclude_structural=True,
+        exclude_types=connector_vertex_types(getattr(conn, "graphname", "") or ""),
+    )
 
 
 async def read_type_metadata_async(conn) -> Tuple[dict, dict]:

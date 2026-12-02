@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from connectors.records import EdgeRecord, VertexRecord
+from connectors.stored import stored_values, stored_vertex_exists
 from connectors.upsert import upsert_payload
 
 from .mapper import jira_issue_vertex_id, ticket_vertex_id
@@ -34,16 +35,7 @@ def normalized_link(link: dict[str, Any]) -> tuple[str, str] | None:
 
 
 def _vertex_exists(conn, vertex_type: str, vertex_id: str) -> bool:
-    try:
-        found = conn.getVerticesById(vertex_type, [vertex_id])
-    except Exception as exc:
-        message = str(exc).lower()
-        if "not a valid vertex" in message or "does not exist" in message:
-            return False
-        raise
-    if isinstance(found, dict):
-        return bool(found)
-    return bool(found)
+    return stored_vertex_exists(conn, vertex_type, vertex_id)
 
 
 def _has_type(conn, method: str, name: str) -> bool:
@@ -101,16 +93,16 @@ def _replace_edges(conn, ticket_vertex: str, issue_vertices: set[str]) -> None:
 
 
 def _ticket_attributes(conn, ticket_vertex: str) -> dict[str, Any]:
-    try:
-        found = conn.getVerticesById("ZendeskTicket", [ticket_vertex]) or []
-    except Exception:
-        return {}
-    for row in found:
-        if isinstance(row, dict):
-            attributes = row.get("attributes") or {}
-            if str(row.get("v_id") or row.get("id") or "") == ticket_vertex or attributes:
-                return attributes
-    return {}
+    attributes: dict[str, Any] = {}
+    for name in ("subject", "description"):
+        try:
+            stored = stored_values(conn, "ZendeskTicket", [ticket_vertex], name)
+        except Exception:
+            return {}
+        if ticket_vertex not in stored:
+            return {}
+        attributes[name] = stored[ticket_vertex]
+    return attributes
 
 
 def _public_comment_text(conn, ticket_id: str) -> str:

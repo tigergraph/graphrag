@@ -12,6 +12,7 @@ from typing import Any
 
 from common.config import get_embedding_store
 from connectors.records import EdgeRecord, VertexRecord
+from connectors.stored import stored_values
 from connectors.upsert import upsert_payload
 
 from .client import COMMENT_FETCH_WORKERS, ZendeskAPIError, ZendeskClient
@@ -497,25 +498,8 @@ class ZendeskSyncService:
     ) -> dict[str, str]:
         if not vertex_ids:
             return {}
-        try:
-            rows = self.conn.getVerticesById(vertex_type, vertex_ids) or []
-        except Exception as exc:
-            message = str(exc).lower()
-            if "not a valid vertex" in message or "does not exist" in message:
-                return {}
-            raise
-        hashes: dict[str, str] = {}
-        for row in rows:
-            if isinstance(row, str):
-                hashes[row] = ""
-                continue
-            vertex_id = str(row.get("v_id") or row.get("id") or "")
-            attributes = row.get("attributes") or {}
-            value = attributes.get(attribute)
-            if isinstance(value, dict):
-                value = value.get("value")
-            hashes[vertex_id] = str(value or "")
-        return hashes
+        stored = stored_values(self.conn, vertex_type, vertex_ids, attribute)
+        return {vertex_id: str(value or "") for vertex_id, value in stored.items()}
 
     def _delete_chunks(self, vertex_type: str, vertex_id: str) -> None:
         chunk_ids = self._chunk_ids(vertex_type, vertex_id)
