@@ -40,7 +40,9 @@ RECORDS = (
     "Zendesk tickets are customer support cases. A ticket is named by its "
     "number or by words of its subject. The requester is requested, the "
     "assignee is assigned, and the customer is the Organization of the "
-    "requester."
+    "requester. Zendesk has no projects: group_name is the support team that "
+    "handles a ticket, so a project named in a question is never a Zendesk "
+    "group."
 )
 
 # How a bare number is looked up in Zendesk when the question names no source.
