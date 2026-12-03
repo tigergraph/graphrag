@@ -20,7 +20,6 @@ import { Input } from "@/components/ui/input";
 import { safeJson } from "@/utils/safeJson";
 import { pauseIdleTimer, pingIdleTimer, resumeIdleTimer } from "@/hooks/useIdleTimeout";
 import type { JiraSchemaStatus, JiraSource } from "@/types/dataSources";
-import ConnectorPromptGuide from "@/pages/setup/ConnectorPromptGuide";
 import RestoreApiTokenCard from "@/pages/setup/RestoreApiTokenCard";
 import ZendeskSourcesCard from "@/pages/setup/ZendeskSourcesCard";
 import ConfluenceSourcesCard from "@/pages/setup/ConfluenceSourcesCard";
@@ -1706,7 +1705,6 @@ const DataSourcesConfig: React.FC = () => {
                   </div>
                 ))}
               </div>
-              <ConnectorPromptGuide connectorType="jira_cloud" />
             </div>
           )}
         </div>
