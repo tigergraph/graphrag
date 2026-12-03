@@ -12,7 +12,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { safeJson } from "@/utils/safeJson";
 import type { JiraSchemaStatus, ZendeskSource } from "@/types/dataSources";
-import ConnectorPromptGuide from "@/pages/setup/ConnectorPromptGuide";
 import RestoreApiTokenCard from "@/pages/setup/RestoreApiTokenCard";
 
 const editingSourceKey = (graph: string) =>
@@ -1055,7 +1054,6 @@ const ZendeskSourcesCard: React.FC<{ graph: string }> = ({ graph }) => {
               );
             })}
           </div>
-          <ConnectorPromptGuide connectorType="zendesk" />
         </div>
       )}
       </DialogContent>
