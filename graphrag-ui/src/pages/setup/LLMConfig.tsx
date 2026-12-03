@@ -108,6 +108,15 @@ const PROVIDER_FIELDS: Record<string, ProviderConfig> = {
 };
 
 // Single provider list shared across all service Select dropdowns
+// Gemini 3 thinking levels; "default" sends none, so the model uses its own.
+const THINKING_LEVELS = [
+  { value: "default", label: "Default" },
+  { value: "minimal", label: "Minimal" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+];
+
 const LLM_PROVIDERS = [
   { value: "openai", label: "OpenAI" },
   { value: "azure", label: "Azure OpenAI" },
@@ -143,6 +152,7 @@ const LLMConfig = () => {
   // Optional USD per 1M tokens — when both set, override LangChain cost
   const [completionInputCostPer1m, setCompletionInputCostPer1m] = useState("");
   const [completionOutputCostPer1m, setCompletionOutputCostPer1m] = useState("");
+  const [completionThinkingLevel, setCompletionThinkingLevel] = useState("");
   
   const [embeddingProvider, setEmbeddingProvider] = useState("openai");
   const [embeddingConfig, setEmbeddingConfig] = useState<Record<string, string>>({});
@@ -161,6 +171,7 @@ const LLMConfig = () => {
   const [chatbotProviderConfig, setChatbotProviderConfig] = useState<Record<string, string>>({});
   const [chatbotModelName, setChatbotModelName] = useState("");
   const [chatbotTemperature, setChatbotTemperature] = useState("0");
+  const [chatbotThinkingLevel, setChatbotThinkingLevel] = useState("");
   const [chatbotInputCostPer1m, setChatbotInputCostPer1m] = useState("");
   const [chatbotOutputCostPer1m, setChatbotOutputCostPer1m] = useState("");
   const [globalChatInfo, setGlobalChatInfo] = useState({ llm_service: "", llm_model: "" });
@@ -212,7 +223,16 @@ const LLMConfig = () => {
       }
 
       const data = await response.json();
-      const llmConfig = data.llm_config;
+      // In graph scope the form shows the graph's own values: its overrides
+      // on top of the global config they inherit from.
+      const llmConfig = { ...data.llm_config };
+      if (effectiveScope === "graph" && data.graph_overrides) {
+        for (const [svc, override] of Object.entries(data.graph_overrides)) {
+          if (override && typeof override === "object") {
+            llmConfig[svc] = { ...(llmConfig[svc] || {}), ...(override as Record<string, any>) };
+          }
+        }
+      }
       setLlmConfigAccess(data.llm_config_access === "chatbot_only" ? "chatbot_only" : "full");
 
       // Store graph overrides when in per-graph scope
@@ -281,6 +301,7 @@ const LLMConfig = () => {
         setChatbotProvider(data.chatbot_config.llm_service?.toLowerCase() || defaultProv);
         setChatbotModelName(data.chatbot_config.llm_model || "");
         setChatbotTemperature(String(data.chatbot_config.model_kwargs?.temperature ?? "0"));
+        setChatbotThinkingLevel(data.chatbot_config.model_kwargs?.thinking_level || "");
         setChatbotInputCostPer1m(
           data.chatbot_config.input_cost_per_1m != null
             ? String(data.chatbot_config.input_cost_per_1m)
@@ -314,6 +335,7 @@ const LLMConfig = () => {
         setChatbotProvider(chatProv || defaultProv);
         setChatbotModelName(llmConfig.chat_service.llm_model || "");
         setChatbotTemperature(String(llmConfig.chat_service.model_kwargs?.temperature ?? "0"));
+        setChatbotThinkingLevel(llmConfig.chat_service.model_kwargs?.thinking_level || "");
         setChatbotInputCostPer1m(
           llmConfig.chat_service.input_cost_per_1m != null
             ? String(llmConfig.chat_service.input_cost_per_1m)
@@ -330,6 +352,7 @@ const LLMConfig = () => {
         setChatbotProvider(defaultProv);
         setChatbotModelName("");
         setChatbotTemperature("0");
+        setChatbotThinkingLevel("");
         setChatbotInputCostPer1m("");
         setChatbotOutputCostPer1m("");
         setChatbotProviderConfig({ ...baseConfig });
@@ -338,6 +361,7 @@ const LLMConfig = () => {
       // Canonical per-service state — both single and multi-provider UIs read these
       setCompletionProvider(completionProv || "openai");
       setCompletionDefaultModel(llmConfig.completion_service?.llm_model || "");
+      setCompletionThinkingLevel(llmConfig.completion_service?.model_kwargs?.thinking_level || "");
       setCompletionInputCostPer1m(
         llmConfig.completion_service?.input_cost_per_1m != null
           ? String(llmConfig.completion_service.input_cost_per_1m)
@@ -442,6 +466,42 @@ const LLMConfig = () => {
     return serviceConfig;
   };
 
+  /** model_kwargs of a chat model: the temperature, and for Gemini the
+   *  thinking level when one is chosen (empty = the model's default). */
+  const buildModelKwargs = (provider: string, temperature: number, thinkingLevel: string) => ({
+    temperature,
+    ...(provider === "genai" && thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+  });
+
+  const renderThinkingLevelField = (
+    provider: string,
+    value: string,
+    setValue: (v: string) => void,
+  ) => provider !== "genai" ? null : (
+    <div>
+      <label className="block text-sm font-medium mb-2 text-black dark:text-white">
+        Thinking Level
+      </label>
+      <Select
+        value={value || "default"}
+        onValueChange={(v) => { setValue(v === "default" ? "" : v); clearTestResults(); }}
+      >
+        <SelectTrigger className="dark:border-[#3D3D3D] dark:bg-background">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {THINKING_LEVELS.map((t) => (
+            <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+        How much Gemini 3 and later models reason before each step. Lower levels answer faster;
+        Default uses the model's own level. Not every model supports Minimal.
+      </p>
+    </div>
+  );
+
   /** Attach optional USD-per-1M rates when both fields are filled. */
   const attachTokenCosts = (svc: Record<string, any>, input: string, output: string) => {
     const inp = input.trim();
@@ -519,7 +579,7 @@ const LLMConfig = () => {
         llm_service: completionProvider,
         llm_model: completionDefaultModel,
         authentication_configuration: buildAuthConfig(completionProvider, completionConfig),
-        model_kwargs: { temperature: 0 },
+        model_kwargs: buildModelKwargs(completionProvider, 0, completionThinkingLevel),
         prompt_path: `./common/prompts/${getPromptPath(completionProvider)}/`,
         ...buildServiceConfig(completionProvider, completionConfig)
       };
@@ -562,7 +622,7 @@ const LLMConfig = () => {
           llm_service: chatbotProvider,
           llm_model: chatbotModelName,
           authentication_configuration: buildAuthConfig(chatbotProvider, chatbotProviderConfig),
-          model_kwargs: { temperature: parseFloat(chatbotTemperature) || 0 },
+          model_kwargs: buildModelKwargs(chatbotProvider, parseFloat(chatbotTemperature) || 0, chatbotThinkingLevel),
           ...buildServiceConfig(chatbotProvider, chatbotProviderConfig),
         };
         attachTokenCosts(
@@ -577,7 +637,7 @@ const LLMConfig = () => {
       const completionServiceConfig: any = {
         llm_service: completionProvider,
         llm_model: completionDefaultModel,
-        model_kwargs: { temperature: 0 },
+        model_kwargs: buildModelKwargs(completionProvider, 0, completionThinkingLevel),
         prompt_path: `./common/prompts/${getPromptPath(completionProvider)}/`,
         ...buildServiceConfig(completionProvider, completionConfig)
       };
@@ -614,7 +674,7 @@ const LLMConfig = () => {
         const chatTemp = parseFloat(chatbotTemperature) || 0;
         llmConfigData.chat_service = {
           ...(chatbotModelName.trim() ? { llm_model: chatbotModelName } : {}),
-          model_kwargs: { temperature: chatTemp },
+          model_kwargs: buildModelKwargs(completionProvider, chatTemp, chatbotThinkingLevel),
         };
         attachTokenCosts(
           llmConfigData.chat_service,
@@ -649,7 +709,7 @@ const LLMConfig = () => {
             llm_service: chatbotProvider,
             llm_model: chatbotModelName,
             authentication_configuration: buildAuthConfig(chatbotProvider, chatbotProviderConfig),
-            model_kwargs: { temperature: parseFloat(chatbotTemperature) || 0 },
+            model_kwargs: buildModelKwargs(chatbotProvider, parseFloat(chatbotTemperature) || 0, chatbotThinkingLevel),
             ...buildServiceConfig(chatbotProvider, chatbotProviderConfig),
           };
           attachTokenCosts(chatService, chatbotInputCostPer1m, chatbotOutputCostPer1m);
@@ -1082,6 +1142,8 @@ const LLMConfig = () => {
                       onChange={(e) => { setChatbotTemperature(e.target.value); clearTestResults(); }}
                     />
                   </div>
+
+                  {renderThinkingLevelField(chatbotProvider, chatbotThinkingLevel, setChatbotThinkingLevel)}
                 </div>
               </div>
             )}
@@ -1307,6 +1369,8 @@ const LLMConfig = () => {
                       setCompletionOutputCostPer1m,
                     )}
 
+                    {renderThinkingLevelField(completionProvider, completionThinkingLevel, setCompletionThinkingLevel)}
+
                     <hr className="border-gray-200 dark:border-[#3D3D3D]" />
 
                     <div>
@@ -1373,6 +1437,8 @@ const LLMConfig = () => {
                         Controls randomness of chatbot responses (0 = deterministic, higher = more creative)
                       </p>
                     </div>
+
+                    {useCustomChatbot && renderThinkingLevelField(completionProvider, chatbotThinkingLevel, setChatbotThinkingLevel)}
 
                     <hr className="border-gray-200 dark:border-[#3D3D3D]" />
 
@@ -1509,6 +1575,8 @@ const LLMConfig = () => {
                     setCompletionInputCostPer1m,
                     setCompletionOutputCostPer1m,
                   )}
+
+                  {renderThinkingLevelField(completionProvider, completionThinkingLevel, setCompletionThinkingLevel)}
                 </div>
               </div>
 
@@ -1601,6 +1669,8 @@ const LLMConfig = () => {
                           onChange={(e) => { setChatbotTemperature(e.target.value); clearTestResults(); }}
                         />
                       </div>
+
+                      {renderThinkingLevelField(chatbotProvider, chatbotThinkingLevel, setChatbotThinkingLevel)}
                     </>
                   )}
                 </div>

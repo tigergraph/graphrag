@@ -48,11 +48,20 @@ class GoogleGenAI(LLM_Model):
             ]
 
         model_name = config["llm_model"]
+        model_kwargs = config.get("model_kwargs") or {}
+        # Gemini 3 and later reason at the model's default thinking level
+        # (medium or high), which makes each step of the agent slow; the
+        # LLM config's model_kwargs "thinking_level" (minimal, low, medium,
+        # high) sets it. Earlier models take no thinking level.
+        level = model_kwargs.get("thinking_level")
+        thinking = {"thinking_level": level} if level and not str(
+            model_name).lower().startswith(("gemini-1", "gemini-2")) else {}
         self.llm = _ChatGoogleGenerativeAIWithoutAFC(
-            temperature=config["model_kwargs"]["temperature"],
+            temperature=model_kwargs.get("temperature", 0),
             model=model_name,
             timeout=None,
             max_retries=2,
+            **thinking,
         )
         self.prompt_path = config["prompt_path"]
         LogWriter.info(
