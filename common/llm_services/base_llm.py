@@ -723,10 +723,10 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         """``llm`` at the temperature structured output needs.
 
         Gemini 3 models can loop below temperature 1.0, so their structured
-        calls (planner, conversation check, triage) use 1.0 when the
-        configured temperature is lower. A per-call copy: answer generation
-        and ECC keep the configured temperature, and other models are
-        returned unchanged.
+        calls (planner, conversation check, triage) and the Deep Agent use
+        1.0 when the configured temperature is lower. A copy: answer
+        generation and ECC keep the configured temperature, and other models
+        are returned unchanged.
         """
         from common.llm_services.capabilities import (
             GEMINI_3_TEMPERATURE, gemini_loops_below_default_temperature,
@@ -740,7 +740,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         if model not in LLM_Model._structured_temperature_logged:
             LLM_Model._structured_temperature_logged.add(model)
             logger.info(
-                f"{model}: structured output uses temperature {GEMINI_3_TEMPERATURE} "
+                f"{model}: agent steps use temperature {GEMINI_3_TEMPERATURE} "
                 f"instead of {current} (Gemini 3 can loop below it)"
             )
         return llm.model_copy(update={"temperature": GEMINI_3_TEMPERATURE})

@@ -1,4 +1,4 @@
-"""Gemini 3 structured calls use temperature 1.0 (GML-2335)."""
+"""Gemini 3 structured calls and the Deep Agent use temperature 1.0."""
 import types
 import unittest
 
@@ -57,6 +57,36 @@ class TestStructuredCalls(unittest.TestCase):
         for model in ("gpt-5.4-mini", "gemini-2.5-flash", "claude-sonnet-4"):
             svc = _svc(model, 0)
             self.assertIs(svc.with_structured_temperature(svc.llm), svc.llm, model)
+
+
+class TestDeepAgent(unittest.TestCase):
+    def _built_model(self, model):
+        from unittest import mock
+        try:
+            from deep_agent import agent as da
+        except ImportError as exc:
+            self.skipTest(f"deep agent unavailable: {exc}")
+        svc = _svc(model, 0)
+        agent = object.__new__(da.DeepGraphRAGAgent)
+        agent.llm, agent.graphname, agent.user, agent._graphrag_cfg = svc, "g", "", None
+        agent.use_cypher = False
+        groups = {"graphrag": [], "tigergraph": [], "mcp": [], "registered": []}
+        settings = types.SimpleNamespace(subagents=False, long_term_memory=False)
+        env = types.SimpleNamespace(use_cypher=False)
+        with mock.patch.object(da, "build_tools", return_value=groups), \
+                mock.patch.object(da, "agent_settings", return_value=settings), \
+                mock.patch.object(da.DeepGraphRAGAgent, "_instructions", return_value=("", "")), \
+                mock.patch("deepagents.create_deep_agent", side_effect=lambda **kw: kw["model"]):
+            return svc, agent.build(env, {}, None, None)
+
+    def test_gemini_3_deep_agent_uses_1(self):
+        svc, built = self._built_model("gemini-3.5-flash")
+        self.assertEqual(built.temperature, 1.0)
+        self.assertEqual(svc.llm.temperature, 0)
+
+    def test_other_models_keep_their_temperature(self):
+        svc, built = self._built_model("gpt-5.4-mini")
+        self.assertIs(built, svc.llm)
 
 
 if __name__ == "__main__":
