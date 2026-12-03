@@ -767,6 +767,9 @@ class ExistingSchema:
     vertex_types: Set[str] = field(default_factory=set)
     edge_pairs: dict = field(default_factory=dict)
     directed_edges: Set[str] = field(default_factory=set)
+    # type name → {attribute name: TG type}. Absent key means the snapshot
+    # did not read attributes, so the diff must not invent ALTER statements.
+    vertex_attributes: dict = field(default_factory=dict)
 
     def has_vertex(self, name: str) -> bool:
         folded = name.casefold()
@@ -849,6 +852,43 @@ def _default_literal(tg_type: str) -> str:
     return '""'
 
 
+def _stored_attribute_types(metadata: dict) -> dict[str, str]:
+    """Map installed attribute names to their types, excluding the primary id."""
+    primary_id = (metadata.get("PrimaryId") or {}).get("AttributeName")
+    found: dict[str, str] = {}
+    for attribute in metadata.get("Attributes") or []:
+        name = attribute.get("AttributeName")
+        if not name or name == primary_id:
+            continue
+        attribute_type = (
+            (attribute.get("AttributeType") or {}).get("Name") or "STRING"
+        )
+        found[str(name).casefold()] = str(attribute_type).upper()
+    return found
+
+
+def _attributes_for(existing: ExistingSchema, vertex_name: str) -> dict[str, str] | None:
+    """Return installed attributes, or None when this snapshot did not read them."""
+    for name, attributes in existing.vertex_attributes.items():
+        if name.casefold() == vertex_name.casefold():
+            return attributes
+    return None
+
+
+def _read_vertex_attributes(conn, vertex_types) -> dict:
+    getter = getattr(conn, "getVertexType", None)
+    if not callable(getter):
+        return {}
+    found = {}
+    for name in vertex_types:
+        try:
+            metadata = getter(name) or {}
+        except Exception:
+            continue
+        found[name] = _stored_attribute_types(metadata)
+    return found
+
+
 def emit_add_statements(
     proposal: SchemaProposal,
     existing: Optional[ExistingSchema] = None,
@@ -874,9 +914,24 @@ def emit_add_statements(
 
     stmts: List[str] = []
 
-    # 1. New vertex types
+    # 1. New vertex types, or new attributes on a vertex that already exists.
     for v in proposal.vertices:
         if existing.has_vertex(v.name):
+            known = _attributes_for(existing, v.name)
+            if known is None:
+                continue
+            missing = [
+                attribute
+                for attribute in v.attributes
+                if attribute.name.casefold() not in known
+            ]
+            if missing:
+                columns = ", ".join(
+                    f"{attribute.name} {attribute.type}" for attribute in missing
+                )
+                stmts.append(
+                    f"ALTER VERTEX {v.name} ADD ATTRIBUTE ({columns})"
+                )
             continue
         attrs_part = ""
         if v.attributes:
@@ -937,6 +992,7 @@ def emit_add_statements(
 def emit_structural_link_alters(
     proposal: SchemaProposal,
     existing: Optional[ExistingSchema] = None,
+    link_vertices: Iterable[str] = (),
 ) -> List[str]:
     """For every domain vertex in *proposal*, emit ``ALTER EDGE … ADD
     PAIR`` statements that connect it to the GraphRAG core via the
@@ -970,21 +1026,29 @@ def emit_structural_link_alters(
     has_chunk = existing.has_vertex("DocumentChunk")
     has_community = existing.has_vertex("Community")
 
+    # Domain vertex types already on the graph (reused instead of added,
+    # e.g. after an earlier install stopped part way) still need their
+    # structural links.
+    names: List[str] = [v.name for v in proposal.vertices]
+    for name in link_vertices or ():
+        if existing.has_vertex(name) and name not in names:
+            names.append(name)
+
     stmts: List[str] = []
-    for v in proposal.vertices:
+    for name in names:
         # CONTAINS_ENTITY: Document / DocumentChunk → <vt>
-        if has_doc and not existing.has_edge_pair("CONTAINS_ENTITY", "Document", v.name):
+        if has_doc and not existing.has_edge_pair("CONTAINS_ENTITY", "Document", name):
             stmts.append(
-                f"ALTER EDGE CONTAINS_ENTITY ADD PAIR (FROM Document, TO {v.name})"
+                f"ALTER EDGE CONTAINS_ENTITY ADD PAIR (FROM Document, TO {name})"
             )
-        if has_chunk and not existing.has_edge_pair("CONTAINS_ENTITY", "DocumentChunk", v.name):
+        if has_chunk and not existing.has_edge_pair("CONTAINS_ENTITY", "DocumentChunk", name):
             stmts.append(
-                f"ALTER EDGE CONTAINS_ENTITY ADD PAIR (FROM DocumentChunk, TO {v.name})"
+                f"ALTER EDGE CONTAINS_ENTITY ADD PAIR (FROM DocumentChunk, TO {name})"
             )
         # IN_COMMUNITY: <vt> → Community
-        if has_community and not existing.has_edge_pair("IN_COMMUNITY", v.name, "Community"):
+        if has_community and not existing.has_edge_pair("IN_COMMUNITY", name, "Community"):
             stmts.append(
-                f"ALTER EDGE IN_COMMUNITY ADD PAIR (FROM {v.name}, TO Community)"
+                f"ALTER EDGE IN_COMMUNITY ADD PAIR (FROM {name}, TO Community)"
             )
     return stmts
 
@@ -1069,6 +1133,7 @@ def read_existing_schema(conn) -> ExistingSchema:
 
     vertex_types = conn.getVertexTypes() or []
     snapshot.vertex_types = set(vertex_types)
+    snapshot.vertex_attributes = _read_vertex_attributes(conn, vertex_types)
 
     for et_name in conn.getEdgeTypes() or []:
         meta = conn.getEdgeType(et_name) or {}
@@ -1193,6 +1258,14 @@ async def read_existing_schema_async(conn) -> "ExistingSchema":
     """
     snapshot = ExistingSchema()
     snapshot.vertex_types = set(await conn.getVertexTypes() or [])
+    getter = getattr(conn, "getVertexType", None)
+    if callable(getter):
+        for name in snapshot.vertex_types:
+            try:
+                metadata = await getter(name) or {}
+            except Exception:
+                continue
+            snapshot.vertex_attributes[name] = _stored_attribute_types(metadata)
     for et_name in await conn.getEdgeTypes() or []:
         meta = await conn.getEdgeType(et_name) or {}
         pairs: Set[Tuple[str, str]] = set()
@@ -1412,14 +1485,17 @@ def build_allowed_schema(conn) -> AllowedSchema:
 
 
 async def render_schema_rep_async(
-    conn, exclude_structural: bool = False,
+    conn, exclude_structural: bool = False, exclude_types: Iterable[str] = (),
 ) -> AllowedSchema:
     """Async counterpart to :func:`render_schema_rep`. Used by the ECC
     pipeline where ``conn`` is an ``AsyncTigerGraphConnection`` (whose
     ``getVertexType`` / ``getEdgeType`` are coroutines).
 
     Same semantics as the sync version — see :func:`render_schema_rep`.
+    Vertex types in ``exclude_types`` are left out, with the edge pairs that
+    touch them.
     """
+    excluded = {str(t).casefold() for t in exclude_types or ()}
     from common.db.connections import get_schema_ver_async as _get_schema_ver_async
 
     try:
@@ -1440,6 +1516,7 @@ async def render_schema_rep_async(
         [v for v in all_verts if not is_structural_type(v)]
         if exclude_structural else list(all_verts)
     )
+    domain_verts = [v for v in domain_verts if str(v).casefold() not in excluded]
 
     vertex_attributes: dict = {}
     vertex_blocks: List[str] = []
@@ -1476,6 +1553,13 @@ async def render_schema_rep_async(
         except Exception:
             continue
         pairs = _collect_edge_pairs(einfo, exclude_structural)
+        if excluded:
+            pairs = [
+                (src, tgt) for src, tgt in pairs
+                if str(src).casefold() not in excluded and str(tgt).casefold() not in excluded
+            ]
+            if not pairs:
+                continue
         if exclude_structural and not pairs:
             continue
         domain_edge_types.append(edge)
@@ -1513,8 +1597,15 @@ async def render_schema_rep_async(
 
 # Back-compat alias for the ECC pipeline.
 async def build_allowed_schema_async(conn) -> AllowedSchema:
-    """Back-compat alias for ``render_schema_rep_async(conn, exclude_structural=True)``."""
-    return await render_schema_rep_async(conn, exclude_structural=True)
+    """The domain types entity extraction may create: the graph's
+    non-structural types, without the types its data-source connectors write
+    (see ``common.db.connector_types``)."""
+    from common.db.connector_types import connector_vertex_types
+
+    return await render_schema_rep_async(
+        conn, exclude_structural=True,
+        exclude_types=connector_vertex_types(getattr(conn, "graphname", "") or ""),
+    )
 
 
 async def read_type_metadata_async(conn) -> Tuple[dict, dict]:
@@ -1614,10 +1705,15 @@ def apply_proposal(
     proposal: SchemaProposal,
     job_name: Optional[str] = None,
     progress: Optional[Callable[[str], None]] = None,
+    link_vertices: Iterable[str] = (),
     install_retrievers: bool = True,
 ) -> dict:
     """Diff *proposal* against the current schema on *conn* and apply the
     additive delta as a single atomic ``SCHEMA_CHANGE JOB``.
+
+    *link_vertices* names domain vertex types that are already on the graph
+    and were left out of *proposal* (reused); their structural links are
+    added too.
 
     With ``install_retrievers=False`` the templated retrievers are left to
     the caller, which graph setup uses to create and install every query
@@ -1660,7 +1756,7 @@ def apply_proposal(
         vertex_types=set(existing.vertex_types) | {v.name for v in proposal.vertices},
         edge_pairs=dict(existing.edge_pairs),
     )
-    structural_stmts = emit_structural_link_alters(proposal, augmented)
+    structural_stmts = emit_structural_link_alters(proposal, augmented, link_vertices)
     statements = domain_stmts + structural_stmts
     summary = summarize(proposal)
 
