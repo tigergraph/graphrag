@@ -44,6 +44,8 @@ from tools.tool_registry import ToolSpec
 logger = logging.getLogger(__name__)
 
 TOOL_PREFIX = "graphrag__gsql__"
+# Model providers accept tool names of at most 64 characters.
+MAX_QUERY_NAME = 64 - len(TOOL_PREFIX)
 BLOCK_START = "[GRAPHRAG_TOOL]"
 BLOCK_END = "[/GRAPHRAG_TOOL]"
 TOOLS_FILE = "query_tools.json"
@@ -72,6 +74,30 @@ def tool_name_for(query_name: str) -> str:
 
 def valid_query_name(name: str) -> bool:
     return bool(_NAME_RE.match(name or ""))
+
+
+_own_queries: Optional[frozenset] = None
+
+
+def graphrag_query_names() -> frozenset:
+    """Names of the queries GraphRAG installs itself (the files under
+    ``common/gsql``). They are not offered as tools: GraphRAG installs them
+    again on a rebuild or a repair."""
+    global _own_queries
+    if _own_queries is None:
+        import common
+        root = os.path.join(os.path.dirname(os.path.abspath(common.__file__)), "gsql")
+        names = set()
+        for _, _, files in os.walk(root):
+            names.update(f[:-5] for f in files if f.endswith(".gsql"))
+        _own_queries = frozenset(names)
+    return _own_queries
+
+
+def user_query_names(names) -> list[str]:
+    """``names`` without GraphRAG's own queries, sorted."""
+    own = graphrag_query_names()
+    return sorted(n for n in names if n not in own)
 
 
 # --------------------------------------------------------------------------
@@ -330,6 +356,9 @@ def _fingerprint(description: str, params: list[dict]) -> str:
 
 def evaluate_query(name: str, desc_row: Optional[dict], typed: Optional[list]) -> dict:
     """One query's state: ``{"name", "ok", "reason", "tool"}``."""
+    if len(name) > MAX_QUERY_NAME:
+        return {"name": name, "ok": False, "tool": None,
+                "reason": f"the query name is longer than {MAX_QUERY_NAME} characters"}
     if desc_row is None:
         return {"name": name, "ok": False, "reason": "no description", "tool": None}
     fields, _, problem = parse_tool_block(desc_row.get("description"))
@@ -355,7 +384,8 @@ def discover(conn, graphname: str, registered: dict[str, dict]) -> dict:
     missing, or whose description or parameters changed, are marked."""
     from common.db.migrate import get_installed_query_names
 
-    installed = sorted(get_installed_query_names(conn, graphname))
+    all_installed = get_installed_query_names(conn, graphname)
+    installed = user_query_names(all_installed)
     rows = read_descriptions(conn, graphname, installed)
     matching, skipped = [], []
     for name in installed:
@@ -381,7 +411,7 @@ def discover(conn, graphname: str, registered: dict[str, dict]) -> dict:
             status = "registered" if saved.get("fingerprint") == tool["fingerprint"] else "changed"
         matching.append({**tool, "name": name, "status": status})
     missing = [{"name": n, "reason": "the query is not installed"}
-               for n in sorted(registered) if n not in set(installed)]
+               for n in sorted(registered) if n not in all_installed]
     for s in skipped:
         if s.get("registered"):
             s["reason"] = f"registered, but {s['reason']}"
@@ -392,7 +422,8 @@ def discover(conn, graphname: str, registered: dict[str, dict]) -> dict:
 # Stage 2: the stored tool list
 # --------------------------------------------------------------------------
 
-_lock = threading.Lock()
+# Held for each change of a stored list: read, change and save.
+_lock = threading.RLock()
 _cache: dict[str, tuple[float, dict]] = {}
 
 
@@ -440,10 +471,14 @@ def register(conn, graphname: str, names: list[str], user: Optional[str]) -> dic
     from common.db.migrate import get_installed_query_names
 
     installed = get_installed_query_names(conn, graphname)
-    rows = read_descriptions(conn, graphname, [n for n in names if n in installed])
-    tools = dict(load_registered(graphname))
+    own = graphrag_query_names()
+    rows = read_descriptions(conn, graphname, [n for n in names if n in installed and n not in own])
+    new_tools: dict[str, dict] = {}
     done, failed = [], []
     for name in names:
+        if name in own:
+            failed.append({"name": name, "reason": "GraphRAG installs this query itself"})
+            continue
         if name not in installed:
             failed.append({"name": name, "reason": "the query is not installed"})
             continue
@@ -456,18 +491,25 @@ def register(conn, graphname: str, names: list[str], user: Optional[str]) -> dic
         if not state["ok"]:
             failed.append({"name": name, "reason": state["reason"]})
             continue
-        tools[name] = {**state["tool"], "registered_at": int(time.time()), "registered_by": user}
+        new_tools[name] = {**state["tool"], "registered_at": int(time.time()),
+                           "registered_by": user}
         done.append(name)
     if done:
-        save_registered(graphname, tools)
+        # TigerGraph is read above, without the lock; the list is read and
+        # saved under it, so a concurrent change is kept.
+        with _lock:
+            tools = dict(load_registered(graphname))
+            tools.update(new_tools)
+            save_registered(graphname, tools)
     return {"registered": done, "failed": failed}
 
 
 def unregister(graphname: str, names: list[str]) -> list[str]:
-    tools = dict(load_registered(graphname))
-    removed = [n for n in names if tools.pop(n, None) is not None]
-    if removed:
-        save_registered(graphname, tools)
+    with _lock:
+        tools = dict(load_registered(graphname))
+        removed = [n for n in names if tools.pop(n, None) is not None]
+        if removed:
+            save_registered(graphname, tools)
     return removed
 
 
@@ -547,6 +589,29 @@ def _make_runner(graphname: str, tool: dict):
 
     _fn.__name__ = f"run_{name}"
     return _fn
+
+
+# Rules the Planned and Reactive agents get only when the graph has
+# registered query tools.
+REACT_RULES = """
+
+## Registered query tools
+- A graphrag__gsql__* tool runs an installed GSQL query that an administrator registered for this graph. Its description says what it returns and when to use it.
+- Call one when its description matches the question or a part of it, and use other tools for the remaining parts. Do not call one only because it is listed.
+- A matching registered query can answer a structured-data request on its own, without a vector search first."""
+
+PLANNER_RULES = """
+
+## Registered query tools
+- INSTALLED (graphrag__gsql__*): an installed GSQL query that an administrator registered for this graph. Its description says what it returns and when to use it.
+- Plan one only when its description matches the question or a part of it, and plan other retrieval for the remaining parts. Do not plan one only because it is listed.
+- A question that a matching registered query fully answers is a structured-data request and needs no vector search step. When it also needs supporting passages, plan both, in any order."""
+
+
+def has_registered_tools(ctx) -> bool:
+    """The request's tools include registered query tools."""
+    return any(str(name).startswith(TOOL_PREFIX)
+               for name in (getattr(ctx, "external_tools", None) or {}))
 
 
 def registered_query_tools(graphname: str) -> dict[str, ToolSpec]:

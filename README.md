@@ -549,7 +549,7 @@ UPDATE DESCRIPTION OF QUERY orders_per_month "[GRAPHRAG_TOOL]\nReturns: ...\nUse
 UPDATE DESCRIPTION OF QUERY_PARAM orders_per_month.since "First day of the period, YYYY-MM-DD, such as 2024-01-31"
 ```
 
-The Describe tab writes the same description, can create and install a new query from its GSQL first, and **Remove tool description** removes only the block.
+The Describe tab writes the same description, and **Remove tool description** removes only the block. The Describe tab can also create a new query from its GSQL: the query is installed in the background, which can take a few minutes, and its description is saved when the install finishes. A query name can have at most 48 characters. The queries that GraphRAG installs itself are not listed and cannot become tools.
 
 **Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the installed queries once and lists those with a valid block, and the others with the reason they were skipped. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
 
@@ -563,7 +563,8 @@ A tool's result is cut to its first 30,000 characters of JSON, and the agent is 
 |---|---|---|
 | GET | `/ui/{graph}/query_descriptions` | The names of the installed queries. Admin. |
 | GET | `/ui/{graph}/query_descriptions/{query}` | A query's tool block, other description text and parameters. Admin. |
-| POST | `/ui/{graph}/query_descriptions` | Write the tool block and parameter descriptions; with `gsql`, create and install a new query first (refused for a query that already exists). Admin. |
+| POST | `/ui/{graph}/query_descriptions` | Write the tool block and parameter descriptions; with `gsql`, create a new query first and install it in the background (refused for a query that already exists). Admin. |
+| GET | `/ui/{graph}/query_descriptions/{query}/install` | The state of a new query that installs in the background: `installing`, `done`, `failed`, or `unknown` when no install was started since the service started. Admin. |
 | POST | `/ui/{graph}/query_descriptions/remove` | Remove only the tool block. Admin. |
 | POST | `/ui/{graph}/query_tools/discover` | List the installed queries with a valid block and the skipped ones. Admin. |
 | GET | `/ui/{graph}/query_tools` | The registered tools. |

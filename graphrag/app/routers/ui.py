@@ -2255,8 +2255,8 @@ def _query_tool_conn(creds, graphname: str):
     return conn
 
 
-def _query_name_or_400(name) -> str:
-    from tools.gsql_query_tools import valid_query_name
+def _query_name_or_400(name, new_tool: bool = True) -> str:
+    from tools.gsql_query_tools import MAX_QUERY_NAME, graphrag_query_names, valid_query_name
 
     name = str(name or "").strip()
     if not valid_query_name(name):
@@ -2265,7 +2265,47 @@ def _query_name_or_400(name) -> str:
             detail=f"Invalid query name '{name}'. Use letters, digits and underscores; "
             "start with a letter or underscore.",
         )
+    if not new_tool:
+        return name
+    if len(name) > MAX_QUERY_NAME:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query name '{name}' is too long. Use at most {MAX_QUERY_NAME} characters.",
+        )
+    if name in graphrag_query_names():
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{name}' is a query that GraphRAG installs itself; it cannot be a tool.",
+        )
     return name
+
+
+# New queries installing in the background: (graph, query) -> state.
+_query_installs: dict[tuple[str, str], dict] = {}
+_query_installs_lock = threading.Lock()
+
+
+def _install_and_describe(conn, graphname: str, name: str, fields: dict,
+                          param_descriptions: dict) -> None:
+    """Install a new query, then write its description; record the outcome."""
+    from common.db.query_install import install_query_set
+    from tools import gsql_query_tools as qt
+
+    key = (graphname, name)
+    try:
+        install_query_set(conn, [name])
+    except Exception as exc:
+        logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+        state = {"status": "failed", "error": f"Created but failed to install: {concise_gsql_error(exc)}"}
+    else:
+        try:
+            qt.write_description(conn, graphname, name, fields, param_descriptions)
+            state = {"status": "done", "error": None}
+        except Exception as exc:
+            state = {"status": "failed",
+                     "error": f"Installed, but the description was not saved: {exc}"}
+    with _query_installs_lock:
+        _query_installs[key] = {**_query_installs.get(key, {}), **state, "finished": time.time()}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions")
@@ -2281,7 +2321,8 @@ def ui_list_installed_queries(
         names = get_installed_query_names(_query_tool_conn(creds, graphname), graphname)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not list queries: {exc}") from exc
-    return {"queries": sorted(names)}
+    from tools.gsql_query_tools import user_query_names
+    return {"queries": user_query_names(names)}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}")
@@ -2325,9 +2366,10 @@ def ui_save_query_description(
     payload: Annotated[dict | None, Body()] = None,
 ):
     """Stage 1: write a query's tool block and parameter descriptions. With
-    ``gsql``, create and install the query first. Does not register a tool."""
+    ``gsql``, create the query, then install it and write its description in
+    the background (``status: installing``; see the install route). Does not
+    register a tool."""
     from common.db.migrate import get_installed_query_names
-    from common.db.query_install import install_query_set
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
@@ -2342,7 +2384,6 @@ def ui_save_query_description(
         raise HTTPException(status_code=400, detail="param_descriptions must be an object.")
     gsql = str(body.get("gsql") or "").strip()
     conn = _query_tool_conn(creds, graphname)
-    created = False
     if gsql and name in get_installed_query_names(conn, graphname):
         raise HTTPException(
             status_code=400,
@@ -2350,16 +2391,24 @@ def ui_save_query_description(
             "a new query; change an existing query in TigerGraph.",
         )
     if gsql:
+        key = (graphname, name)
+        with _query_installs_lock:
+            if _query_installs.get(key, {}).get("status") == "installing":
+                raise HTTPException(status_code=409,
+                                    detail=f"Query '{name}' is already being installed.")
         _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
-        try:
-            install_query_set(conn, [name])
-        except Exception as exc:
-            logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
-            raise HTTPException(
-                status_code=400,
-                detail=f"Created but failed to install: {concise_gsql_error(exc)}",
-            ) from exc
-        created = True
+        # Installing can take minutes, longer than a request may wait. The
+        # query is installed in the background, then its description is
+        # written; the page asks for the outcome.
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "installing", "error": None,
+                                    "started": time.time()}
+        threading.Thread(
+            target=_install_and_describe,
+            args=(conn, graphname, name, fields, param_descriptions),
+            name=f"install-{graphname}-{name}", daemon=True,
+        ).start()
+        return {"name": name, "created": True, "status": "installing", "registered": False}
     if name not in get_installed_query_names(conn, graphname):
         raise HTTPException(
             status_code=400,
@@ -2370,7 +2419,23 @@ def ui_save_query_description(
         qt.write_description(conn, graphname, name, fields, param_descriptions)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"name": name, "created": created, "registered": name in qt.load_registered(graphname)}
+    return {"name": name, "created": False, "status": "done",
+            "registered": name in qt.load_registered(graphname)}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_query_install_status(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: the state of a new query installing in the background:
+    ``installing``, ``done`` or ``failed`` (with ``error``), or ``unknown``."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    with _query_installs_lock:
+        state = dict(_query_installs.get((graphname, name)) or {"status": "unknown", "error": None})
+    return {"name": name, "status": state["status"], "error": state.get("error")}
 
 
 @router.post(route_prefix + "/{graphname}/query_descriptions/remove")
@@ -2421,11 +2486,11 @@ def ui_discover_query_tools(
         raise HTTPException(status_code=400, detail=f"Discover failed: {exc}") from exc
 
 
-def _names_from(payload) -> list[str]:
+def _names_from(payload, new_tools: bool = True) -> list[str]:
     names = (payload or {}).get("names") or []
     if isinstance(names, str):
         names = [names]
-    names = [_query_name_or_400(n) for n in names]
+    names = [_query_name_or_400(n, new_tools) for n in names]
     if not names:
         raise HTTPException(status_code=400, detail="Select at least one query.")
     return names
@@ -2460,7 +2525,7 @@ def ui_unregister_query_tools(
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
-    return {"unregistered": qt.unregister(graphname, _names_from(payload))}
+    return {"unregistered": qt.unregister(graphname, _names_from(payload, new_tools=False))}
 
 
 @router.post(route_prefix + "/{graphname}/initialize_graph")
