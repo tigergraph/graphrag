@@ -17,18 +17,25 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from connectors import cross_source_prompts
+from connectors.confluence import prompts as confluence_prompts
 from connectors.jira import prompts as jira_prompts
 from connectors.zendesk import prompts as zendesk_prompts
 
 _CONNECTORS = {
-    module.NAME: module for module in (jira_prompts, zendesk_prompts)
+    module.NAME: module
+    for module in (confluence_prompts, jira_prompts, zendesk_prompts)
 }
 cross_source_prompts.PAIRS[frozenset({"jira", "zendesk"})] = zendesk_prompts.JIRA_PAIR
+cross_source_prompts.PAIRS[frozenset({"confluence", "jira"})] = confluence_prompts.JIRA_PAIR
+cross_source_prompts.PAIRS[frozenset({"confluence", "zendesk"})] = (
+    confluence_prompts.ZENDESK_PAIR
+)
 # A record type another connector links to stays visible to that connector's
 # questions, e.g. a Jira question can read the ZendeskTicket on links_issue.
 cross_source_prompts.LINKED_TYPES.update({
-    "jira": {"ZendeskTicket"},
-    "zendesk": {"JiraIssue"},
+    "jira": {"ZendeskTicket", "ConfluencePage"},
+    "zendesk": {"JiraIssue", "ConfluencePage"},
+    "confluence": {"JiraIssue", "ZendeskTicket"},
 })
 
 _SPACED_JIRA_KEY = re.compile(r"\b([A-Za-z][A-Za-z0-9]+)\s*-\s*(\d+)\b")
@@ -120,6 +127,11 @@ _SHARED = {
         "- An answer about what many records show, such as recurring "
         "problems, groups them into at most five themes, each one or two "
         "lines with its record ids, and stays under about 300 words.\n"
+        "- Keep any answer under about 300 words unless the question asks "
+        "for a full list or step-by-step instructions; then give the list or "
+        "the steps without extra commentary.\n"
+        "- End with the answer, not with an offer of more lookups: never "
+        "close with a line such as \"If you want, I can...\".\n"
         "- A yes-or-no, count, or existence question is answered with the "
         "answer and its number. List records only when the question asks for "
         "them or the answer is yes and names a few.\n"
@@ -172,9 +184,7 @@ _AGENT = (
     "- Answer only what the question asks. Leave out records you checked that "
     "do not match, and do not describe how you searched. A summary of a "
     "record gives what it is, its current state, the key findings, and the "
-    "latest discussion, in a few short paragraphs or bullets. End with the "
-    "answer, not with an offer of more lookups: never close with a line such "
-    "as \"If you want, I can...\"."
+    "latest discussion, in a few short paragraphs or bullets."
 )
 
 # The user's question while an agent works on it. Tools that generate a query
