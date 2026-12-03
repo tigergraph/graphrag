@@ -333,6 +333,16 @@ class _CypherArgs(BaseModel):
                         "using the exact type and attribute names of the schema. Add LIMIT.")
 
 
+class _GsqlArgs(BaseModel):
+    gsql: str = Field(description="Only the statements of a read-only GSQL query, as they go "
+                      "inside the query's braces, with no header and no USE GRAPH, using the "
+                      "exact type and attribute names of the schema. Compare with ==, and "
+                      "compare text in lower case, e.g. lower(a.status) == \"done\". Keep "
+                      "every filter the question names. To list what is linked across hops, "
+                      "walk them in one path and collect rows in a SetAccum<STRING> in ACCUM. "
+                      "PRINT the results, and add LIMIT when listing.")
+
+
 def _limit(value) -> int:
     try:
         return max(1, min(int(value), MAX_ROWS))
@@ -527,6 +537,40 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
             description="Run your own read-only openCypher query on TigerGraph. Read "
                         "get_graph_schema first. Queries that change data are rejected. "
                         "Use it when query_graph does not return what you need."))
+    else:
+        def run_gsql_query(gsql: str) -> str:
+            from tools.generate_gsql import check_gsql, query_body, run_error_hints_gsql, run_gsql
+            from tools.gsql_text import DEFAULT_QUERY_NAME, wrap_created
+
+            def body():
+                q = query_body(gsql)
+                errors = check_gsql(conn, q)
+                if errors:
+                    return {"ok": False, "summary": "the query was rejected", "errors": errors,
+                            "query": q}
+                try:
+                    rows = run_gsql(conn, q)
+                except Exception as exc:
+                    return {"ok": False, "summary": f"the query failed: {str(exc)[:800]}",
+                            "hints": run_error_hints_gsql(str(exc), q), "query": q}
+                from common.utils.query_results import is_empty_result
+                empty = is_empty_result(rows)
+                out = {"ok": not empty, "summary": "no rows" if empty else "rows returned",
+                       "result": rows, "query": q}
+                if not empty:
+                    out["saveable_query"] = wrap_created(conn.graphname, DEFAULT_QUERY_NAME, q)
+                return out
+            return _run_tool(env, "run_gsql_query", "Querying the knowledge graph",
+                             {"gsql": gsql}, body)
+
+        out.append(StructuredTool.from_function(
+            run_gsql_query, name="run_gsql_query", args_schema=_GsqlArgs,
+            description="Run your own read-only GSQL query on TigerGraph and get up to "
+                        "20 rows of each printed result with its total count. Read "
+                        "get_graph_schema first. Send only the statements inside the query's "
+                        "braces: the header is added. Queries that change data, write files "
+                        "or loop long are rejected with the reason. Use it when query_graph "
+                        "does not return what you need."))
     return out
 
 
