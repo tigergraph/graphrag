@@ -150,16 +150,36 @@ _SHARED = {
 _UNNAMED = {
     "planner": (
         "## Source guidance\n"
-        "The question names no source. Use every installed source below whose "
-        "records fit the question, following that source's guidance. Ask the "
-        "user which source they mean only when the question is about one "
-        "record that it does not identify."
+        "The question names no source. Decide which source it is about from "
+        "the question and the conversation before you query:\n"
+        "- What the question names decides it: a Jira project code (ABC, as in "
+        "ABC-123), an epic, a sprint, or an issue key means Jira; a customer, "
+        "an organization, a requester, or a support case means Zendesk; a "
+        "page, a space, or a written document such as an RCA, a design doc, "
+        "or a test plan means Confluence.\n"
+        "- A follow-up keeps the source of the questions before it, unless it "
+        "names another one.\n"
+        "- Some words fit more than one source: Jira issues and Zendesk "
+        "tickets are both called tickets, and both have a status, a priority, "
+        "an assignee, and comments. When nothing in the question or the "
+        "conversation decides between them, use the source the word most "
+        "often means (tickets: Zendesk; issues: Jira) and say so in the "
+        "answer.\n"
+        "- When the question asks about people, topics, or links across "
+        "sources, use every installed source below whose records fit, "
+        "following that source's guidance.\n"
+        "- Ask the user which source they mean only when the question is "
+        "about one record that it does not identify."
     ),
     "answer": (
         "## Source guidance\n"
         "The question names no source. Say which source each fact comes from. "
-        "Ask the user which source they mean only when the question is about "
-        "one record that it does not identify."
+        "When you chose between sources yourself because the question fits "
+        "more than one, begin the answer with one sentence that says which "
+        "source you used and that the user can ask about the other, for "
+        "example: I read \"tickets\" as Zendesk tickets; ask if you meant "
+        "Jira issues. Ask the user which source they mean only when the "
+        "question is about one record that it does not identify."
     ),
 }
 
