@@ -33,11 +33,22 @@ from connectors.jira.schema import (
 )
 from connectors.jira.state import JiraSourceStore
 from connectors.jira.sync import JiraSyncService
+from connectors.zendesk.config import ZendeskDataSource, ZendeskScope
+from connectors.zendesk.service import (
+    ConnectorCallError,
+    count_tickets as count_zendesk_tickets,
+    install_schema as install_zendesk_schema,
+    schema_status as zendesk_schema_status,
+    sync as sync_zendesk,
+    test_connection as test_zendesk_connection,
+)
+from connectors.zendesk.state import ZendeskSourceStore
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Data Sources"])
 route_prefix = "/ui"
 store = JiraSourceStore()
+zendesk_store = ZendeskSourceStore()
 
 _sync_state: dict[str, dict[str, Any]] = {}
 _sync_state_lock = threading.Lock()
@@ -45,6 +56,8 @@ _install_state: dict[str, dict[str, Any]] = {}
 _install_state_lock = threading.Lock()
 _jira_tokens: dict[tuple[str, str], str] = {}
 _jira_tokens_lock = threading.Lock()
+_zendesk_tokens: dict[tuple[str, str], str] = {}
+_zendesk_tokens_lock = threading.Lock()
 
 
 def _ui_basic_auth():
@@ -149,14 +162,61 @@ def _install_snapshot(graphname: str) -> dict[str, Any] | None:
         return dict(state) if state else None
 
 
-def _schema_status_payload(conn, graphname: str) -> dict[str, Any]:
-    status = jira_schema_status(conn)
+def _visible_install(graphname: str, operation: str) -> dict[str, Any] | None:
     install = _install_snapshot(graphname)
-    if get_current_operation(graphname) == "install_jira_schema" and (
+    if get_current_operation(graphname) == operation and (
         not install or install.get("status") not in {"queued", "running"}
     ):
-        install = {"status": "running", **(install or {})}
-    status["install"] = install
+        install = {"status": "running", "operation": operation, **(install or {})}
+    if not install:
+        return None
+    recorded = install.get("operation")
+    if recorded is None:
+        return install if operation == "install_jira_schema" else None
+    if recorded != operation:
+        return None
+    return install
+
+
+def _with_token_availability(
+    graphname: str,
+    sources: list[dict],
+    tokens: dict[tuple[str, str], str],
+) -> list[dict]:
+    for source in sources:
+        stored = (source.get("connection") or {}).get("api_token")
+        source["token_available"] = bool(
+            tokens.get((graphname, source.get("id"))) or stored
+        )
+    return sources
+
+
+def _catalog_busy(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "lock catalog" in text or "another command is running" in text
+
+
+def _status_during_catalog_lock(graphname: str, operation: str) -> dict[str, Any] | None:
+    install = _visible_install(graphname, operation)
+    if not install or install.get("status") not in {"queued", "running"}:
+        return None
+    return {
+        "status": "incomplete",
+        "missing": {},
+        "conflicts": [],
+        "install": install,
+    }
+
+
+def _schema_status_payload(conn, graphname: str) -> dict[str, Any]:
+    try:
+        status = jira_schema_status(conn)
+    except Exception as exc:
+        deferred = _status_during_catalog_lock(graphname, "install_jira_schema")
+        if deferred is not None and _catalog_busy(exc):
+            return deferred
+        raise
+    status["install"] = _visible_install(graphname, "install_jira_schema")
     return status
 
 
@@ -169,7 +229,13 @@ def list_data_sources(
     ],
 ):
     _require_access(graphname, auth)
-    return {"sources": store.list(graphname)}
+    with _jira_tokens_lock:
+        tokens = dict(_jira_tokens)
+    return {
+        "sources": _with_token_availability(
+            graphname, store.list(graphname), tokens
+        )
+    }
 
 
 @router.put(f"{route_prefix}/{{graphname}}/data-sources/{{source_id}}")
@@ -250,6 +316,8 @@ def test_data_source(
         _jira_tokens[(graphname, source_id)] = token
     source.connection.cloud_id = cloud_id
     source.sync.last_tested_at = datetime.now(timezone.utc)
+    if source.sync.last_error and "API token is not available" in source.sync.last_error:
+        source.sync.last_error = None
     store.update_runtime_state(graphname, source)
     return {
         "status": "connected",
@@ -416,6 +484,7 @@ def install_jira_schema(
 
     install = _set_install_state(
         graphname,
+        operation=operation,
         status="queued",
         started_at=datetime.now(timezone.utc).isoformat(),
         completed_at=None,
@@ -645,3 +714,433 @@ def get_sync_status(
     ):
         raise HTTPException(status_code=404, detail="Sync run not found.")
     return state
+
+
+def _zendesk_or_404(graphname: str, source_id: str) -> ZendeskDataSource:
+    try:
+        return zendesk_store.get(graphname, source_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Data source not found.")
+
+
+def _zendesk_with_credentials(graphname: str, source_id: str) -> ZendeskDataSource:
+    source = _zendesk_or_404(graphname, source_id)
+    with _zendesk_tokens_lock:
+        token = _zendesk_tokens.get((graphname, source_id))
+    token = token or source.connection.api_token
+    if not token:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Zendesk API token is not available. Test the connection again "
+                "and provide the token."
+            ),
+        )
+    resolved = source.model_copy(deep=True)
+    resolved.connection.api_token = token
+    return resolved
+
+
+def _zendesk_call_error(exc: ConnectorCallError) -> HTTPException:
+    status_code = 400 if 400 <= exc.status_code < 500 else 502
+    return HTTPException(status_code=status_code, detail=exc.detail)
+
+
+@router.get(f"{route_prefix}/{{graphname}}/data-sources/zendesk")
+def list_zendesk_sources(
+    graphname: str,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    with _zendesk_tokens_lock:
+        tokens = dict(_zendesk_tokens)
+    operation = get_current_operation(graphname)
+    sources = _with_token_availability(
+        graphname, zendesk_store.list(graphname), tokens
+    )
+    for source in sources:
+        source["sync_running"] = operation == f"zendesk_sync:{source.get('id')}"
+    return {"sources": sources}
+
+
+@router.put(f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}")
+def save_zendesk_source(
+    graphname: str,
+    source_id: str,
+    source: ZendeskDataSource,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    if source.id != source_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Path source id must match the request body.",
+        )
+    try:
+        saved = zendesk_store.upsert(graphname, source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"source": zendesk_store.redact(saved)}
+
+
+@router.delete(f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}")
+def delete_zendesk_source(
+    graphname: str,
+    source_id: str,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    try:
+        zendesk_store.delete(graphname, source_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Data source not found.")
+    with _zendesk_tokens_lock:
+        _zendesk_tokens.pop((graphname, source_id), None)
+    return {"status": "deleted"}
+
+
+@router.post(f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}/test")
+def test_zendesk_source(
+    graphname: str,
+    source_id: str,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+    candidate: ZendeskDataSource | None = None,
+):
+    _require_access(graphname, auth)
+    if candidate is None or not candidate.connection.api_token.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Enter the Zendesk API token before testing the connection.",
+        )
+    if candidate.id != source_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Path source id must match the request body.",
+        )
+    token = candidate.connection.api_token.strip()
+    try:
+        tested = test_zendesk_connection(candidate)
+    except ConnectorCallError as exc:
+        raise _zendesk_call_error(exc)
+    try:
+        source = zendesk_store.upsert(graphname, candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _zendesk_tokens_lock:
+        _zendesk_tokens[(graphname, source_id)] = token
+    source.sync.last_tested_at = datetime.now(timezone.utc)
+    if source.sync.last_error and "API token is not available" in source.sync.last_error:
+        source.sync.last_error = None
+    zendesk_store.update_runtime_state(graphname, source)
+    return {
+        "status": "connected",
+        "account": tested["account"],
+        "link_error": tested["link_error"],
+        "tested_at": source.sync.last_tested_at.isoformat(),
+        "source": zendesk_store.redact(source),
+    }
+
+
+@router.post(
+    f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}/tickets/count"
+)
+def preview_zendesk_ticket_count(
+    graphname: str,
+    source_id: str,
+    scope: ZendeskScope,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    source = _zendesk_with_credentials(graphname, source_id)
+    if source.sync.last_tested_at is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Test this Zendesk connection before previewing tickets.",
+        )
+    preview = source.model_copy(deep=True)
+    preview.scope = scope
+    try:
+        count = count_zendesk_tickets(preview)
+    except ConnectorCallError as exc:
+        raise _zendesk_call_error(exc)
+    return {"count": count}
+
+
+@router.get(f"{route_prefix}/{{graphname}}/data-sources/zendesk/schema")
+def get_zendesk_schema_status(
+    graphname: str,
+    request: Request,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    try:
+        status = zendesk_schema_status(_connection(request, graphname))
+    except Exception as exc:
+        deferred = _status_during_catalog_lock(graphname, "install_zendesk_schema")
+        if deferred is not None and _catalog_busy(exc):
+            return deferred
+        raise
+    status["install"] = _visible_install(graphname, "install_zendesk_schema")
+    return status
+
+
+@router.post(f"{route_prefix}/{{graphname}}/data-sources/zendesk/schema/install")
+def install_zendesk_schema_route(
+    graphname: str,
+    request: Request,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    sources = zendesk_store.load(graphname).zendesk_sources
+    if not sources:
+        raise HTTPException(
+            status_code=409,
+            detail="Save a Zendesk connection before installing its schema.",
+        )
+    if not any(source.sync.last_tested_at for source in sources):
+        raise HTTPException(
+            status_code=409,
+            detail="Test a Zendesk connection before installing its schema.",
+        )
+    authorization = request.headers.get("Authorization")
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization header.")
+    operation = "install_zendesk_schema"
+    if not acquire_graph_lock(graphname, operation):
+        current = get_current_operation(graphname) or "another operation"
+        if current == operation:
+            return {
+                "status": "submitted",
+                "install": _install_snapshot(graphname) or {"status": "running"},
+            }
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is busy with '{current}'.",
+        )
+
+    install = _set_install_state(
+        graphname,
+        operation=operation,
+        status="queued",
+        started_at=datetime.now(timezone.utc).isoformat(),
+        completed_at=None,
+        error=None,
+    )
+
+    def run() -> None:
+        error: Exception | None = None
+        try:
+            _set_install_state(graphname, status="running")
+            from routers.ui import ws_basic_auth
+
+            _, conn = ws_basic_auth(authorization, graphname)
+            before = zendesk_schema_status(conn)
+            if before["status"] == "not_initialized":
+                raise RuntimeError(
+                    "Initialize the knowledge graph before installing "
+                    "the Zendesk connector schema."
+                )
+            if before["status"] == "conflict":
+                conflicts = "; ".join(before.get("conflicts") or [])
+                raise RuntimeError(
+                    "Existing graph schema conflicts with Zendesk schema."
+                    + (f" {conflicts}" if conflicts else "")
+                )
+            if before["status"] != "installed":
+                result = install_zendesk_schema(conn, graphname)
+                if result.get("status") == "error":
+                    raise RuntimeError(
+                        result.get("error") or "Zendesk schema installation failed."
+                    )
+                retrievers = result.get("retrievers") or {}
+                if retrievers.get("status") == "error":
+                    raise RuntimeError(
+                        "Zendesk schema was applied, but retriever installation failed: "
+                        f"{retrievers.get('error', 'unknown error')}"
+                    )
+            _, verification_conn = ws_basic_auth(authorization, graphname)
+            after = zendesk_schema_status(verification_conn)
+            if after["status"] != "installed":
+                logger.error(
+                    "Zendesk schema verification failed for graph %s: %s",
+                    graphname,
+                    after,
+                )
+                missing = after.get("missing") or {}
+                conflicts = "; ".join(after.get("conflicts") or [])
+                raise RuntimeError(
+                    "Zendesk schema installation completed, but verification "
+                    "did not find a compatible schema."
+                    + (f" Missing: {missing}." if missing else "")
+                    + (f" Conflicts: {conflicts}." if conflicts else "")
+                )
+        except Exception as exc:
+            error = exc
+            logger.exception("Zendesk schema installation failed graph=%s", graphname)
+        finally:
+            release_graph_lock(graphname, operation)
+
+        if error is not None:
+            _set_install_state(
+                graphname,
+                status="failed",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                error=str(error)[:1000],
+            )
+        else:
+            _set_install_state(
+                graphname,
+                status="completed",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                error=None,
+            )
+
+    try:
+        threading.Thread(
+            target=run,
+            name=f"zendesk-schema-install-{graphname}",
+            daemon=True,
+        ).start()
+    except Exception:
+        release_graph_lock(graphname, operation)
+        raise
+    return {"status": "submitted", "install": install}
+
+
+@router.post(
+    f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}/sync"
+)
+def start_zendesk_sync(
+    graphname: str,
+    source_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    _require_access(graphname, auth)
+    source = _zendesk_with_credentials(graphname, source_id)
+    if not source.enabled:
+        raise HTTPException(status_code=409, detail="Zendesk data source is disabled.")
+    if source.sync.last_tested_at is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Test this Zendesk connection before synchronization.",
+        )
+    authorization = request.headers.get("Authorization")
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization header.")
+    conn = _connection(request, graphname)
+    schema = zendesk_schema_status(conn)
+    if schema["status"] != "installed":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Zendesk schema is not installed for this graph. "
+                "Install it from Data Sources before synchronization."
+            ),
+        )
+    operation = f"zendesk_sync:{source_id}"
+    if not acquire_graph_lock(graphname, operation):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is busy with '{current}'.",
+        )
+    run_id = uuid.uuid4().hex
+    try:
+        _set_sync_state(
+            run_id,
+            run_id=run_id,
+            graphname=graphname,
+            source_id=source_id,
+            status="queued",
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception:
+        release_graph_lock(graphname, operation)
+        raise
+
+    def run() -> None:
+        result: dict[str, Any] | None = None
+        error: Exception | None = None
+        try:
+            _set_sync_state(run_id, status="running")
+            from routers.ui import ws_basic_auth
+
+            _, fresh_conn = ws_basic_auth(authorization, graphname)
+            fresh_source = _zendesk_with_credentials(graphname, source_id)
+            result = sync_zendesk(
+                graphname,
+                fresh_source,
+                fresh_conn,
+                store=zendesk_store,
+            )
+        except Exception as exc:
+            error = exc
+            logger.exception(
+                "Zendesk data-source sync failed graph=%s source=%s",
+                graphname,
+                source_id,
+            )
+        finally:
+            release_graph_lock(graphname, operation)
+        if error is not None:
+            _set_sync_state(
+                run_id,
+                status="failed",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                error=str(error)[:1000],
+            )
+        else:
+            _set_sync_state(
+                run_id,
+                status="completed",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                result=result,
+            )
+
+    try:
+        background_tasks.add_task(run)
+    except Exception:
+        release_graph_lock(graphname, operation)
+        raise
+    return {"status": "submitted", "run_id": run_id}
+
+
+@router.get(
+    f"{route_prefix}/{{graphname}}/data-sources/zendesk/{{source_id}}/sync/{{run_id}}"
+)
+def get_zendesk_sync_status(
+    graphname: str,
+    source_id: str,
+    run_id: str,
+    auth: Annotated[
+        tuple[list[str], HTTPBasicCredentials],
+        Depends(_ui_basic_auth()),
+    ],
+):
+    return get_sync_status(graphname, source_id, run_id, auth)
