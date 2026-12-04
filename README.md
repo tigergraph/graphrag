@@ -929,7 +929,7 @@ In the `llm_config` section of `configs/server_config.json` file, copy JSON conf
 | `base_url` | string | No | — | Custom API endpoint URL. |
 | `token_limit` | int | No | inherited from top-level | Hard cap on token count for a prompt carrying retrieved context, prompt included. Context beyond it is truncated. `0` or omitted uses the model's own input limit when known, otherwise no cap. |
 
-> **Gemini 3 models:** the agentic engine plans with temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models. Answers and knowledge graph building use the configured temperature.
+> **Gemini models:** Gemini 3.5 Flash-Lite, Gemini 3.6 and later, and Gemini 4 models ignore `temperature`, so GraphRAG does not send it to them. Other Gemini 3 models use temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models.
 
 **`embedding_service` parameters:**
 

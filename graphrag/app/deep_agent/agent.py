@@ -457,8 +457,12 @@ class DeepGraphRAGAgent:
         else:
             kwargs["backend"] = StateBackend()
 
+        from common.llm_services.base_llm import LLM_Model
+
         return create_deep_agent(
-            model=self.llm.llm,
+            # Gemini 3 can loop below temperature 1.0, and every Deep Agent
+            # step plans or calls a tool.
+            model=LLM_Model.with_structured_temperature(self.llm, self.llm.llm),
             tools=all_tools,
             system_prompt=system_prompt,
             subagents=subagents or None,

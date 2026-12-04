@@ -16,6 +16,7 @@ import logging
 import os
 
 from common.llm_services import LLM_Model
+from common.llm_services.capabilities import gemini_minimal_thinking, gemini_temperature
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from common.logs.log import req_id_cv
@@ -49,32 +50,29 @@ class GoogleGenAI(LLM_Model):
 
         model_name = config["llm_model"]
         model_kwargs = config.get("model_kwargs") or {}
-        # Gemini 3 and later reason at the model's default thinking level
-        # (medium or high), which makes each step of the agent slow; the
-        # LLM config's model_kwargs "thinking_level" (minimal, low, medium,
-        # high) sets it. Earlier models take no thinking level.
+        llm_kwargs = {"model": model_name, "timeout": None, "max_retries": 2}
+        temperature = gemini_temperature(model_name, model_kwargs.get("temperature", 0))
+        if temperature is not None:
+            llm_kwargs["temperature"] = temperature
+        # Gemini 3 and later reason at the model's default thinking level;
+        # the LLM config's model_kwargs "thinking_level" (minimal, low,
+        # medium, high) sets it. Earlier models take no thinking level.
         level = model_kwargs.get("thinking_level")
-        thinking = {"thinking_level": level} if level and not str(
-            model_name).lower().startswith(("gemini-1", "gemini-2")) else {}
-        self.llm = _ChatGoogleGenerativeAIWithoutAFC(
-            temperature=model_kwargs.get("temperature", 0),
-            model=model_name,
-            timeout=None,
-            max_retries=2,
-            **thinking,
-        )
+        if level and not str(model_name).lower().startswith(("gemini-1", "gemini-2")):
+            llm_kwargs["thinking_level"] = level
+        self.llm = _ChatGoogleGenerativeAIWithoutAFC(**llm_kwargs)
         self.prompt_path = config["prompt_path"]
         LogWriter.info(
             f"request_id={req_id_cv.get()} instantiated GoogleGenAI model_name={model_name}"
         )
 
     def _light_llm(self):
-        """Gemini 3 takes a thinking level (Pro models have no "minimal");
-        Gemini 2.5 takes a thinking budget (2.5 Pro needs at least 128).
-        Earlier models do not reason."""
+        """Gemini 3 and later take a thinking level ("minimal" only on the
+        models that accept it); Gemini 2.5 takes a thinking budget (2.5 Pro
+        needs at least 128). Earlier models do not reason."""
         name = str(self.config.get("llm_model", "")).lower()
         if name.startswith("gemini-2.5"):
             return self.llm.bind(thinking_budget=128 if "pro" in name else 0)
         if name.startswith("gemini-") and not name.startswith(("gemini-1", "gemini-2")):
-            return self.llm.bind(thinking_level="low" if "pro" in name else "minimal")
+            return self.llm.bind(thinking_level="minimal" if gemini_minimal_thinking(name) else "low")
         return self.llm

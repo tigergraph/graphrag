@@ -145,7 +145,13 @@ class TestLightReasoning(unittest.TestCase):
     def test_gemini_settings_per_model(self):
         cases = {
             "gemini-3.5-flash": {"thinking_level": "minimal"},
+            "gemini-3.5-flash-lite": {"thinking_level": "minimal"},
+            "gemini-3.6-flash": {"thinking_level": "minimal"},
             "gemini-3-pro-preview": {"thinking_level": "low"},
+            "gemini-3.7-flash": {"thinking_level": "low"},
+            "gemini-3.8-flash": {"thinking_level": "low"},
+            "gemini-4-argon": {"thinking_level": "low"},
+            "gemini-4-hydrogen": {"thinking_level": "low"},
             "gemini-2.5-flash": {"thinking_budget": 0},
             "gemini-2.5-pro": {"thinking_budget": 128},
         }
