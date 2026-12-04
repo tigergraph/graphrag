@@ -73,6 +73,11 @@ _SHARED = {
         "filter on every stored value that means the same thing, including "
         "variants of one value with a prefix or suffix. Do not report "
         "none only because the word itself is not stored.\n"
+        "- A question about what a person is working on, or about their "
+        "workload, starts from the records assigned to that person in each "
+        "source: plan a structural step per source for their assigned "
+        "records that are not done, solved, or closed, with a count. Use the "
+        "records' text only to describe what the work is about.\n"
         "- When a step needs an identifier that another step finds, such as "
         "a record id, list that step in depends_on; the dependent step "
         "receives the earlier step's rows and queries by that identifier."
@@ -134,6 +139,9 @@ _SHARED = {
         "- An answer about what many records show, such as recurring "
         "problems, groups them into at most five themes, each one or two "
         "lines with its record ids, and stays under about 300 words.\n"
+        "- An answer about what a person is working on first lists, per "
+        "source, the open records assigned to them with their ids and the "
+        "count, then summarizes what the work is about.\n"
         "- Keep any answer under about 300 words unless the question asks "
         "for a full list or step-by-step instructions; then give the list or "
         "the steps without extra commentary.\n"
@@ -294,8 +302,12 @@ def _identifier_guidance(number: str, step: str) -> str:
             "guidance below. When the answer is not a stored field of the "
             "record, that includes each source's comments step. Steps for a "
             "source that has no such "
-            "record return no rows. If several sources have a record, list the "
-            "matches and ask which one is meant."
+            "record return no rows. A record whose own identifier is the "
+            "number (a ticket id, the number in an issue key, or a page id) "
+            "is the record asked about; a page whose title only contains the "
+            "number is about that record, not another candidate. Only when "
+            "records in several sources have the number as their own "
+            "identifier, list them and ask which one is meant."
         )
     if step == "query":
         return (
@@ -309,9 +321,13 @@ def _identifier_guidance(number: str, step: str) -> str:
         return (
             "## Record number answer guidance\n"
             f"{number} was given without a source ({sources}). Answer from the "
-            "single source that has a record with that number. If several "
-            "match, list them and ask which is meant. If none match, say the "
-            "number was not found in any source."
+            "record whose own identifier is that number (a ticket id, the "
+            "number in an issue key, or a page id). Pages whose title only "
+            "contains the number are about that record: answer the question, "
+            "then name those pages in one line. Only when records in several "
+            "sources have the number as their own identifier, list them and "
+            "ask which is meant. If none match, say the number was not found "
+            "in any source."
         )
     return ""
 
