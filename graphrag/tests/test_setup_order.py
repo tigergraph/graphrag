@@ -136,6 +136,7 @@ class TestDomainApplyCanDeferRetrievers(unittest.TestCase):
         conn = mock.Mock()
         conn.getVertexTypes.return_value = ["Document", "DocumentChunk", "Entity", "Community"]
         conn.getEdgeTypes.return_value = []
+        conn.getVertexType.return_value = {}
         conn.gsql.return_value = "Local schema change succeeded."
         proposal = schema_utils.parse_gsql_schema(GOOD)
         with mock.patch.object(schema_utils, "upsert_type_metadata", return_value={}), \

@@ -49,10 +49,17 @@ class GoogleGenAI(LLM_Model):
             ]
 
         model_name = config["llm_model"]
+        model_kwargs = config.get("model_kwargs") or {}
         llm_kwargs = {"model": model_name, "timeout": None, "max_retries": 2}
-        temperature = gemini_temperature(model_name, config["model_kwargs"]["temperature"])
+        temperature = gemini_temperature(model_name, model_kwargs.get("temperature", 0))
         if temperature is not None:
             llm_kwargs["temperature"] = temperature
+        # Gemini 3 and later reason at the model's default thinking level;
+        # the LLM config's model_kwargs "thinking_level" (minimal, low,
+        # medium, high) sets it. Earlier models take no thinking level.
+        level = model_kwargs.get("thinking_level")
+        if level and not str(model_name).lower().startswith(("gemini-1", "gemini-2")):
+            llm_kwargs["thinking_level"] = level
         self.llm = _ChatGoogleGenerativeAIWithoutAFC(**llm_kwargs)
         self.prompt_path = config["prompt_path"]
         LogWriter.info(
