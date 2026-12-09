@@ -107,13 +107,17 @@ def _attempt(query: str = "", error: str = "", outcome: str = "") -> dict:
     return entry
 
 
-def _with_queries(out: dict, query: str = "", attempts: Optional[list] = None) -> dict:
-    """Add the query that produced the result, and the attempts that did
-    not, to a tool output. The executor shows both in the trace."""
+def _with_queries(out: dict, query: str = "", attempts: Optional[list] = None,
+                  budget: Optional[dict] = None) -> dict:
+    """Add the query that produced the result, the attempts that did not,
+    and the checks and runs used generating queries, to a tool output. The
+    executor shows them in the trace."""
     if query:
         out["query"] = query
     if attempts:
         out["attempts"] = attempts
+    if budget:
+        out["budget"] = budget
     return out
 
 
@@ -195,26 +199,28 @@ def structural_retrieve(ctx: GraphRAGToolContext, question: str) -> dict:
         attempts.append(_attempt(error=step))
 
     # Query fallback: openCypher when configured, GSQL otherwise.
+    budget: dict = {}
     if ctx.use_cypher and ctx.cypher_gen is not None:
-        cy = _cypher_retrieve(ctx, question, attempts)
+        cy = _cypher_retrieve(ctx, question, attempts, budget)
         if cy["ok"]:
-            return _with_queries(cy, cy["context"].get("cypher", ""), attempts)
+            return _with_queries(cy, cy["context"].get("cypher", ""), attempts, budget)
     elif not ctx.use_cypher and getattr(ctx, "gsql_gen", None) is not None:
-        gs = _gsql_retrieve(ctx, question, attempts)
+        gs = _gsql_retrieve(ctx, question, attempts, budget)
         if gs["ok"]:
-            return _with_queries(gs, gs["context"].get("gsql", ""), attempts)
+            return _with_queries(gs, gs["context"].get("gsql", ""), attempts, budget)
 
-    return _with_queries(_empty("structural query returned no rows"), attempts=attempts)
+    return _with_queries(_empty("structural query returned no rows"), attempts=attempts, budget=budget)
 
 
-def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None) -> dict:
+def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None,
+                     stats: Optional[dict] = None) -> dict:
     """Generate, check and run an openCypher query (see
     ``generate_and_run_cypher``). Attempts that do not produce rows are
-    appended to ``attempts``."""
+    appended to ``attempts``; ``stats`` gets the checks and runs used."""
     attempts = [] if attempts is None else attempts
     ctx.emit("Generating a graph query")
     max_attempts = (getattr(ctx, "graphrag_cfg", None) or {}).get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS)
-    cypher, first = generate_and_run_cypher(ctx.cypher_gen, ctx.conn, question, max_attempts, attempts)
+    cypher, first = generate_and_run_cypher(ctx.cypher_gen, ctx.conn, question, max_attempts, attempts, stats)
     if cypher is None:
         return _empty("graph query returned no rows after retries")
     if first is None:
@@ -226,14 +232,15 @@ def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional
     )
 
 
-def _gsql_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None) -> dict:
+def _gsql_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None,
+                   stats: Optional[dict] = None) -> dict:
     """Generate, check and run a read-only GSQL query (see
     ``generate_and_run_gsql``). Attempts that do not produce rows are
-    appended to ``attempts``."""
+    appended to ``attempts``; ``stats`` gets the checks and runs used."""
     attempts = [] if attempts is None else attempts
     ctx.emit("Generating a graph query")
     max_attempts = (getattr(ctx, "graphrag_cfg", None) or {}).get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS)
-    body, result = generate_and_run_gsql(ctx.gsql_gen, ctx.conn, question, max_attempts, attempts)
+    body, result = generate_and_run_gsql(ctx.gsql_gen, ctx.conn, question, max_attempts, attempts, stats)
     if body is None:
         return _empty("graph query returned no rows after retries")
     if result is None:

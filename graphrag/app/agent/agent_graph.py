@@ -38,7 +38,7 @@ from supportai.retrievers import (HybridRetriever, SimilarityRetriever,
                                   SiblingRetriever, CommunityRetriever)
 from tools import MapQuestionToSchemaException
 from typing_extensions import TypedDict
-from common.utils.query_results import is_empty_result
+from common.utils.query_results import cap_result, is_empty_result
 from common.utils.user_messages import NO_ANSWER
 from tools.generate_cypher import CYPHER_MAX_ATTEMPTS, generate_and_run_cypher
 from tools.generate_gsql import generate_and_run_gsql
@@ -408,13 +408,16 @@ class TigerGraphAgentGraph:
         self.emit_progress("Generating the query to answer your question")
         attempts: list = []
         cfg = getattr(self, "_graphrag_cfg", None) or {}
+        stats: dict = {}
         body, result = generate_and_run_gsql(
             self.gsql_gen, self.db_connection, state["question"],
-            cfg.get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS), attempts,
+            cfg.get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS), attempts, stats,
         )
+        logger.info(f"request_id={req_id_cv.get()} generate_gsql used "
+                       f"{stats.get('checks', 0)} checks and {stats.get('runs', 0)} runs")
         if body is not None and result is not None:
             state["context"] = {
-                "result": result,
+                "result": cap_result(result)[0],
                 "gsql": body,
                 "reasoning": "The following GSQL query was executed to answer the question. {}".format(
                     wrap_created(self.db_connection.graphname, DEFAULT_QUERY_NAME, body)

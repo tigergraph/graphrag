@@ -997,6 +997,10 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the openCypher query: no code fence, no explanation.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
 - Distinguish entity **value** from entity **type** carefully.
 - Remove duplicate words with the same meaning in the question.
@@ -1065,10 +1069,11 @@ You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieve
 - **Schema**: {schema}
 - **History**: {history}
 
-## Output
+## Strict Requirements
 - Write ONLY the statements that go inside the query's braces. No `CREATE QUERY` or `INTERPRET QUERY` header, no `USE GRAPH`, no code fence, no explanation: the header is added for you.
 - The query only reads. Never `INSERT`, `UPDATE`, `DELETE` or `UPSERT`, never assign an attribute, never write to a file or the log. Keep results in accumulators.
 - Write strings in double quotes, with no single quotes or backslashes.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
 
 ## Construction Rules
 - Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.

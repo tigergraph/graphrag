@@ -111,11 +111,11 @@ def _run_tool(env: ToolEnv, name: str, label: str, args: dict, fn: Callable[[], 
         "tool": name, "args": _cap_args(args), "ok": bool(out.get("ok")),
         "summary": out.get("summary", ""), "duration_s": round(time.time() - t0, 3),
     }
-    for key in ("query", "attempts"):
+    for key in ("query", "attempts", "budget"):
         if out.get(key):
             entry[key] = out[key]
     env.trace.append(entry)
-    model_view = {k: v for k, v in out.items() if k not in ("attempts",)}
+    model_view = {k: v for k, v in out.items() if k not in ("attempts", "budget")}
     return _dump(model_view, env.max_output_chars)
 
 
@@ -204,7 +204,7 @@ def _graphrag_tools(env: ToolEnv) -> List[BaseTool]:
                 view["result"] = c.get("result")
                 if c.get("reasoning"):
                     view["reasoning"] = c.get("reasoning")
-            for key in ("query", "attempts"):
+            for key in ("query", "attempts", "budget"):
                 if out.get(key):
                     view[key] = out[key]
             return view
@@ -565,9 +565,8 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
 
         out.append(StructuredTool.from_function(
             run_gsql_query, name="run_gsql_query", args_schema=_GsqlArgs,
-            description="Run your own read-only GSQL query on TigerGraph and get up to "
-                        "20 rows of each printed result with its total count. Read "
-                        "get_graph_schema first. Send only the statements inside the query's "
+            description="Run your own read-only GSQL query on TigerGraph and get its "
+                        "printed results. Read get_graph_schema first. Send only the statements inside the query's "
                         "braces: the header is added. Queries that change data, write files "
                         "or loop long are rejected with the reason. Use it when query_graph "
                         "does not return what you need."))

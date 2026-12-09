@@ -500,7 +500,7 @@ class DeepGraphRAGAgent:
         steps = []
         for i, entry in enumerate(env.trace if env else [], 1):
             output = {"ok": entry["ok"], "summary": entry["summary"]}
-            for key in ("query", "attempts"):
+            for key in ("query", "attempts", "budget"):
                 if entry.get(key):
                     output[key] = entry[key]
             steps.append({

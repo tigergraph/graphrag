@@ -71,31 +71,17 @@ class TestCheck(unittest.TestCase):
 
 
 class TestRun(unittest.TestCase):
-    def test_rows_are_capped_with_total(self):
+    def test_rows_are_not_cut(self):
         many = [{"S": [{"v_id": str(i)} for i in range(50)]}, {"n": 50}]
-        conn = _conn(runs=[many])
-        result = gg.run_gsql(conn, GOOD)
-        self.assertEqual(len(result["S"]), gg.GSQL_MAX_ROWS)
-        self.assertEqual(result["S_total_rows"], 50)
+        result = gg.run_gsql(_conn(runs=[many]), GOOD)
+        self.assertEqual(len(result["S"]), 50)
         self.assertEqual(result["n"], 50)
 
-    def test_time_limit_is_set_for_the_run_and_restored(self):
+    def test_run_has_a_time_limit(self):
         conn = _conn()
-        seen = {}
-
-        def run(code):
-            seen.update(conn.responseConfigHeader)
-            return ROWS
-        conn.runInterpretedQuery.side_effect = run
-        gg.run_gsql(conn, GOOD)
-        self.assertEqual(seen["GSQL-TIMEOUT"], str(gg.GSQL_TIMEOUT_MS))
-        self.assertEqual(conn.responseConfigHeader["GSQL-TIMEOUT"], "5000000")
-
-    def test_header_restored_when_run_fails(self):
-        conn = _conn(runs=[RuntimeError("boom")])
-        with self.assertRaises(RuntimeError):
+        with mock.patch.object(gg, "run_interpreted", return_value=ROWS) as run:
             gg.run_gsql(conn, GOOD)
-        self.assertEqual(conn.responseConfigHeader["GSQL-TIMEOUT"], "5000000")
+        self.assertEqual(run.call_args[0][2], gg.QUERY_TIMEOUT_MS)
 
 
 class TestGenerateAndRun(unittest.TestCase):
@@ -134,6 +120,14 @@ class TestGenerateAndRun(unittest.TestCase):
         self.assertEqual(body, GOOD)
         self.assertIn("line 2, col 9", attempts[0]["error"])
 
+    def test_no_rows_expected_keeps_the_empty_result(self):
+        conn = _conn(runs=[[{"S": []}]])
+        attempts, stats = [], {}
+        body, result = gg.generate_and_run_gsql(_gen(GOOD, gg.NO_ROWS_EXPECTED), conn, "q", 5,
+                                                attempts, stats)
+        self.assertEqual((body, result), (GOOD, None))
+        self.assertEqual(stats, {"checks": 2, "runs": 1})
+
     def test_stops_on_a_repeated_query(self):
         conn = _conn(check=lambda code: {"errors": [{"msg": "bad", "line": 2}]})
         attempts = []
@@ -142,19 +136,21 @@ class TestGenerateAndRun(unittest.TestCase):
         self.assertIn("repeated", attempts[-1]["outcome"])
 
     def test_stops_on_the_same_run_error(self):
-        conn = _conn(runs=[RuntimeError("timeout")] * 5)
+        conn = _conn(runs=[RuntimeError("bad plan")] * 5)
         attempts = []
         gen = _gen(GOOD, OTHER, THIRD, "PRINT 4;", "PRINT 5;")
         body, result = gg.generate_and_run_gsql(gen, conn, "q", 5, attempts)
         self.assertEqual((body, result), (None, None))
-        self.assertEqual(gen._run.call_count, gg.SAME_RUN_ERROR_LIMIT)
+        self.assertEqual(gen._run.call_count, 2)
         self.assertIn("same run error", attempts[-1]["outcome"])
 
-    def test_no_rows(self):
-        conn = _conn(runs=[[{"S": []}]])
+    def test_no_rows_twice_is_no_data(self):
+        conn = _conn(runs=[[{"S": []}], [{"S": []}]])
         attempts = []
-        body, result = gg.generate_and_run_gsql(_gen(GOOD), conn, "q", 5, attempts)
-        self.assertEqual((body, result), (GOOD, None))
+        gen = _gen(GOOD, OTHER)
+        body, result = gg.generate_and_run_gsql(gen, conn, "q", 5, attempts)
+        self.assertEqual((body, result), (OTHER, None))
+        self.assertIn("Returned no rows", gen._run.call_args[0][1][-1])
         self.assertEqual(attempts[-1]["outcome"], "no rows")
 
     def test_generator_error_is_retried(self):
@@ -162,11 +158,12 @@ class TestGenerateAndRun(unittest.TestCase):
         body, _ = gg.generate_and_run_gsql(gen, _conn(), "q", 5, [])
         self.assertEqual(body, GOOD)
 
-    def test_gives_up_after_max_attempts(self):
+    def test_gives_up_after_the_check_budget(self):
         conn = _conn(check=lambda code: {"errors": [{"msg": "bad", "line": 2}]})
-        gen = _gen(GOOD, OTHER, THIRD)
+        gen = _gen(*[f"PRINT {i};" for i in range(10)])
         self.assertEqual(gg.generate_and_run_gsql(gen, conn, "q", 2, []), (None, None))
-        self.assertEqual(gen._run.call_count, 2)
+        self.assertEqual(gen._run.call_count, 4)
+        conn.runInterpretedQuery.assert_not_called()
 
 
 if __name__ == "__main__":
@@ -202,6 +199,12 @@ class TestGenerator(unittest.TestCase):
         tool = gg.GenerateGSQL(mock.Mock(graphname="G"), llm)
         return tool, llm
 
+    def test_no_rows_expected_reply_is_passed_on(self):
+        snap = mock.Mock(schema_rep="", schema_version=1)
+        with mock.patch.object(gg, "render_schema_rep", return_value=snap):
+            tool, _ = self._tool("NO_ROWS_EXPECTED")
+            self.assertEqual(tool._run("who?", []), gg.NO_ROWS_EXPECTED)
+
     def test_returns_only_the_body(self):
         snap = mock.Mock(schema_rep="Person(name STRING)", schema_version=1)
         with mock.patch.object(gg, "render_schema_rep", return_value=snap):
@@ -220,6 +223,8 @@ class TestGenerator(unittest.TestCase):
         self.assertIn('lower(a.status) == "done"', text)
         self.assertIn("Keep every filter the question names", text)
         self.assertIn("-(E1>:e1)- B:b -(E2>:e2)- C:c", text)
+        strict = text.split("## Strict Requirements")[1].split("## Construction Rules")[0]
+        self.assertIn("NO_ROWS_EXPECTED", strict)
         walk = text[text.index("SetAccum<STRING> @@rows;"):].split("`", 1)[0]
         self.assertEqual(gg.write_check(walk), [])
 

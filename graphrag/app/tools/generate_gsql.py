@@ -27,21 +27,19 @@ from common.logs.log import req_id_cv
 from tools.generate_cypher import strip_code_fence
 from tools.gsql_safety import write_check
 from tools.gsql_text import body_line, wrap_interpreted
+from tools.query_loop import NO_ROWS_EXPECTED, QUERY_MAX_RUNS, QUERY_TIMEOUT_MS, generate_and_run, run_interpreted
 
 logger = logging.getLogger(__name__)
-
-# Rows of each result list passed to the model; the total count goes with them.
-GSQL_MAX_ROWS = 20
-# Time limit of one generated query run, in milliseconds.
-GSQL_TIMEOUT_MS = 30_000
-# Generation stops when the same run error repeats this often.
-SAME_RUN_ERROR_LIMIT = 3
 
 _LINE_IN_ERROR = re.compile(r"\bline (\d+)")
 
 # Hints for run errors, as (error pattern, query pattern, hint). Added only for
 # mistakes seen in test and eval runs.
 _RUN_HINTS: tuple = ()
+# Constructs that pass TigerGraph's check but always fail when run, as
+# (query pattern, reason). Refused at the check so they cost no run. Added
+# only for failures seen in test and eval runs.
+_FAILS_AT_RUN: tuple = ()
 
 
 _HEADER = re.compile(r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:DISTRIBUTED\s+)?|INTERPRET\s+)QUERY\b[^{]*\{",
@@ -86,6 +84,10 @@ def check_gsql(conn, body: str):
     refused = write_check(body)
     if refused:
         return [f"Refused: {reason}." for reason in refused]
+    query = re.sub(r'"[^"\n]*"', '""', body)
+    known = [reason for pattern, reason in _FAILS_AT_RUN if pattern.search(query)]
+    if known:
+        return known
     try:
         result = conn.checkQuerySemantic(wrap_interpreted(conn.graphname, body))
     except ValueError as exc:
@@ -103,101 +105,39 @@ def check_gsql(conn, body: str):
     return errors
 
 
-def _capped(block):
-    """A result block with each list cut to ``GSQL_MAX_ROWS`` rows and the
-    total count of a cut list kept beside it."""
-    if not isinstance(block, dict):
-        return block
-    out = {}
-    for key, value in block.items():
-        if isinstance(value, list) and len(value) > GSQL_MAX_ROWS:
-            out[key] = value[:GSQL_MAX_ROWS]
-            out[f"{key}_total_rows"] = len(value)
-        else:
-            out[key] = value
-    return out
-
-
-def run_gsql(conn, body: str) -> dict:
+def run_gsql(conn, body: str, timeout_ms: int = QUERY_TIMEOUT_MS) -> dict:
     """Run ``body`` as an interpreted query on the graph of ``conn`` and
-    return its printed results as one block, each list cut to
-    ``GSQL_MAX_ROWS`` rows. Raises the connection's exception with
-    TigerGraph's message when the query fails."""
-    raw = getattr(conn, "_tg_connection", conn)
-    saved = getattr(raw, "responseConfigHeader", None)
-    if isinstance(saved, dict):
-        current = saved.get("GSQL-TIMEOUT")
-        limit = GSQL_TIMEOUT_MS
-        if current and str(current).isdigit():
-            limit = min(limit, int(current))
-        raw.responseConfigHeader = {**saved, "GSQL-TIMEOUT": str(limit)}
-    try:
-        blocks = conn.runInterpretedQuery(wrap_interpreted(conn.graphname, body)) or []
-    finally:
-        if isinstance(saved, dict):
-            raw.responseConfigHeader = saved
+    return its printed results as one block. The run stops at
+    ``timeout_ms``, or at the connection's own limit when that is lower;
+    the shared connection is not changed. Raises the connection's exception
+    with TigerGraph's message when the query fails."""
+    blocks = run_interpreted(conn, wrap_interpreted(conn.graphname, body), timeout_ms)
     merged: dict = {}
     for block in blocks:
         if isinstance(block, dict):
-            merged.update(_capped(block))
+            merged.update(block)
     return merged
 
 
-def generate_and_run_gsql(gsql_gen, conn, question: str, max_attempts: int = 10,
-                          attempts=None):
-    """Generate a GSQL query body for ``question``, check it, and run it.
-
-    A body that fails the write check or TigerGraph's check is not run: the
-    errors go back to the generator for the next attempt. Stops at
-    ``max_attempts``, or early when the generator repeats a body it already
-    wrote or TigerGraph returns the same run error ``SAME_RUN_ERROR_LIMIT``
-    times in a row. Every attempt that did not return rows is appended to
-    ``attempts`` as ``{query, error, outcome}``.
+def generate_and_run_gsql(gsql_gen, conn, question: str, max_runs: int = QUERY_MAX_RUNS,
+                          attempts=None, stats=None):
+    """Generate a GSQL query body for ``question``, check it, and run it
+    (see ``tools.query_loop.generate_and_run``). A body that fails the
+    write check or TigerGraph's check is not run.
 
     Returns ``(body, result)`` for the body that ran (``result`` is None when
     it returned no rows), or ``(None, None)`` when no body ran successfully.
     """
-    from common.utils.query_results import is_empty_result
+    def run_error(exc, body):
+        error = _body_lines(str(exc))
+        return "\n".join([error] + run_error_hints_gsql(error, body))
 
-    attempts = [] if attempts is None else attempts
-    history: list = []
-    seen: set = set()
-    last_run_error, same_run_errors = None, 0
-    for i in range(max(1, int(max_attempts or 10))):
-        try:
-            body = gsql_gen._run(question, history)
-        except ValueError as exc:
-            history.append(f"{i}: Error: {exc}\n")
-            attempts.append({"error": str(exc)[:500]})
-            continue
-        if body in seen:
-            attempts.append({"query": body, "outcome": "repeated an earlier query; stopped"})
-            break
-        seen.add(body)
-        errors = check_gsql(conn, body)
-        if errors:
-            message = "\n".join(errors)
-            history.append(f"{i}: {body}\n\tError: {message}\n")
-            attempts.append({"query": body, "error": message[:500], "outcome": "failed check"})
-            continue
-        try:
-            result = run_gsql(conn, body)
-        except Exception as exc:
-            error = _body_lines(str(exc))
-            message = "\n".join([error] + run_error_hints_gsql(error, body))
-            history.append(f"{i}: {body}\n\tError: {message}\n")
-            attempts.append({"query": body, "error": message[:500]})
-            same_run_errors = same_run_errors + 1 if error == last_run_error else 1
-            last_run_error = error
-            if same_run_errors >= SAME_RUN_ERROR_LIMIT:
-                attempts[-1]["outcome"] = f"same run error {same_run_errors} times in a row; stopped"
-                break
-            continue
-        if is_empty_result(result):
-            attempts.append({"query": body, "outcome": "no rows"})
-            return body, None
-        return body, result
-    return None, None
+    return generate_and_run(
+        gsql_gen, question,
+        check=lambda body: check_gsql(conn, body),
+        run=lambda body, timeout_ms: run_gsql(conn, body, timeout_ms),
+        max_runs=max_runs, attempts=attempts, stats=stats, run_error=run_error,
+    )
 
 
 class GenerateGSQL(BaseTool):
@@ -272,6 +212,8 @@ class GenerateGSQL(BaseTool):
             caller_name="generate_gsql",
         )
         body = query_body(out)
+        if body == NO_ROWS_EXPECTED:
+            return body
 
         # Validate the LLM output looks like a GSQL query body
         if not re.search(r"\b(SELECT|PRINT)\b", body, re.I):

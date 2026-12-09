@@ -69,7 +69,7 @@
 - **The `tg_run_query` and `tg_get_neighbors` agent tools.** Structured retrieval writes and runs graph queries for the agent. Custom planner or agent prompts that name these tools should drop them.
 
 ### Added
-- **`cypher_max_attempts` setting.** How many times a structured graph query may be generated for one question (default `10`).
+- **`cypher_max_attempts` setting.** How many times generated graph queries may run for one question (default `5`); twice as many may be generated and checked.
 - **`planner_max_output_tokens` setting.** The most output tokens the planner may use for one plan (default `4000`; reasoning models use at least `16000`).
 
 ## [2.0.3]
