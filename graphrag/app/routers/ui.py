@@ -2284,26 +2284,19 @@ _query_installs: dict[tuple[str, str], dict] = {}
 _query_installs_lock = threading.Lock()
 
 
-def _install_and_describe(conn, graphname: str, name: str, fields: dict,
-                          param_descriptions: dict) -> None:
-    """Install a new query, then write its description; record the outcome."""
+def _install_query(conn, graphname: str, name: str) -> None:
+    """Install a new query whose description is already saved; record the
+    outcome."""
     from common.db.query_install import install_query_set
-    from tools import gsql_query_tools as qt
 
-    key = (graphname, name)
     try:
         install_query_set(conn, [name])
+        state = {"status": "done", "error": None}
     except Exception as exc:
         logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
         state = {"status": "failed", "error": f"Created but failed to install: {concise_gsql_error(exc)}"}
-    else:
-        try:
-            qt.write_description(conn, graphname, name, fields, param_descriptions)
-            state = {"status": "done", "error": None}
-        except Exception as exc:
-            state = {"status": "failed",
-                     "error": f"Installed, but the description was not saved: {exc}"}
     with _query_installs_lock:
+        key = (graphname, name)
         _query_installs[key] = {**_query_installs.get(key, {}), **state, "finished": time.time()}
 
 
@@ -2395,16 +2388,29 @@ def ui_save_query_description(
             if _query_installs.get(key, {}).get("status") == "installing":
                 raise HTTPException(status_code=409,
                                     detail=f"Query '{name}' is already being installed.")
-        _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
-        # Installing can take minutes, longer than a request may wait. The
-        # query is installed in the background, then its description is
-        # written; the page asks for the outcome.
-        with _query_installs_lock:
             _query_installs[key] = {"status": "installing", "error": None,
                                     "started": time.time()}
+        try:
+            _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
+            # TigerGraph keeps a created query's descriptions through its
+            # install, so the description is saved before the install starts
+            # and survives a restart of this service during the install.
+            qt.write_description(conn, graphname, name, fields, param_descriptions)
+        except Exception as exc:
+            with _query_installs_lock:
+                _query_installs.pop(key, None)
+            if isinstance(exc, HTTPException):
+                raise
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=f"Created the query, but its description was not saved: {exc}",
+            ) from exc
+        # Installing can take minutes, longer than a request may wait. The
+        # query installs in the background; the page asks for the outcome.
         threading.Thread(
-            target=_install_and_describe,
-            args=(conn, graphname, name, fields, param_descriptions),
+            target=_install_query, args=(conn, graphname, name),
             name=f"install-{graphname}-{name}", daemon=True,
         ).start()
         return {"name": name, "created": True, "status": "installing", "registered": False}
@@ -2429,11 +2435,19 @@ def ui_query_install_status(
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
 ):
     """Stage 1: the state of a new query installing in the background:
-    ``installing``, ``done`` or ``failed`` (with ``error``), or ``unknown``."""
+    ``installing``, ``done`` or ``failed`` (with ``error``), or ``unknown``.
+    Without a record of the install (after a restart of this service), an
+    installed query is ``done`` and any other query is ``unknown``."""
+    from common.db.migrate import get_installed_query_names
+
     _require_query_tool_admin(creds[1], graphname)
     name = _query_name_or_400(query_name)
     with _query_installs_lock:
-        state = dict(_query_installs.get((graphname, name)) or {"status": "unknown", "error": None})
+        state = dict(_query_installs.get((graphname, name)) or {})
+    if not state:
+        conn = _query_tool_conn(creds, graphname)
+        installed = name in get_installed_query_names(conn, graphname)
+        state = {"status": "done" if installed else "unknown", "error": None}
     return {"name": name, "status": state["status"], "error": state.get("error")}
 
 

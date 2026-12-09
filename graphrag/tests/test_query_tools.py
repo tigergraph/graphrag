@@ -391,36 +391,131 @@ class TestNewQueryInstallsInTheBackground(unittest.TestCase):
         self.ui = ui
         self.creds = (["public"], SimpleNamespace(username="bob", password="x"))
         ui._query_installs.clear()
+        self.addCleanup(ui._query_installs.clear)
 
-    def test_save_returns_before_the_install_and_reports_the_outcome(self):
-        conn = FakeConn({})
-        started = []
+    def _save(self, conn, create=None, **extra):
+        payload = {"name": "orders", "returns": "x", "use_for": "y", "gsql": "PRINT 1;", **extra}
         with mock.patch.object(self.ui, "_require_query_tool_admin"), \
                 mock.patch.object(self.ui, "_query_tool_conn", return_value=conn), \
-                mock.patch.object(self.ui, "_create_user_query"), \
-                mock.patch.object(self.ui.threading, "Thread") as thread:
-            thread.return_value.start.side_effect = lambda: started.append(True)
-            out = self.ui.ui_save_query_description(
-                graphname="G", creds=self.creds,
-                payload={"name": "orders", "returns": "x", "use_for": "y", "gsql": "PRINT 1;"})
-        self.assertEqual(out["status"], "installing")
-        self.assertEqual(started, [True])
-        with mock.patch.object(self.ui, "_require_query_tool_admin"):
-            state = self.ui.ui_query_install_status(graphname="G", query_name="orders", creds=self.creds)
-            self.assertEqual(state["status"], "installing")
-            with mock.patch("common.db.query_install.install_query_set"), \
-                    mock.patch.object(qt, "write_description") as write:
-                self.ui._install_and_describe(conn, "G", "orders", {"returns": "x"}, {})
-            write.assert_called_once()
-            state = self.ui.ui_query_install_status(graphname="G", query_name="orders", creds=self.creds)
-        self.assertEqual(state, {"name": "orders", "status": "done", "error": None})
+                mock.patch.object(self.ui, "_create_user_query", side_effect=create):
+            return self.ui.ui_save_query_description(graphname="G", creds=self.creds, payload=payload)
 
-    def test_a_failed_install_is_reported(self):
-        with mock.patch("common.db.query_install.install_query_set", side_effect=Exception("boom")), \
-                mock.patch.object(qt, "write_description") as write:
-            self.ui._install_and_describe(FakeConn({}), "G", "orders", {}, {})
-        write.assert_not_called()
-        self.assertEqual(self.ui._query_installs[("G", "orders")]["status"], "failed")
+    def _status(self, conn):
+        with mock.patch.object(self.ui, "_require_query_tool_admin"), \
+                mock.patch.object(self.ui, "_query_tool_conn", return_value=conn):
+            return self.ui.ui_query_install_status(graphname="G", query_name="orders", creds=self.creds)
+
+    def test_the_description_is_saved_before_the_install_starts(self):
+        order = []
+        with mock.patch.object(qt, "write_description", side_effect=lambda *a, **k: order.append("describe")), \
+                mock.patch.object(self.ui.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = lambda: order.append("install")
+            out = self._save(FakeConn({}), create=lambda *a, **k: order.append("create"))
+        self.assertEqual(out["status"], "installing")
+        self.assertEqual(order, ["create", "describe", "install"])
+        self.assertEqual(self._status(FakeConn({}))["status"], "installing")
+
+    def test_the_install_outcome_is_reported(self):
+        self.ui._query_installs[("G", "orders")] = {"status": "installing"}
+        with mock.patch("common.db.query_install.install_query_set"):
+            self.ui._install_query(FakeConn({}), "G", "orders")
+        self.assertEqual(self._status(FakeConn({})), {"name": "orders", "status": "done", "error": None})
+        with mock.patch("common.db.query_install.install_query_set", side_effect=Exception("boom")):
+            self.ui._install_query(FakeConn({}), "G", "orders")
+        self.assertEqual(self._status(FakeConn({}))["status"], "failed")
+
+    def test_a_second_save_of_the_same_new_query_is_refused(self):
+        inner = {}
+
+        def create(*args, **kwargs):
+            # A second request arrives while the first one creates the query.
+            with self.assertRaises(HTTPException) as ctx:
+                self._save(FakeConn({}))
+            inner["status"] = ctx.exception.status_code
+
+        with mock.patch.object(qt, "write_description"), \
+                mock.patch.object(self.ui.threading, "Thread"):
+            self._save(FakeConn({}), create=create)
+        self.assertEqual(inner["status"], 409)
+
+    def test_a_failed_create_can_be_saved_again(self):
+        def create(*args, **kwargs):
+            raise HTTPException(status_code=400, detail="bad GSQL")
+
+        with self.assertRaises(HTTPException):
+            self._save(FakeConn({}), create=create)
+        self.assertNotIn(("G", "orders"), self.ui._query_installs)
+
+    def test_status_after_a_restart_comes_from_tigergraph(self):
+        self.assertEqual(self._status(FakeConn({"orders": ORDERS}))["status"], "done")
+        self.assertEqual(self._status(FakeConn({}, installed=set()))["status"], "unknown")
+
+
+class TestToolsSavedBeforeTheLimits(_StoreTest):
+    def _store(self, names):
+        qt.save_registered("G", {n: {"query": n, "description": "d", "params": []} for n in names})
+
+    def test_agents_do_not_get_them(self):
+        long_name = "q" * (qt.MAX_QUERY_NAME + 1)
+        self._store(["orders", "StreamIds", long_name])
+        self.assertEqual(sorted(qt.registered_query_tools("G")), [qt.tool_name_for("orders")])
+
+    def test_discover_lists_them_with_the_reason(self):
+        self._store(["StreamIds"])
+        found = qt.discover(FakeConn({"orders": ORDERS, "StreamIds": ORDERS}), "G", qt.load_registered("G"))
+        self.assertEqual(found["missing"], [{"name": "StreamIds", "reason": "GraphRAG installs this query itself"}])
+
+
+class TestAgentsGetTheRules(unittest.TestCase):
+    def _ctx(self, tools):
+        from tools.tool_registry import ToolSpec
+        specs = {n: ToolSpec(name=n, description="d", args_schema_json={"type": "object", "properties": {}},
+                             fn=lambda ctx, **kw: None) for n in tools}
+        return SimpleNamespace(external_tools=specs, graphrag_cfg={}, emit=lambda *a, **k: None)
+
+    def _planner_prompt(self, tools):
+        from agent import agentic_planner as ap
+        from common.llm_services import base_llm
+        from common.py_schemas import Plan, PlanStep
+        seen = {}
+
+        def invoke(messages, schema_cls, **kw):
+            seen["system"] = messages[0][1]
+            return Plan(steps=[PlanStep(id="A", kind="answer", tool="")])
+
+        llm = SimpleNamespace(agentic_planner_prompt=base_llm.LLM_Model._AGENTIC_PLANNER_SYSTEM,
+                              config={}, invoke_structured=invoke)
+        ap.plan_question(llm, "q", [], ctx=self._ctx(tools))
+        return seen["system"]
+
+    def _react_prompt(self, tools):
+        from agent import agentic_react as ar
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def system_message(content):
+            seen["system"] = content
+            raise Stop()
+
+        llm = SimpleNamespace(agentic_agent_prompt="sys", get_user_portion=lambda name: "")
+        with mock.patch.object(ar, "SystemMessage", side_effect=system_message):
+            with self.assertRaises(Stop):
+                ar.run_react(self._ctx(tools), llm, "q")
+        return seen["system"]
+
+    def test_planner(self):
+        without = self._planner_prompt(["mcp__x"])
+        self.assertNotIn("INSTALLED", without)
+        with_tools = self._planner_prompt(["graphrag__gsql__orders"])
+        kinds = with_tools.split(qt.PLANNER_KINDS_HEADER, 1)[1].split("\n\n", 1)[0]
+        self.assertIn("- INSTALLED (graphrag__gsql__*)", kinds)
+        self.assertIn("## Registered query tools", with_tools)
+
+    def test_react(self):
+        self.assertNotIn("## Registered query tools", self._react_prompt(["mcp__x"]))
+        self.assertIn("## Registered query tools", self._react_prompt(["graphrag__gsql__orders"]))
 
 
 if __name__ == "__main__":

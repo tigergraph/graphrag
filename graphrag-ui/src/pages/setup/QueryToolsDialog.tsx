@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Loader2, Search, FileCode, PlusCircle, MinusCircle, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -110,6 +110,14 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
   const [paramText, setParamText] = useState<Record<string, string>>({});
   const [installedNames, setInstalledNames] = useState<string[] | null>(null);
   const [newMode, setNewMode] = useState(false);
+  // A new query installing in the background. Changing pollRun stops the
+  // page from asking for its outcome.
+  const [installing, setInstalling] = useState("");
+  const pollRun = useRef(0);
+  const stopPolling = () => {
+    pollRun.current += 1;
+    setInstalling("");
+  };
 
   // Register
   const [registered, setRegistered] = useState<ToolRow[]>([]);
@@ -120,6 +128,7 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
   const [showSkipped, setShowSkipped] = useState(false);
 
   const resetDescribe = () => {
+    stopPolling();
     setNewMode(false);
     setQueryName("");
     setLoadedName("");
@@ -142,7 +151,10 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      stopPolling();
+      return;
+    }
     const initial = sessionStorage.getItem("selectedGraph") || graphs[0] || "";
     setGraph(initial);
     setTab("register");
@@ -195,6 +207,7 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
       setMessage(`"${n}" already exists on this graph. Pick it from the installed queries.`);
       return;
     }
+    stopPolling();
     setLoadedName(n);
     setIsNewQuery(true);
     setGsql("");
@@ -205,9 +218,10 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
     setMessage("");
   };
 
-  const loadQuery = async (name?: string) => {
+  const loadQuery = async (name?: string, keepPolling = false) => {
     const n = (name ?? queryName).trim();
     if (!graph || !n) return;
+    if (!keepPolling) stopPolling();
     setQueryName(n);
     setBusy("load");
     setMessage("");
@@ -268,16 +282,10 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
         }),
       });
       if (data.status === "installing") {
-        // A new query installs in the background; wait for the outcome.
-        setMessage("Installing the query. This can take a few minutes…");
-        const deadline = Date.now() + 35 * 60 * 1000;
-        let state: any = { status: "installing" };
-        while (state.status === "installing" && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 3000));
-          state = await call(`/ui/${graph}/query_descriptions/${encodeURIComponent(n)}/install`);
-        }
-        if (state.status === "failed") throw new Error(state.error || "The query was not installed.");
-        if (state.status !== "done") throw new Error("The query is still installing. Open it again later.");
+        // The query was created with its description and installs in the
+        // background; the page asks for the outcome without blocking.
+        waitForInstall(graph, n);
+        return;
       }
       if (data.created) {
         setNewMode(false);
@@ -295,6 +303,47 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
       setMessage(`Save failed: ${err.message}`);
     } finally {
       setBusy("");
+    }
+  };
+
+  const waitForInstall = async (g: string, n: string) => {
+    pollRun.current += 1;
+    const run = pollRun.current;
+    setInstalling(n);
+    setMessage("✅ Created the query and saved its description. Installing the query; this can take a few minutes…");
+    const deadline = Date.now() + 35 * 60 * 1000;
+    const url = `/ui/${g}/query_descriptions/${encodeURIComponent(n)}/install`;
+    let failures = 0;
+    let state: any = { status: "installing" };
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      if (pollRun.current !== run) return;
+      try {
+        state = await call(url);
+        failures = 0;
+      } catch {
+        // The service may be restarting; the install goes on in TigerGraph.
+        failures += 1;
+        if (failures < 20) continue;
+        state = { status: "unknown" };
+      }
+      if (pollRun.current !== run) return;
+      if (state.status !== "installing") break;
+    }
+    if (pollRun.current !== run) return;
+    setInstalling("");
+    if (state.status === "done") {
+      setNewMode(false);
+      setInstalledNames(null);
+      await loadQuery(n, true);
+      setMessage(
+        "✅ The query is installed. Describe its parameters below and save again if it has any. " +
+          "It is not a tool yet: register it on the Register tab."
+      );
+    } else if (state.status === "failed") {
+      setMessage(`Install failed: ${state.error || "the query was not installed."}`);
+    } else {
+      setMessage("Could not confirm the install. It may still be running; open the query again later.");
     }
   };
 
@@ -563,7 +612,7 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                   {missing.length > 0 && (
                     <div className="space-y-2">
                       <div className="text-sm font-medium text-red-700 dark:text-red-400">
-                        Registered, but the query is not installed ({missing.length})
+                        Registered, but cannot be used ({missing.length})
                       </div>
                       {missing.map((m) => (
                         <label
@@ -577,6 +626,7 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                             disabled={disabled}
                           />
                           <span className="font-mono text-sm text-black dark:text-white">{m.name}</span>
+                          <span className="text-xs text-gray-500 dark:text-gray-400">{m.reason}</span>
                         </label>
                       ))}
                     </div>
@@ -796,8 +846,14 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                   </div>
 
                   <div className="flex gap-2">
-                    <Button onClick={saveDescription} disabled={disabled} className="gradient text-white">
-                      {busy === "save" ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}
+                    <Button
+                      onClick={saveDescription}
+                      disabled={disabled || (!!installing && installing === loadedName)}
+                      className="gradient text-white"
+                    >
+                      {busy === "save" || (!!installing && installing === loadedName) ? (
+                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      ) : null}
                       {isNewQuery ? "Create query and save description" : "Save description"}
                     </Button>
                     {!isNewQuery && (

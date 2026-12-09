@@ -272,9 +272,9 @@ def plan_question(llm, question, conversation=None, schema_rep="", prior_results
     # Use the customizable planner prompt (fixed DAG-planning rules + the
     # editable "Additional Instructions" portion); the default lives in base_llm.
     system_prompt = llm.agentic_planner_prompt
-    from tools.gsql_query_tools import PLANNER_RULES, has_registered_tools
+    from tools.gsql_query_tools import has_registered_tools, with_planner_rules
     if has_registered_tools(ctx):
-        system_prompt += PLANNER_RULES
+        system_prompt = with_planner_rules(system_prompt)
     messages = [("system", system_prompt), ("user", "\n\n".join(user_parts))]
     try:
         # Plan steps carry free-form ``args`` maps. Where a provider's default

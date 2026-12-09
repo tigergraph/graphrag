@@ -93,6 +93,15 @@ def graphrag_query_names() -> frozenset:
     return _own_queries
 
 
+def unusable_reason(name: str) -> Optional[str]:
+    """Why a query cannot be a tool by its name alone, or ``None``."""
+    if name in graphrag_query_names():
+        return "GraphRAG installs this query itself"
+    if len(name) > MAX_QUERY_NAME:
+        return f"the query name is longer than {MAX_QUERY_NAME} characters"
+    return None
+
+
 def user_query_names(names) -> list[str]:
     """``names`` without GraphRAG's own queries, sorted."""
     own = graphrag_query_names()
@@ -409,8 +418,14 @@ def discover(conn, graphname: str, registered: dict[str, dict]) -> dict:
         if saved:
             status = "registered" if saved.get("fingerprint") == tool["fingerprint"] else "changed"
         matching.append({**tool, "name": name, "status": status})
-    missing = [{"name": n, "reason": "the query is not installed"}
-               for n in sorted(registered) if n not in all_installed]
+    # Registered tools that cannot be used, so an admin can unregister them.
+    # A name over the limit is already listed among the skipped queries.
+    missing = []
+    for n in sorted(registered):
+        if n in graphrag_query_names():
+            missing.append({"name": n, "reason": unusable_reason(n)})
+        elif n not in all_installed:
+            missing.append({"name": n, "reason": "the query is not installed"})
     for s in skipped:
         if s.get("registered"):
             s["reason"] = f"registered, but {s['reason']}"
@@ -591,12 +606,24 @@ REACT_RULES = """
 - Call one when its description matches the question or a part of it, and use other tools for the remaining parts. Do not call one only because it is listed.
 - A matching registered query can answer a structured-data request on its own, without a vector search first."""
 
+PLANNER_KINDS_HEADER = "You have these kinds of retrieval:\n"
+PLANNER_KIND = ("- INSTALLED (graphrag__gsql__*): an installed GSQL query that an administrator "
+                "registered for this graph. Its description says what it returns and when to use it.\n")
 PLANNER_RULES = """
 
 ## Registered query tools
-- INSTALLED (graphrag__gsql__*): an installed GSQL query that an administrator registered for this graph. Its description says what it returns and when to use it.
-- Plan one only when its description matches the question or a part of it, and plan other retrieval for the remaining parts. Do not plan one only because it is listed.
+- Plan an INSTALLED tool only when its description matches the question or a part of it, and plan other retrieval for the remaining parts. Do not plan one only because it is listed.
 - A question that a matching registered query fully answers is a structured-data request and needs no vector search step. When it also needs supporting passages, plan both, in any order."""
+
+
+def with_planner_rules(prompt: str) -> str:
+    """The planner prompt with the INSTALLED kind in its list of retrieval
+    kinds and the registered-tool rules after it."""
+    if PLANNER_KINDS_HEADER in prompt:
+        prompt = prompt.replace(PLANNER_KINDS_HEADER, PLANNER_KINDS_HEADER + PLANNER_KIND, 1)
+    else:
+        prompt += "\n\n" + PLANNER_KIND.rstrip()
+    return prompt + PLANNER_RULES
 
 
 def has_registered_tools(ctx) -> bool:
@@ -610,6 +637,11 @@ def registered_query_tools(graphname: str) -> dict[str, ToolSpec]:
     Makes no TigerGraph call."""
     out: dict[str, ToolSpec] = {}
     for name, tool in load_registered(graphname).items():
+        reason = unusable_reason(name)
+        if reason:
+            # Registered before these limits existed; Discover lists it.
+            logger.debug("Query tool %s on %s is skipped: %s", name, graphname, reason)
+            continue
         spec_name = tool_name_for(name)
         out[spec_name] = ToolSpec(
             name=spec_name,

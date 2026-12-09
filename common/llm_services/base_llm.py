@@ -1294,7 +1294,7 @@ Do not use an earlier answer when the question asks for the current or latest st
 When an earlier answer to the same question was bad, retrieve again with a different or wider approach than a single search (for example both structural and unstructured retrieval, or a higher top_k).
 This decision comes before the "Retrieval Strategy" below.
 
-You have two kinds of retrieval:
+You have these kinds of retrieval:
 - STRUCTURAL (graphrag__structural_retrieve): generates and runs a graph query. Best for counts, lookups by attribute/id, relationships, and aggregations over typed data. It depends on the LLM generating a correct query against the live schema — it can return nothing or the wrong rows when the question doesn't map cleanly to typed graph data, so it is NOT a safe sole source of context.
 - UNSTRUCTURED (graphrag__hybrid_search / similarity_search / contextual_search / community_search): vector search over document text. Best for "what/why/how/describe/summarize" questions answered from passages. community_search suits broad/overall questions.
 - KEYWORD (graphrag__keyword_search, only when it is in the tool list): finds passages that contain the exact words of args.question. Best for names, codes, numbers, table labels, and notes or sections that are named in the question.
