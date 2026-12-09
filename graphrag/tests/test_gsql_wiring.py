@@ -187,3 +187,30 @@ class TestDeepAgent(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUseCypherSetting(unittest.TestCase):
+    """graphrag_config.use_cypher picks the language; USE_CYPHER applies only
+    when it is not set, and openCypher is the default."""
+
+    def _resolve(self, cfg, env=None):
+        from common import config
+        environ = {} if env is None else {"USE_CYPHER": env}
+        with mock.patch.object(config, "get_graphrag_config", return_value=cfg), \
+                mock.patch.dict("os.environ", environ, clear=False):
+            if env is None:
+                import os
+                os.environ.pop("USE_CYPHER", None)
+            return config.get_use_cypher("G")
+
+    def test_default_is_opencypher(self):
+        self.assertTrue(self._resolve({}))
+
+    def test_env_applies_when_config_is_not_set(self):
+        self.assertFalse(self._resolve({}, env="false"))
+        self.assertTrue(self._resolve({}, env="true"))
+
+    def test_config_overrides_env(self):
+        self.assertFalse(self._resolve({"use_cypher": False}, env="true"))
+        self.assertTrue(self._resolve({"use_cypher": True}, env="false"))
+        self.assertFalse(self._resolve({"use_cypher": "false"}))
