@@ -52,7 +52,7 @@ from pyTigerGraph import TigerGraphConnection
 from pyTigerGraph.common.exception import TigerGraphException
 from tools.validation_utils import MapQuestionToSchemaException
 
-from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services
+from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services, get_use_cypher, use_cypher_default
 from common.db.connections import get_db_connection_pwd_manual
 from common.db import schema_utils as schema_utils_mod
 from common.utils import graph_docs, run_usage
@@ -161,7 +161,6 @@ def _save_trace_log(message_id: str, conversation_id: str, user_query: str, resp
 # Validated graph name path parameter — rejects path traversal characters
 ValidGraphName = Annotated[str, Path(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
-use_cypher = os.getenv("USE_CYPHER", "false").lower() == "true"
 route_prefix = "/ui"  # APIRouter's prefix doesn't work with the websocket, so it has to be done here
 router = APIRouter(tags=["UI"])
 llm_config_lock = asyncio.Lock()
@@ -3917,7 +3916,7 @@ async def graph_query(
             _, _, agent_user = _get_user_role_details(creds.username, creds.password)
         except Exception:
             agent_user = None
-        agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern,
+        agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern,
                             conversation_id=convo_id, user=agent_user)
 
         prev_id = None
@@ -4078,7 +4077,7 @@ async def chat(
     await websocket.send_text(json.dumps({"conversation_id": convo_id}))
 
     # create agent from the menu selection (engine + style/retriever)
-    agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern, ws=websocket,
+    agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern, ws=websocket,
                         conversation_id=convo_id, user=ws_username)
     # If Agent mode was requested but the model can't tool-call, make_agent
     # downgraded to the Classic engine — tell the user once.
@@ -5743,6 +5742,7 @@ async def get_config(
                 "graph_overrides": safe_graph_overrides,
                 "graphrag_config": graphrag_config,
                 "graphrag_overrides": graph_cfg.get("graphrag_config", {}),
+                "use_cypher_default": use_cypher_default(),
                 "llm_config_access": "full",
                 "scope": "graph",
             }
@@ -5757,6 +5757,7 @@ async def get_config(
             "llm_config": safe_llm_config,
             "db_config": safe_db_config,
             "graphrag_config": graphrag_config,
+            "use_cypher_default": use_cypher_default(),
             "llm_config_access": "full",
             "scope": "global",
         }

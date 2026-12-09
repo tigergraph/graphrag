@@ -15,7 +15,6 @@ services:
     environment:
       SERVER_CONFIG: "/code/configs/server_config.json"
       LOGLEVEL: "INFO"
-      USE_CYPHER: "true"
     volumes:
       - ./configs/:/code/configs
 
