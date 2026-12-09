@@ -27,7 +27,7 @@ def owns_type(name: str) -> bool:
 # stored records.
 RECORD_WORDS = (
     "issue", "comment", "assignee", "reporter", "status", "priority",
-    "resolution", "label", "component", "epic",
+    "resolution", "label", "component", "epic", "project", "sprint",
 )
 
 
@@ -36,7 +36,10 @@ RECORD_WORDS = (
 RECORDS = (
     "Jira issues are engineering work items. An issue is named by its "
     "key, a project code and a number such as ABC-123, or by words of its "
-    "summary. The assignee is assigned_to and the reporter is reported."
+    "summary. Jira issues are also called tickets: \"tickets in the ABC "
+    "project\" are Jira issues whose project_key is ABC. An epic is a "
+    "JiraIssue whose issue_type is Epic; its child issues point to it with "
+    "part_of. The assignee is assigned_to and the reporter is reported."
 )
 
 # How a bare number is looked up in Jira when the question names no source.
@@ -59,9 +62,22 @@ PLANNER = (
     "status_category, priority, resolution, labels, components, "
     "fix_versions, custom_fields, created, updated, due, url, story_points. "
     "There is no project vertex; project_key is the key prefix.\n"
-    "- A project code named on its own, such as \"ABC bugs\" or \"issues in "
-    "ABC\", filters project_key; it is not a topic to search for in the "
-    "issue text.\n"
+    "- A project code named on its own, such as ABC in \"ABC bugs\" or "
+    "\"issues in ABC\", filters project_key; it is not a topic to search for "
+    "in the issue text. A work type named with it, such as bugs, epics, or "
+    "tasks, also filters issue_type.\n"
+    "- \"Project\" has two meanings. With a project code, as in \"the ABC "
+    "project\", it is the Jira project: filter project_key. Without one, "
+    "people usually mean a feature or a piece of work, which Jira tracks as "
+    "an epic and its child issues: \"the connector project\" is the epics "
+    "whose summary matches those words, and \"the biggest projects in ABC\" "
+    "are the epics of project ABC ranked by their number of child issues "
+    "(part_of). One question can use both meanings, so read each use of the "
+    "word on its own. When you read a project as an epic, plan a step that "
+    "finds the epics and a step for their child issues. A child issue counts "
+    "for its epic whatever project it is in; the project filter applies to "
+    "the epic only. When no epic matches the words, use the issues whose "
+    "summary matches them and report their stored status and fields.\n"
     "- People: the assignee is assigned_to and the reporter is reported, both "
     "from JiraIssue to Person (display_name, email). Comments are "
     "JiraComment rows whose issue_key is the issue; the comment author is "
@@ -138,12 +154,26 @@ QUERY = (
     "tool named in the question, match that topic in the issue's summary, "
     "description, components, or labels. Do not traverse to another "
     "source's records unless the question asks for linked records.\n"
-    "- A project code named on its own, such as \"ABC bugs\", is WHERE "
-    "i.project_key = \"ABC\", never a CONTAINS match on summary, "
-    "description, components, or labels.\n"
+    "- A project code named on its own is WHERE i.project_key = \"ABC\", "
+    "never a CONTAINS match on summary, description, components, or labels. "
+    "A work type named with it is also an issue_type filter: \"ABC bugs\" is "
+    "WHERE i.project_key = \"ABC\" AND i.issue_type = \"Bug\".\n"
     "- Project keys listed together, such as \"ABC DEF and XYZ\", are separate "
     "keys: filter with project_key IN the list and group by project_key, "
     "returning every listed key.\n"
+    "- Epics and their child issues: MATCH (c:JiraIssue)-[:part_of]->"
+    "(e:JiraIssue) WHERE e.issue_type = \"Epic\" AND e.project_key = "
+    "\"ABC\" RETURN e.issue_key, e.summary, count(c) AS children, ordered by "
+    "children. Filter only the epic on project_key, never the child issue c, "
+    "because child issues can belong to other projects. An epic named by "
+    "words matches each distinctive word in toLower(e.summary).\n"
+    "- components, labels, and fix_versions hold every value of the issue in "
+    "one comma-separated text, such as \"Parser, Security\", and openCypher "
+    "here has no UNWIND or split. Grouping by one of them counts each "
+    "combination, such as \"Parser, Security\", as a value of its own, "
+    "which it is not. To count issues per value, first group by the field "
+    "to see which single values occur, then count each value with its own "
+    "query that filters on CONTAINS \"<value>\", and report those counts.\n"
     "- status_category is new, indeterminate (in progress), or done; filter "
     "on these stored values, not on words like \"in progress\".\n"
     "- created, updated, and due are DATETIME. For a calendar month, use "
@@ -174,7 +204,15 @@ ANSWER = (
     "- Give a status category only when it was retrieved, and call it To Do, "
     "In Progress, or Done, not new, indeterminate, or done. Never infer a "
     "category from the status name.\n"
+    "- components, labels, and fix_versions store all of an issue's values "
+    "in one comma-separated text, so a retrieved row such as \"Parser, "
+    "Security\" is a combination, not a value. When reporting counts per "
+    "component, label, or version, add each combination's count to every "
+    "value it lists and report the totals per single value; never show a "
+    "combination as a value of its own.\n"
     "- List changes in time order and end with the current status.\n"
+    "- When you read \"project\" as an epic, name the epic or epics, with "
+    "their keys, that you used for it.\n"
     "- If a bare number matches several Jira keys, list those keys and ask "
     "which issue is meant without mixing their details."
 )

@@ -276,7 +276,7 @@ def test_field_notes_cover_only_the_connector_types_on_the_graph():
 
 
 def test_query_guidance_follows_the_users_question_inside_an_agent_call():
-    narrow = "Count JiraIssue vertices created in March 2025 per project"
+    narrow = "Count JiraIssue vertices created in March 2025 per month"
     assert "## Jira query guidance" not in guidance_for(selection_text(narrow), "query")
     with user_question("How are ingested Jira issues distributed by status?"):
         text = guidance_for(selection_text(narrow), "query")
