@@ -1725,10 +1725,7 @@ def keyword_index_status_endpoint(
 ):
     """Whether keyword search is on for the graph, and its index size."""
     from supportai.keyword_index import keyword_index_status
-    return keyword_index_status(
-        graphname,
-        connect=lambda: get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password),
-    )
+    return keyword_index_status(graphname, load_saved=True)
 
 
 @router.post(route_prefix + "/{graphname}/keyword_index")
@@ -3177,8 +3174,8 @@ async def forceupdate(
                         if not is_running and status in ["completed", "failed", "idle"]:
                             LogWriter.info(f"ECC rebuild finished for {graphname} with status: {status} after {elapsed}s")
                             _last_ecc_status_cache.pop(graphname, None)
-                            from supportai.keyword_index import invalidate_keyword_index
-                            invalidate_keyword_index(graphname)
+                            from supportai.keyword_index import recheck_keyword_index
+                            recheck_keyword_index(graphname)
                             break
                     else:
                         LogWriter.warning(f"ECC status check returned {status_response.status_code} for {graphname}")
