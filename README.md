@@ -411,7 +411,7 @@ The Deep Agent decides everything itself: whether the question needs tools (gree
 The agent works with these tools, always as the signed-in TigerGraph user:
 
 - **GraphRAG search** — the graph schema, questions answered by a generated graph query, hybrid, similarity, contextual and community search, and keyword search when it is on for the graph.
-- **TigerGraph lookups (read-only)** — vertex and edge counts, vertex and edge lookups, the installed queries of the graph, and read-only openCypher when Cypher is enabled.
+- **TigerGraph lookups (read-only)** — vertex and edge counts, vertex and edge lookups, the installed queries of the graph, and read-only openCypher or GSQL, depending on `use_cypher`.
 - **MCP tools** — the [MCP servers](#mcp-servers-agentic-tools) configured for the graph.
 
 The agent cannot change data, ingest documents or install queries. TigerGraph permissions of the signed-in user still apply to every tool. With the Deep Agent, the Planned / Reactive style picker has no effect.
@@ -766,6 +766,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `keyword_language` | string | (detected) | The language whose word forms keyword search matches in Latin-script text, for example "plans" and "plan". By default it is the language most of the graph's Latin-script text is written in, found when the index is built (English when there is too little Latin-script text). Text in other scripts uses the language of its script (Russian for Cyrillic, Arabic, Greek, Hindi and others). Set it per graph only to use another Snowball language name, such as `french`, or `none` to match exact word forms only. |
 | `rerank` | bool | same as `keyword_search` | If true, hybrid search gathers about three times as many candidate passages, including keyword matches when keyword search is on, and the chat model orders them by how directly each answers the question. The usual number of results is kept. Adds one model call per hybrid search. |
 | `community_level` | int | `2` | Community hierarchy level for community search. Higher levels retrieve broader, higher-order community summaries. |
+| `use_cypher` | bool | `true` | Language of the graph queries that GraphRAG writes to answer questions: openCypher when `true`, read-only GSQL when `false`. Set it with **Query Language** in *General Settings* on the GraphRAG Configuration page, for all graphs or for one graph. When it is not set, the deprecated `USE_CYPHER` environment variable of the graphrag service is used. GSQL will be the default in a future release. |
 | `agent_engine` | string | `"default"` | Agent that the Agentic engine runs: `"default"` (the default agent, the Deep Agent), `"deepagent"` (the Deep Agent) or `"legacy"` (the Planned / Reactive agent). See [Agentic](#agentic). |
 | `deep_agent` | object | `{}` | Deep Agent settings (see sub-parameters below). |
 | ↳ `memory_backend` | string | `"sqlite"` | Where agent memory is stored: `sqlite` (the graph's config folder) or `memory` (kept until restart). See [Agent memory](#agent-memory). |
@@ -778,7 +779,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `agent_style` | string | `"planned"` | Planned / Reactive agent only. Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |
 | `agent_max_iterations` | int | `30` | Reactive agent only: maximum reason-act-observe steps before it must answer. |
 | `agent_max_replans` | int | `3` | Planned agent only: how many times the planner may extend its plan when the gathered context is insufficient. |
-| `cypher_max_attempts` | int | `10` | How many times a structured graph query may be generated for one question before GraphRAG gives up on it. |
+| `cypher_max_attempts` | int | `5` | How many times generated graph queries (openCypher, or GSQL when `use_cypher` is `false`) may run for one question. Twice as many may be generated and checked: a query that fails the check does not run. A query that times out runs once more with three times the time limit. |
 | `planner_max_output_tokens` | int | `4000` | Planned agent only: the most output tokens the planner may use for one plan. Reasoning models use at least `16000`. |
 | `agent_max_total_steps` | int | `20` | Planned agent only: hard cap on executed retrieval steps across all replans. |
 | `chunk_only` | bool | `true` | If true, hybrid search only retrieves document chunks, excluding entity data. |
@@ -930,7 +931,7 @@ In the `llm_config` section of `configs/server_config.json` file, copy JSON conf
 | `base_url` | string | No | — | Custom API endpoint URL. |
 | `token_limit` | int | No | inherited from top-level | Hard cap on token count for a prompt carrying retrieved context, prompt included. Context beyond it is truncated. `0` or omitted uses the model's own input limit when known, otherwise no cap. |
 
-> **Gemini 3 models:** the agentic engine plans with temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models. Answers and knowledge graph building use the configured temperature.
+> **Gemini models:** Gemini 3.5 Flash-Lite, Gemini 3.6 and later, and Gemini 4 models ignore `temperature`, so GraphRAG does not send it to them. Other Gemini 3 models use temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models.
 
 **`embedding_service` parameters:**
 

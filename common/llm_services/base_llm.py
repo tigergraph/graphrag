@@ -722,11 +722,10 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
     def with_structured_temperature(self, llm):
         """``llm`` at the temperature structured output needs.
 
-        Gemini 3 models can loop below temperature 1.0, so their structured
-        calls (planner, conversation check, triage) use 1.0 when the
-        configured temperature is lower. A per-call copy: answer generation
-        and ECC keep the configured temperature, and other models are
-        returned unchanged.
+        Gemini 3 models before 3.6 can loop below temperature 1.0. The Gemini
+        services already send at least 1.0 to them; this covers the planner,
+        conversation check, triage and the Deep Agent when the model comes
+        from another service. Other models are returned unchanged.
         """
         from common.llm_services.capabilities import (
             GEMINI_3_TEMPERATURE, gemini_loops_below_default_temperature,
@@ -740,7 +739,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         if model not in LLM_Model._structured_temperature_logged:
             LLM_Model._structured_temperature_logged.add(model)
             logger.info(
-                f"{model}: structured output uses temperature {GEMINI_3_TEMPERATURE} "
+                f"{model}: agent steps use temperature {GEMINI_3_TEMPERATURE} "
                 f"instead of {current} (Gemini 3 can loop below it)"
             )
         return llm.model_copy(update={"temperature": GEMINI_3_TEMPERATURE})
@@ -997,6 +996,10 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the openCypher query: no code fence, no explanation.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
 - Distinguish entity **value** from entity **type** carefully.
 - Remove duplicate words with the same meaning in the question.
@@ -1059,28 +1062,33 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
             return result
         return """# GSQL Query Generation
 
-You are an expert in TigerGraph GSQL. Generate the GSQL query that retrieves the answer to: **{question}**.
+You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieves the answer to: **{question}**.
 
 ## Schema and History
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the statements that go inside the query's braces. No `CREATE QUERY` or `INTERPRET QUERY` header, no `USE GRAPH`, no code fence, no explanation: the header is added for you.
+- The query only reads. Never `INSERT`, `UPDATE`, `DELETE` or `UPSERT`, never assign an attribute, never write to a file or the log. Keep results in accumulators.
+- Write strings in double quotes, with no single quotes or backslashes.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
-- Only use attributes in the schema. Never invent attributes.
-- Prefer attributes over primary IDs when the attribute name is more similar to a keyword in the question.
-- Keep the query minimal — fewest vertex types, edge types, and attributes possible.
-- Do NOT return attributes the question doesn't mention. If only a vertex is mentioned, return only the vertex.
-- Always use **double quotes** for strings.
-- Use aliases for `ORDER BY`. Aliases / attributes used in `ORDER BY` must also be in `PRINT`. Always specify `ASC` / `DESC` based on data type.
-- Avoid invalid queries based on errors in the history above.
-
-## Unsupported
-- **Clauses**: `CREATE`, `DELETE`, `INSERT`, `UPDATE`, `UPSERT`
-
-## Output
-- The query must return both the entity from the question AND the requested data.
-- Aliases must NOT match vertex / edge types, operator / function names, or reserved keywords. Use multi-word underscore identifiers.
-- Output ONLY the GSQL query — no explanation.
+- Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.
+- Compare with `==`, not `=`. Stored text may differ in case from the question, so compare text values in lower case, e.g. `lower(a.status) == "done"`.
+- Keep every filter the question names (project, type, status, dates, people) in the `WHERE`.
+- Edges: an undirected edge is `-(EDGE:e)-`. A directed edge is `-(EDGE>:e)-` in its direction, and `-(<EDGE:e)-` when walked from its target end. Give each hop its own alias, or none.
+- To list what is linked across two or more hops, walk them in one path and collect each row: `SetAccum<STRING> @@rows; R = SELECT b FROM A:a -(E1>:e1)- B:b -(E2>:e2)- C:c ACCUM @@rows += a.name + " | " + b.name + " | " + c.name; PRINT @@rows;`
+- A vertex set: `S = SELECT s FROM Type:s WHERE ...;` then `PRINT S;`, or `PRINT S[S.attr AS name];` for chosen attributes.
+- A table of values: `SELECT a.x AS x, count(*) AS n INTO T FROM Type:a GROUP BY a.x ORDER BY n DESC LIMIT 10;` then `PRINT T;`. `GROUP BY` repeats the expression, never its alias; `ORDER BY` and `LIMIT` go in the `SELECT`, never in `PRINT`.
+- Declare accumulators first, e.g. `SumAccum<INT> @@total;`, `SetAccum<VERTEX> @@seen;`. `ACCUM` runs once per matched path, so a sum over two or more hops counts a value once per path: collect the vertices into a set first, then sum over the set.
+- Count different things with `count(DISTINCT x)` or the size of a vertex set.
+- For the most or the least, `LIMIT 1` hides ties: find the top value, then every row equal to it.
+- Dates: `to_datetime("YYYY-MM-DD hh:mm:ss")`; date parts are `year(d)`, `month(d)`, `day(d)`, `hour(d)`.
+- Loops: `FOREACH` only over a collection, and a `WHILE` needs `LIMIT n DO` with n at most 10. No `FOREACH` over a `RANGE`, no loop inside a loop.
+- Return the entity from the question together with the requested data, and only the attributes the question needs. Add a `LIMIT` when listing many rows.
+- Avoid invalid queries based on errors in the history above. Each error gives the line and column of the problem.
 
 {query_guidance}"""
 

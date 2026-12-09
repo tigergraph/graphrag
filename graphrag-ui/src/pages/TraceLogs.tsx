@@ -126,6 +126,7 @@ const NODE_LABELS: Record<string, string> = {
   map_question_to_schema: "Map Question to Schema",
   generate_function: "Generate Function",
   generate_cypher: "Generate Cypher",
+  generate_gsql: "Generate GSQL",
   generate_answer: "Generate Answer",
   lookup_history: "Lookup History",
   merge_history_context: "Merge History Context",

@@ -82,3 +82,15 @@ def describe_rows(source: str, result: Any) -> str:
     n = count_rows(result)
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
     return f"{source} returned {n:,} row{'' if n == 1 else 's'}, {len(text):,} chars"
+
+
+# Longest query result, in characters of JSON, handed to an agent.
+MAX_RESULT_CHARS = 30000
+
+
+def cap_result(result: Any) -> tuple:
+    """The result, or its JSON cut to ``MAX_RESULT_CHARS``, and whether it was cut."""
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    if len(text) <= MAX_RESULT_CHARS:
+        return result, False
+    return text[:MAX_RESULT_CHARS], True
