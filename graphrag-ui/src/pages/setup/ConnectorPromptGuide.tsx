@@ -73,10 +73,10 @@ Prefer a structured value when the same field also appears in a passage. Do not 
 const ZENDESK_PLANNER_EXAMPLE = `## Zendesk tickets
 A Zendesk ticket is a ZendeskTicket vertex. Its id is zendesk:<subdomain>:ticket:<id>, which is never a Jira issue key.
 
-- Structural (graphrag__structural_retrieve): ticket_id, subject, status, and url. The requester is a ZendeskUser reached by ZENDESK_REQUESTED_BY. Comment text is ZendeskComment.body reached by ZENDESK_COMMENT_ON.
+- Structural (graphrag__structural_retrieve): ticket_id, subject, description, status, priority, created, updated, and url. The requester is requested from Person. The assignee is assigned from Person. Comment text is ZendeskComment.body filtered by ticket_id, with created and author_role. The author is authored. A public comment whose author_role is agent or admin is a support-team response. Linked Zendesk tickets are problem_id, followup_ids, and source_ticket_id.
 - Unstructured (graphrag__hybrid_search): chunks for the subject, description, and comments. A chunk starts with the ticket id.
 
-When the question names a Jira issue and a Zendesk ticket, retrieve both and follow CROSS_SOURCE_LINK between JiraIssue and ZendeskTicket. Do not treat a ticket number as a Jira issue key.
+When the question names a Jira issue and a Zendesk ticket, retrieve both and follow links_issue from ZendeskTicket to JiraIssue. Do not treat a ticket number as a Jira issue key, and do not infer a link from a URL or number in the description.
 
 If the question says ticket, issue, status, or assignee and does not say whether it means Jira or Zendesk, ask which source the user means.`;
 
@@ -88,7 +88,7 @@ const GUIDES: Record<string, ConnectorGuide> = {
     points: [
       "A Zendesk ticket id is not a Jira issue key. Keep the two records separate.",
       "Structural search returns the ticket, requester, and comment records. Hybrid search returns the description and comment text.",
-      "A question that names both a Jira issue and a Zendesk ticket should follow CROSS_SOURCE_LINK.",
+      "A question that names both a Jira issue and a Zendesk ticket should follow links_issue from the ticket to the issue.",
       "If the question could mean either source, ask the user which one they mean.",
     ],
     examples: [
@@ -194,10 +194,11 @@ const ConnectorPromptGuide: React.FC<{ connectorType: string }> = ({
             Multiple sources
           </h4>
           <p className="mt-1 text-xs leading-5 text-gray-600 dark:text-gray-400">
-            A question that relates two sources, such as a Zendesk ticket and
-            its Jira issue, also receives cross-source rules: follow the stored
-            link edge and say so when no link is stored. A record number with
-            no source is looked up in every installed source.
+            A Zendesk ticket links to a Jira issue only through links_issue, and
+            only when Zendesk's Jira integration lists that pair. A matching
+            number or URL in the text is not a link. A question that relates
+            the two sources receives cross-source rules, and a record number
+            with no source is looked up in every installed source.
           </p>
         </div>
       </div>

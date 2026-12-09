@@ -9,6 +9,8 @@ import pytest
 from connectors import cross_source_prompts
 from connectors.jira import prompts as jira_prompts
 from connectors.jira.schema import jira_schema_proposal
+from connectors.zendesk import prompts as zendesk_prompts
+from connectors.zendesk.schema import zendesk_schema_proposal
 from connectors.prompt_selection import (
     agent_guidance,
     allows_type,
@@ -40,6 +42,29 @@ def test_jira_guidance_names_only_the_installed_schema(step):
         assert name in edges, f"{name} is not a Jira schema edge"
     assert "JIRA_" not in text
     assert "JiraUser" not in text and "JiraProject" not in text
+
+
+@pytest.mark.parametrize("step", ["planner", "query", "answer"])
+def test_zendesk_guidance_names_only_the_installed_schema(step):
+    texts = [zendesk_prompts.GUIDANCE[step], zendesk_prompts.JIRA_PAIR[step]]
+    proposal = zendesk_schema_proposal({"JiraIssue"})
+    vertices = {v.name for v in proposal.vertices} | {"JiraIssue"}
+    edges = {e.name for e in proposal.edges}
+    for text in texts:
+        for name in re.findall(r"\b(Zendesk[A-Z][A-Za-z]*)\b", text):
+            assert name in vertices, f"{name} is not a Zendesk schema vertex"
+        for name in re.findall(r"\[:([A-Za-z_]+)\]", text):
+            assert name in edges, f"{name} is not a Zendesk schema edge"
+        assert "ZendeskUser" not in text and "ZendeskTicketRef" not in text
+
+
+def test_zendesk_and_jira_relation_uses_links_issue():
+    query = guidance_for("Does Zendesk ticket 24680 exist in Jira?", "query")
+    assert "## Zendesk query guidance" in query
+    assert "MATCH (t:ZendeskTicket)-[:links_issue]->(i:JiraIssue)" in query
+    month = guidance_for("How many Zendesk tickets were created in March 2025?", "query")
+    assert "(first day of the next month)" in month
+    assert "deleted" in month
 
 
 def test_jira_guidance_is_added_to_each_step_with_the_shared_rules():
@@ -79,7 +104,7 @@ def test_a_bare_number_is_looked_up_in_every_source_before_asking():
     assert 'issue_key ends with "-12345"' in planner
     assert "Plan one structural step for each source" in planner
     assert "## Jira guidance" in planner
-    assert "add for each source the steps for the related records" in planner
+    assert "add for every source, not only the first, the" in planner
     assert "ask which" in guidance_for(question, "answer")
     assert "graph_queries_with_no_rows" in guidance_for(question, "answer")
 
@@ -102,10 +127,19 @@ def test_a_data_question_naming_no_source_gets_every_connector_and_shared_rule()
     assert "## Jira guidance" in workload
     assert "one structural step per breakdown" in workload
     assert guidance_for("What is our refund policy?", "planner") == ""
+    customer = guidance_for("Summarize the tickets of customer Acme.", "planner")
+    assert "## Zendesk guidance" in customer
+    assert "A customer's records are the tickets requested by members" in customer
 
 
-def test_relation_guidance_needs_two_sources(monkeypatch):
-    assert cross_source_prompts.guidance_for({"jira"}, "is GML-1 linked", "planner") == ""
+def test_relation_guidance_uses_installed_pairs(monkeypatch):
+    # One source: only pairs whose connectors are all installed.
+    assert cross_source_prompts.guidance_for(
+        {"jira"}, "is ABC-1 linked", "planner", installed={"jira"}
+    ) == ""
+    assert "Jira and Zendesk" in cross_source_prompts.guidance_for(
+        {"jira"}, "is ABC-1 linked", "planner", installed={"jira", "zendesk"}
+    )
     text = cross_source_prompts.guidance_for(
         {"jira", "zendesk"}, "Does this Zendesk ticket exist in Jira?", "planner"
     )
@@ -130,6 +164,8 @@ def test_jira_questions_keep_shared_and_jira_types_only():
     assert allows_type("Person", {"jira"})
     assert allows_type("DocumentChunk", {"jira"})
     assert not allows_type("ConfluencePage", {"jira"})
+    assert allows_type("ZendeskTicket", {"jira"})
+    assert allows_type("ZendeskComment", {"zendesk"})
     assert allows_type("ConfluencePage", set())
 
 
@@ -148,6 +184,12 @@ def test_jira_status_categories_are_the_stored_values():
 def test_a_step_can_depend_on_an_identifier_found_earlier():
     planner = guidance_for("Who reported ABC-102 and what did they comment?", "planner")
     assert "list that step in depends_on" in planner
+
+
+def test_zendesk_counts_filter_dates_before_traversing():
+    query = guidance_for("How many Zendesk tickets did each assignee get in March 2025?", "query")
+    assert "WITH t MATCH (p:Person)-[:assigned]->(t)" in query
+    assert "tags is a reserved word" in query
 
 
 def test_an_agent_gets_the_planner_query_and_answer_rules_together():
@@ -216,9 +258,72 @@ def test_a_link_named_only_in_text_is_not_called_confirmed():
     assert 'never close with a line such as "If you want' in agent_guidance("Summarize ABC-102.")
 
 
+def test_zendesk_field_notes_are_shown_with_the_schema():
+    notes = schema_notes(["ZendeskTicket", "ZendeskComment", "JiraIssue"])
+    assert "- ZendeskTicket: ticket_id is the ticket number" in notes
+    assert "A row with an empty status is a placeholder" in notes
+    assert "- ZendeskComment:" in notes
+    assert "- JiraIssue:" in notes
+    assert "ZendeskChange" not in notes
+
+
+def test_a_zendesk_question_gives_the_agent_the_zendesk_rules():
+    text = agent_guidance("Summarize zendesk #12345.")
+    assert "## Zendesk guidance" in text
+    assert "## Zendesk query guidance" in text
+    assert "## Zendesk answer guidance" in text
+
+
+def test_an_unnamed_number_plans_related_steps_for_every_source():
+    planner = guidance_for("What are the next steps for #12345?", "planner")
+    assert "add for every source, not only the first" in planner
+    assert "includes each source's comments step" in planner
+
+
+def test_zendesk_counts_cover_ingested_tickets_only():
+    planner = guidance_for("How are zendesk tickets distributed by status?", "planner")
+    assert "An ingested ticket is one whose status is set" in planner
+    query = guidance_for("How are zendesk tickets distributed by status?", "query")
+    assert 'WHERE t.status <> ""' in query
+
+
+def test_answers_state_conditions_in_words_and_stay_short():
+    answer = guidance_for("How many zendesk tickets are closed?", "answer")
+    assert "This holds for every sentence" in answer
+    assert "never quote a question that was put to the graph" in answer
+    assert "even when a comment is signed with another form of the name" in answer
+    assert "stays under about 300 words" in guidance_for("What went wrong for zendesk customer ACME?", "answer")
+    assert "never in the answer text" in agent_guidance("What went wrong for zendesk customer ACME?")
+    assert "a similar subject is not a link" in guidance_for("List the linked tickets for zendesk #12345.", "answer")
+
+
+def test_short_questions_get_short_answers_and_a_picture_is_a_summary():
+    answer = guidance_for("Are urgent zendesk tickets still open?", "answer")
+    assert "A yes-or-no, count, or existence question is answered with the answer" in answer
+    assert "asks for a summary of the data, not an image" in answer
+
+
+def test_action_items_come_with_context_and_empty_values_read_not_set():
+    answer = guidance_for("What is the action item for zendesk #12345?", "answer")
+    assert "read together with the comment it answers" in answer
+    assert 'Show an empty stored value as "not set"' in answer
+
+
 def test_a_project_code_filters_the_project_and_work_is_assignment():
     planner = guidance_for("Which components have the most GLE bugs in Jira?", "planner")
     query = guidance_for("Which components have the most GLE bugs in Jira?", "query")
     assert "filters project_key; it is not a topic" in planner
     assert "never a CONTAINS match" in query
     assert "What a person works on, owns, or handles is the issues assigned" in planner
+
+
+def test_solved_dates_come_from_the_status_changes():
+    text = guidance_for("How long was Zendesk ticket 58600 open before it was solved?", "planner")
+    assert "to_value solved or closed" in text
+    assert "updated date is not when it was solved" in text
+
+
+def test_a_jira_issue_naming_a_ticket_is_a_mention_not_a_link():
+    text = cross_source_prompts.PAIRS[frozenset({"jira", "zendesk"})]["planner"]
+    assert "names the ticket, not as a stored link" in text
+    assert "check each ticket in the set" in text

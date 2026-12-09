@@ -18,8 +18,18 @@ from contextvars import ContextVar
 
 from connectors import cross_source_prompts
 from connectors.jira import prompts as jira_prompts
+from connectors.zendesk import prompts as zendesk_prompts
 
-_CONNECTORS = {module.NAME: module for module in (jira_prompts,)}
+_CONNECTORS = {
+    module.NAME: module for module in (jira_prompts, zendesk_prompts)
+}
+cross_source_prompts.PAIRS[frozenset({"jira", "zendesk"})] = zendesk_prompts.JIRA_PAIR
+# A record type another connector links to stays visible to that connector's
+# questions, e.g. a Jira question can read the ZendeskTicket on links_issue.
+cross_source_prompts.LINKED_TYPES.update({
+    "jira": {"ZendeskTicket"},
+    "zendesk": {"JiraIssue"},
+})
 
 _SPACED_JIRA_KEY = re.compile(r"\b([A-Za-z][A-Za-z0-9]+)\s*-\s*(\d+)\b")
 # A question about stored records, as opposed to a general question: it
@@ -97,11 +107,26 @@ _SHARED = {
         "names such as links_issue, filters, query text, or query column "
         "names such as i_created. Show stored values, such as "
         "a status, label, or version, exactly as stored, without explaining "
-        "how they map to the words you use.\n"
+        "how they map to the words you use. This holds for every sentence, "
+        "including the ones that say what was counted or why nothing was "
+        "found: write \"tickets that have a status\" or \"a follow-up of "
+        "12345\", not a condition such as status <> \"\" or "
+        "source_ticket_id = 12345, and never quote a question that was put "
+        "to the graph.\n"
         "- A number in the answer comes from a count the query returned, or "
         "is the number of rows it returned. Never count, group, or total "
         "listed rows yourself, and do not add a breakdown the question did "
         "not ask for.\n"
+        "- An answer about what many records show, such as recurring "
+        "problems, groups them into at most five themes, each one or two "
+        "lines with its record ids, and stays under about 300 words.\n"
+        "- A yes-or-no, count, or existence question is answered with the "
+        "answer and its number. List records only when the question asks for "
+        "them or the answer is yes and names a few.\n"
+        "- A request for a picture, view, or overview of records asks for a "
+        "summary of the data, not an image; answer with the summary.\n"
+        "- Show an empty stored value as \"not set\", never as a blank cell or "
+        "empty quotes.\n"
         "- Only a stored edge confirms a link between records of two sources. "
         "When the only evidence is text that names both records, such as a "
         "page, a description, or a comment, give the records, say which text "
@@ -141,6 +166,9 @@ _AGENT = (
     "to filter on, as the guidance gives them.\n"
     "- Report the stored values you retrieved, never the value you filtered "
     "on or expected.\n"
+    "- Put the ids of the records and passages you used in the citations of "
+    "the structured answer, never in the answer text: no \"Citations\" or "
+    "\"Sources\" list and no internal ids such as zendesk:...:chunk:....\n"
     "- Answer only what the question asks. Leave out records you checked that "
     "do not match, and do not describe how you searched. A summary of a "
     "record gives what it is, its current state, the key findings, and the "
@@ -217,10 +245,12 @@ def _identifier_guidance(number: str, step: str) -> str:
             "below; each step looks the number up in that one source only, "
             "because each step runs one query:\n"
             f"{lookups.replace('<number>', number)}\n"
-            "In the same plan, add for each source the steps for the related "
-            "records the question asks for, with the number as that source's "
-            "identifier and following that "
-            "source's guidance below. Steps for a source that has no such "
+            "In the same plan, add for every source, not only the first, the "
+            "steps for the related records the question asks for, with the "
+            "number as that source's identifier and following that source's "
+            "guidance below. When the answer is not a stored field of the "
+            "record, that includes each source's comments step. Steps for a "
+            "source that has no such "
             "record return no rows. If several sources have a record, list the "
             "matches and ask which one is meant."
         )
