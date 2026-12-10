@@ -1733,7 +1733,7 @@ const KGAdmin = () => {
                 Query Tools
               </h2>
               <p className="text-sm text-gray-600 dark:text-[#D9D9D9] mb-4">
-                Describe installed queries, then choose which ones the chat agent can use as tools.
+                Describe queries, then choose which ones the chat agent can use as tools.
               </p>
             </div>
             <div className="mt-auto pt-4 border-t border-gray-300 dark:border-[#3D3D3D]">
