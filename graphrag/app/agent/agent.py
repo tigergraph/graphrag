@@ -6,7 +6,7 @@ from typing import Dict, List
 from agent.agent_graph import TigerGraphAgentGraph
 from agent.Q import Q
 from fastapi import WebSocket
-from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+from tools import GenerateCypher, GenerateFunction, GenerateGSQL, MapQuestionToSchema
 
 from common.config import get_embedding_service, get_embedding_store, llm_config, get_completion_config, get_chat_config, get_llm_service
 from common.embeddings.base_embedding_store import EmbeddingStore
@@ -65,9 +65,14 @@ class TigerGraphAgent:
             embedding_store,
         )
 
+        # The query step after the function call: openCypher when use_cypher
+        # is set, GSQL otherwise.
         self.cypher_tool = None
+        self.gsql_tool = None
         if use_cypher:
             self.cypher_tool = GenerateCypher(self.conn, self.llm)
+        else:
+            self.gsql_tool = GenerateGSQL(self.conn, self.llm)
 
         self.q = None
         if ws is not None:
@@ -84,7 +89,8 @@ class TigerGraphAgent:
             self.gen_func,
             cypher_gen_tool=self.cypher_tool,
             q=self.q,
-            supportai_retriever=supportai_retriever
+            supportai_retriever=supportai_retriever,
+            gsql_gen_tool=self.gsql_tool,
         ).create_graph()
 
         logger.debug(f"request_id={req_id_cv.get()} agent initialized")
@@ -154,6 +160,14 @@ class TigerGraphAgent:
                     ctx = state.get("context", {})
                     return _safe({
                         "context": ctx if isinstance(ctx, dict) else str(ctx),
+                        "lookup_source": lookup,
+                    })
+                elif node == "generate_gsql":
+                    ctx = state.get("context", {})
+                    return _safe({
+                        "gsql": ctx.get("gsql", "") if isinstance(ctx, dict) else "",
+                        "reasoning": ctx.get("reasoning", "") if isinstance(ctx, dict) else "",
+                        "result": ctx.get("result", "") if isinstance(ctx, dict) else "",
                         "lookup_source": lookup,
                     })
                 elif node == "generate_cypher":

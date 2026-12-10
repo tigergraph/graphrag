@@ -35,6 +35,9 @@ const GraphRAGConfig = () => {
   const [enableRouterFallback, setEnableRouterFallback] = useState(true);
   const [agentMode, setAgentMode] = useState<"agentic" | "classic">("agentic");
   const [agentEngine, setAgentEngine] = useState<"default" | "legacy">("default");
+  const [useCypher, setUseCypher] = useState(true);
+  // Query language used when the config does not set use_cypher.
+  const useCypherDefault = useRef(true);
 
   // Collapsible section toggles (Configuration Scope and General Settings
   // are always shown). Advanced Ingestion stays collapsed by default —
@@ -110,6 +113,7 @@ const GraphRAGConfig = () => {
     setEnableRouterFallback(graphragConfig.enable_router_fallback ?? true);
     setAgentMode(graphragConfig.agent_mode === "classic" ? "classic" : "agentic");
     setAgentEngine(graphragConfig.agent_engine === "legacy" ? "legacy" : "default");
+    setUseCypher(graphragConfig.use_cypher ?? useCypherDefault.current);
     setLoadBatchSize(String(graphragConfig.load_batch_size ?? 500));
     setUpsertDelay(String(graphragConfig.upsert_delay ?? 0));
     setMaxConcurrency(String(graphragConfig.default_concurrency ?? 10));
@@ -180,6 +184,7 @@ const GraphRAGConfig = () => {
 
         const deepCopy = (obj: any) => JSON.parse(JSON.stringify(obj || {}));
         loadedGlobalConfig.current = deepCopy(data.graphrag_config);
+        useCypherDefault.current = data.use_cypher_default ?? true;
 
         if (effectiveScope === "graph" && data.graphrag_overrides) {
           loadedGraphOverrides.current = deepCopy(data.graphrag_overrides);
@@ -267,6 +272,7 @@ const GraphRAGConfig = () => {
         enable_router_fallback: enableRouterFallback,
         agent_mode: agentMode,
         agent_engine: agentEngine,
+        use_cypher: useCypher,
         load_batch_size: parseInt(loadBatchSize),
         upsert_delay: parseInt(upsertDelay),
         default_concurrency: parseInt(maxConcurrency),
@@ -304,6 +310,7 @@ const GraphRAGConfig = () => {
         enable_router_fallback: true,
         agent_mode: "agentic",
         agent_engine: "default",
+        use_cypher: useCypherDefault.current,
         load_batch_size: 500,
         upsert_delay: 0,
         default_concurrency: 10,
@@ -525,6 +532,29 @@ const GraphRAGConfig = () => {
                   </Select>
                   <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
                     Agent that the Agentic engine runs. With the legacy agents, the chat menu chooses Planned or Reactive.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="queryLanguage" className="block text-sm font-medium mb-2 text-black dark:text-white">
+                    Query Language
+                  </label>
+                  <Select
+                    value={useCypher ? "cypher" : "gsql"}
+                    onValueChange={(v) => setUseCypher(v === "cypher")}
+                  >
+                    <SelectTrigger id="queryLanguage" className="dark:border-[#3D3D3D] dark:bg-background">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="cypher">openCypher</SelectItem>
+                      <SelectItem value="gsql">GSQL</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    Language of the graph queries written to answer chat questions.
                   </p>
                 </div>
               </div>

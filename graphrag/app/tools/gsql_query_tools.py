@@ -39,6 +39,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from common.utils.query_results import MAX_RESULT_CHARS, cap_result
 from tools.tool_registry import ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,6 @@ BLOCK_END = "[/GRAPHRAG_TOOL]"
 TOOLS_FILE = "query_tools.json"
 # Query names per getQueryDescription call; pyTigerGraph puts them in the URL.
 DESCRIPTION_BATCH = 50
-# Longest query result, in characters of JSON, handed to an agent.
-MAX_RESULT_CHARS = 30000
 
 # Labels of the tool block, in the order they are written.
 FIELDS = (
@@ -504,14 +503,6 @@ def _query_is_installed(conn, graphname: str, name: str) -> Optional[bool]:
         return None
 
 
-def _capped(result: Any) -> tuple[Any, bool]:
-    """The result, or its JSON cut to ``MAX_RESULT_CHARS``, and whether it was cut."""
-    text = json.dumps(result, ensure_ascii=False, default=str)
-    if len(text) <= MAX_RESULT_CHARS:
-        return result, False
-    return text[:MAX_RESULT_CHARS], True
-
-
 def _make_runner(graphname: str, tool: dict):
     name = tool["query"]
     params = tool.get("params") or []
@@ -533,7 +524,7 @@ def _make_runner(graphname: str, tool: dict):
             return {"ok": False, "summary": summary, "context": None, "citations": []}
         if result is None or (isinstance(result, (list, dict, str)) and len(result) == 0):
             return {"ok": False, "summary": f"{name} returned no rows", "context": None, "citations": []}
-        result, cut = _capped(result)
+        result, cut = cap_result(result)
         summary = f"{name} returned results"
         if cut:
             summary += (f"; the result was cut to its first {MAX_RESULT_CHARS} characters. "

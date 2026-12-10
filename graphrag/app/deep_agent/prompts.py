@@ -131,6 +131,7 @@ remembered across conversations.
 """
 
 CYPHER_HINT = ", or write your own read-only openCypher with run_cypher_query"
+GSQL_HINT = ", or write your own read-only GSQL with run_gsql_query"
 RESULT_TERM_RULE = """\
 - When the question quotes an exact error message, setting, command, code or \
 identifier, check whether a result contains its distinctive words. If none \
@@ -173,7 +174,7 @@ def main_prompt(graphname: str, today: str, use_cypher: bool,
     extra = f"\n## Additional instructions\n{additional.strip()}\n" if additional.strip() else ""
     return MAIN_PROMPT.format(
         graphname=graphname, today=today,
-        cypher_hint=CYPHER_HINT if use_cypher else "",
+        cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT,
         keyword_hint=KEYWORD_HINT if keyword_search else "",
         registered_hint=REGISTERED_QUERY_HINT if registered_queries else "",
         exact_term_rule=EXACT_TERM_RULE if keyword_search else RESULT_TERM_RULE,
@@ -185,7 +186,7 @@ def main_prompt(graphname: str, today: str, use_cypher: bool,
 
 def graph_analyst_prompt(graphname: str, use_cypher: bool, connector_guidance: str = "") -> str:
     text = GRAPH_ANALYST_PROMPT.format(graphname=graphname,
-                                       cypher_hint=CYPHER_HINT if use_cypher else "")
+                                       cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT)
     guidance = _section(connector_guidance)
     return f"{text}\n\n{guidance}".rstrip() if guidance else text
 

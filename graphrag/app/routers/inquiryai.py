@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 import traceback
 from typing import Annotated, List, Union
 
@@ -11,7 +10,7 @@ from fastapi import (APIRouter, Depends, HTTPException, Request,
 from fastapi.security.http import HTTPBase
 from tools.validation_utils import MapQuestionToSchemaException
 
-from common.config import get_embedding_service, get_embedding_store, session_handler, service_status
+from common.config import get_embedding_service, get_embedding_store, get_use_cypher, session_handler, service_status
 from common.logs.log import req_id_cv
 from common.logs.logwriter import LogWriter
 from common.utils.user_messages import NO_ANSWER
@@ -22,7 +21,6 @@ from common.py_schemas.schemas import (GraphRAGResponse, GSQLQueryInfo,
 
 logger = logging.getLogger(__name__)
 
-use_cypher = os.getenv("USE_CYPHER", "false").lower() == "true"
 router = APIRouter(tags=["InquiryAI"])
 
 # Deprecated: list_registered_queries, register_docs, upsert_from_gsql,
@@ -148,7 +146,7 @@ def retrieve_answer(
     )
 
     from routers.ui import _chat_agent
-    agent = _chat_agent(graphname, conn, use_cypher, query.mode, query.rag_method)
+    agent = _chat_agent(graphname, conn, get_use_cypher(graphname), query.mode, query.rag_method)
     resp = GraphRAGResponse(
         natural_language_response="", answered_question=False, response_type="inquiryai"
     )
@@ -209,7 +207,7 @@ def retrieve_answer_with_chathistory(
     )
 
     from routers.ui import _chat_agent
-    agent = _chat_agent(graphname, conn, use_cypher, query.mode, query.rag_method)
+    agent = _chat_agent(graphname, conn, get_use_cypher(graphname), query.mode, query.rag_method)
     resp = GraphRAGResponse(
         natural_language_response="", answered_question=False, response_type="inquiryai"
     )
