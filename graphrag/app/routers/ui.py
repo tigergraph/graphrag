@@ -2293,13 +2293,22 @@ _query_installs: dict[tuple[str, str], dict] = {}
 _query_installs_lock = threading.Lock()
 
 
-def _start_install(conn, graphname: str, name: str) -> None:
-    """Mark the query as installing, or raise 409 when it already is."""
+# How long a save waits for a new query to be created before it answers
+# ``status: creating``. TigerGraph creates a query only after any install in
+# progress ends, also one on another graph, which can take minutes.
+CREATE_WAIT_SECONDS = 20
+
+
+def _start_install(conn, graphname: str, name: str, status: str = "installing") -> None:
+    """Mark the query as creating or installing, or raise 409 when it already is."""
     key = (graphname, name)
     with _query_installs_lock:
-        if _query_installs.get(key, {}).get("status") == "installing":
+        current = _query_installs.get(key, {}).get("status")
+        if current == "installing":
             raise HTTPException(status_code=409, detail=f"Query '{name}' is already being installed.")
-        _query_installs[key] = {"status": "installing", "error": None, "started": time.time()}
+        if current == "creating":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being created.")
+        _query_installs[key] = {"status": status, "error": None, "started": time.time()}
 
 
 def _install_in_background(conn, graphname: str, name: str) -> None:
@@ -2308,6 +2317,54 @@ def _install_in_background(conn, graphname: str, name: str) -> None:
         target=_install_query, args=(conn, graphname, name),
         name=f"install-{graphname}-{name}", daemon=True,
     ).start()
+
+
+def _create_query(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                  param_descriptions: dict, install: bool,
+                  created: threading.Event | None = None) -> None:
+    """Create a new query with its description, then install it when asked;
+    record the outcome. Runs in a thread, so a save does not wait for
+    another install to end. ``created`` is set once the query and its
+    description are saved, or the attempt failed."""
+    try:
+        _create_and_describe(conn, graphname, name, gsql_text, fields, param_descriptions, install)
+    finally:
+        if created is not None:
+            created.set()
+    with _query_installs_lock:
+        installing = _query_installs.get((graphname, name), {}).get("status") == "installing"
+    if installing:
+        _install_query(conn, graphname, name)
+
+
+def _create_and_describe(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                         param_descriptions: dict, install: bool) -> None:
+    from tools import gsql_query_tools as qt
+
+    key = (graphname, name)
+    try:
+        _create_user_query(conn, graphname, name, gsql_text)
+    except Exception as exc:
+        error = exc.detail if isinstance(exc, HTTPException) else f"Failed to create query '{name}': {exc}"
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    try:
+        # TigerGraph keeps a created query's descriptions through its
+        # install, so the description is saved before the install starts
+        # and survives a restart of this service during the install.
+        qt.write_description(conn, graphname, name, fields, param_descriptions)
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, ValueError) else (
+            f"Created the query, but its description was not saved: {exc}")
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    with _query_installs_lock:
+        if not install:
+            _query_installs.pop(key, None)
+            return
+        _query_installs[key] = {**_query_installs.get(key, {}), "status": "installing"}
 
 
 def _install_query(conn, graphname: str, name: str) -> None:
@@ -2388,8 +2445,9 @@ def ui_save_query_description(
 ):
     """Stage 1: write a query's tool block and parameter descriptions. With
     ``gsql``, create the query first; with ``install`` also, install it in the
-    background (``status: installing``; see the install route). Does not
-    register a tool."""
+    background (``status: installing``; see the install route). A create that
+    is still waiting after ``CREATE_WAIT_SECONDS`` goes on in the background
+    (``status: creating``). Does not register a tool."""
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
@@ -2414,32 +2472,29 @@ def ui_save_query_description(
         )
     if gsql:
         key = (graphname, name)
+        gsql_text = _user_query_gsql(name, gsql, graphname)
         # Marked before the query is created, so a second save of the same
         # new query is refused.
-        _start_install(conn, graphname, name)
-        try:
-            _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
-            # TigerGraph keeps a created query's descriptions through its
-            # install, so the description is saved before the install starts
-            # and survives a restart of this service during the install.
-            qt.write_description(conn, graphname, name, fields, param_descriptions)
-        except Exception as exc:
-            with _query_installs_lock:
+        _start_install(conn, graphname, name, status="creating")
+        created = threading.Event()
+        threading.Thread(
+            target=_create_query,
+            args=(conn, graphname, name, gsql_text, fields, param_descriptions, install, created),
+            name=f"create-{graphname}-{name}", daemon=True,
+        ).start()
+        created.wait(CREATE_WAIT_SECONDS)
+        with _query_installs_lock:
+            record = dict(_query_installs.get(key) or {})
+            if record.get("status") == "create_failed":
                 _query_installs.pop(key, None)
-            if isinstance(exc, HTTPException):
-                raise
-            if isinstance(exc, ValueError):
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            raise HTTPException(
-                status_code=400,
-                detail=f"Created the query, but its description was not saved: {exc}",
-            ) from exc
-        if not install:
-            with _query_installs_lock:
-                _query_installs.pop(key, None)
-            return {"name": name, "created": True, "status": "not_installed", "registered": False}
-        _install_in_background(conn, graphname, name)
-        return {"name": name, "created": True, "status": "installing", "registered": False}
+        status = record.get("status")
+        if status == "create_failed":
+            raise HTTPException(status_code=400, detail=record.get("error"))
+        if status == "creating":
+            return {"name": name, "created": False, "status": "creating", "registered": False}
+        if install:
+            return {"name": name, "created": True, "status": "installing", "registered": False}
+        return {"name": name, "created": True, "status": "not_installed", "registered": False}
     if name not in created:
         raise HTTPException(
             status_code=400,
@@ -2455,14 +2510,23 @@ def ui_save_query_description(
 
 
 def _install_state(conn, graphname: str, name: str) -> dict:
-    """``{"status", "error"}``: ``done`` (installed), ``installing``,
-    ``failed`` (the last install from this card failed), ``not_installed``,
-    or ``missing`` (no such query)."""
+    """``{"status", "error"}``: ``creating`` (a save is waiting for
+    TigerGraph to create it), ``create_failed`` (that save failed; reported
+    once), ``done`` (installed), ``installing``, ``failed`` (the last install
+    from this card failed), ``not_installed``, or ``missing`` (no such
+    query)."""
     from tools.gsql_query_tools import query_states
 
     state = query_states(conn, graphname).get(name)
     with _query_installs_lock:
         record = dict(_query_installs.get((graphname, name)) or {})
+        if record.get("status") == "create_failed":
+            # Reported once; a later save starts again.
+            _query_installs.pop((graphname, name), None)
+    if record.get("status") == "creating":
+        return {"status": "creating", "error": None}
+    if record.get("status") == "create_failed":
+        return {"status": "create_failed", "error": record.get("error")}
     if state is None:
         return {"status": "missing", "error": None}
     if state["installed"]:
