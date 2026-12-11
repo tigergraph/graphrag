@@ -4,6 +4,7 @@ stored tool list and admin registration (stage 2)."""
 import json
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -27,11 +28,28 @@ class FakeConn:
     """getQueryDescription / getQueryMetadata / runInstalledQuery as TigerGraph
     returns them."""
 
-    def __init__(self, queries=None, installed=None):
+    def __init__(self, queries=None, installed=None, created=None, installing=None):
         self.queries = queries or {}
         self.installed = installed if installed is not None else set(self.queries)
+        self.created = created if created is not None else set(self.queries) | self.installed
+        self.installing = installing or set()
         self.calls = []
         self.graphname = "G"
+
+    def getQueryInfo(self):
+        self.calls.append(("getQueryInfo",))
+        return [{"name": n, "installed": n in self.installed, "installing": n in self.installing}
+                for n in sorted(self.created)]
+
+    def getQueryContent(self, name):
+        self.calls.append(("getQueryContent", name))
+        if name not in self.created:
+            raise Exception(f"Query {name} does not exist.")
+        return {"queryContent": f"CREATE OR REPLACE QUERY {name}(INT top = 5) FOR GRAPH G {{\n  PRINT 1;\n}}"}
+
+    def runInterpretedQuery(self, text, params=None):
+        self.calls.append(("runInterpretedQuery", text, params))
+        return self.run_result if self.run_result is not None else [{"rows": 2}]
 
     def getInstalledQueries(self, fmt="list"):
         self.calls.append("getInstalledQueries")
@@ -165,6 +183,7 @@ class _StoreTest(unittest.TestCase):
         self.cwd = os.getcwd()
         os.chdir(self.tmp.name)
         qt._cache.clear()
+        qt._run_mode.clear()
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -194,7 +213,7 @@ class TestStoredList(_StoreTest):
         self.assertEqual(result["registered"], [])
         reasons = {f["name"]: f["reason"] for f in result["failed"]}
         self.assertIn("no closing", reasons["plain"])
-        self.assertEqual(reasons["gone"], "the query is not installed")
+        self.assertEqual(reasons["gone"], "the query does not exist")
         self.assertEqual(qt.load_registered("G"), {})
 
     def test_unregister_removes_only_the_stored_tool(self):
@@ -217,9 +236,14 @@ class TestStoredList(_StoreTest):
         result = qt.discover(conn, "G", qt.load_registered("G"))
         self.assertEqual(result["matching"][0]["status"], "changed")
 
-        conn.installed = {"internal"}
+        conn.installed = set()
         result = qt.discover(conn, "G", qt.load_registered("G"))
-        self.assertEqual(result["missing"], [{"name": "orders", "reason": "the query is not installed"}])
+        self.assertEqual(result["matching"][0]["installed"], False)
+        self.assertEqual(result["missing"], [])
+
+        conn.created = {"internal"}
+        result = qt.discover(conn, "G", qt.load_registered("G"))
+        self.assertEqual(result["missing"], [{"name": "orders", "reason": "the query does not exist"}])
 
     def test_descriptions_are_read_in_batches(self):
         names = [f"q{i}" for i in range(qt.DESCRIPTION_BATCH * 2 + 3)]
@@ -232,12 +256,46 @@ class TestStoredList(_StoreTest):
     def test_running_a_dropped_query_returns_a_clear_error(self):
         conn = FakeConn({"orders": ORDERS})
         qt.register(conn, "G", ["orders"], "alice")
-        conn.installed = set()
+        conn.installed, conn.created = set(), set()
         tool = qt.registered_query_tools("G")["graphrag__gsql__orders"]
         ctx = SimpleNamespace(conn=conn, emit=lambda msg: None)
         out = tool.fn(ctx, since="2024-01-01", vec=[0.1], v={"id": "1", "type": "P"}, doc="d")
         self.assertFalse(out["ok"])
-        self.assertIn("no longer installed", out["summary"])
+        self.assertIn("no longer exists", out["summary"])
+
+    def test_a_query_that_is_not_installed_runs_interpreted(self):
+        conn = FakeConn({"orders": ORDERS}, installed=set())
+        qt.register(conn, "G", ["orders"], "alice")
+        conn.calls.clear()
+        out = self._run(conn)
+        self.assertTrue(out["ok"])
+        self.assertNotIn("runInstalledQuery", [c[0] for c in conn.calls])
+        run = [c for c in conn.calls if c[0] == "runInterpretedQuery"]
+        self.assertEqual(len(run), 1)
+        self.assertTrue(run[0][1].startswith("INTERPRET QUERY (INT top = 5) FOR GRAPH G"))
+        self.assertEqual(run[0][2]["since"], "2024-01-01")
+
+        # The next run goes straight to interpreted mode.
+        conn.calls.clear()
+        self.assertTrue(self._run(conn)["ok"])
+        self.assertNotIn("runInstalledQuery", [c[0] for c in conn.calls])
+
+        # Once installed, a run after the recheck interval runs installed.
+        conn.installed = {"orders"}
+        conn.calls.clear()
+        with mock.patch.object(qt.time, "time", return_value=time.time() + qt.MODE_RECHECK_SECONDS + 1):
+            self.assertTrue(self._run(conn)["ok"])
+        self.assertEqual(conn.calls[-1][0], "runInstalledQuery")
+
+    def test_an_installed_query_does_not_run_interpreted(self):
+        conn = FakeConn({"orders": ORDERS})
+        qt.register(conn, "G", ["orders"], "alice")
+        conn.calls.clear()
+        self.assertTrue(self._run(conn)["ok"])
+        self.assertEqual([c[0] for c in conn.calls], ["getQueryInfo", "runInstalledQuery"])
+        conn.calls.clear()
+        self.assertTrue(self._run(conn)["ok"])
+        self.assertEqual([c[0] for c in conn.calls], ["runInstalledQuery"])
 
     def _run(self, conn):
         tool = qt.registered_query_tools("G")["graphrag__gsql__orders"]
@@ -250,7 +308,8 @@ class TestStoredList(_StoreTest):
         conn.run_error = "Vertex 'd' not found (404)"
         out = self._run(conn)
         self.assertFalse(out["ok"])
-        self.assertNotIn("no longer installed", out["summary"])
+        self.assertNotIn("no longer exists", out["summary"])
+        self.assertFalse(any(c[0] == "runInterpretedQuery" for c in conn.calls))
         self.assertIn("Check the arguments", out["summary"])
 
     def test_a_large_result_is_cut_and_the_agent_is_told(self):
@@ -336,6 +395,209 @@ class TestAdminOnly(unittest.TestCase):
         with mock.patch.object(self.ui, "_get_user_role_details",
                                return_value=(["public"], {"G": ["admin"]}, None)):
             self.ui._require_query_tool_admin(self.creds[1], "G")
+
+
+class TestNamesAndOwnQueries(_StoreTest):
+    def test_a_long_query_name_is_skipped_with_its_reason(self):
+        long_name = "q" * (qt.MAX_QUERY_NAME + 1)
+        conn = FakeConn({long_name: ORDERS})
+        result = qt.register(conn, "G", [long_name], "alice")
+        self.assertEqual(result["registered"], [])
+        self.assertIn("longer than", result["failed"][0]["reason"])
+        self.assertEqual(qt.MAX_QUERY_NAME + len(qt.TOOL_PREFIX), 64)
+
+    def test_graphrag_queries_are_not_offered(self):
+        own = sorted(qt.graphrag_query_names())
+        self.assertIn("GraphRAG_Hybrid_Search_Display", own)
+        conn = FakeConn({"orders": ORDERS, "StreamIds": ORDERS})
+        found = qt.discover(conn, "G", {})
+        names = [m["name"] for m in found["matching"]] + [s["name"] for s in found["skipped"]]
+        self.assertEqual(names, ["orders"])
+        result = qt.register(conn, "G", ["StreamIds"], "alice")
+        self.assertEqual(result["registered"], [])
+        self.assertIn("GraphRAG installs", result["failed"][0]["reason"])
+
+    def test_register_keeps_a_change_saved_meanwhile(self):
+        conn = FakeConn({"orders": ORDERS, "other": ORDERS})
+        qt.register(conn, "G", ["other"], "alice")
+        read = qt.read_descriptions
+
+        def unregister_meanwhile(*args, **kwargs):
+            qt.unregister("G", ["other"])
+            return read(*args, **kwargs)
+
+        with mock.patch.object(qt, "read_descriptions", side_effect=unregister_meanwhile):
+            qt.register(conn, "G", ["orders"], "bob")
+        self.assertEqual(sorted(qt.load_registered("G")), ["orders"])
+
+
+class TestPromptRules(unittest.TestCase):
+    def test_rules_only_with_registered_tools(self):
+        self.assertFalse(qt.has_registered_tools(SimpleNamespace(external_tools={"mcp__x": 1})))
+        self.assertTrue(qt.has_registered_tools(SimpleNamespace(external_tools={"graphrag__gsql__q": 1})))
+        self.assertFalse(qt.has_registered_tools(SimpleNamespace()))
+
+    def test_shared_prompts_do_not_name_registered_tools(self):
+        from common.llm_services import base_llm
+        for name in ("_AGENTIC_AGENT_SYSTEM", "_AGENTIC_AGENT_USER_DEFAULT",
+                     "_AGENTIC_PLANNER_SYSTEM", "_AGENTIC_PLANNER_USER_DEFAULT"):
+            self.assertNotIn("graphrag__gsql__", getattr(base_llm.LLM_Model, name), name)
+
+
+class TestNewQueryInstallsInTheBackground(unittest.TestCase):
+    def setUp(self):
+        from routers import ui
+        self.ui = ui
+        self.creds = (["public"], SimpleNamespace(username="bob", password="x"))
+        ui._query_installs.clear()
+        self.addCleanup(ui._query_installs.clear)
+
+    def _save(self, conn, create=None, **extra):
+        payload = {"name": "orders", "returns": "x", "use_for": "y", "gsql": "PRINT 1;", **extra}
+        with mock.patch.object(self.ui, "_require_query_tool_admin"), \
+                mock.patch.object(self.ui, "_query_tool_conn", return_value=conn), \
+                mock.patch.object(self.ui, "_create_user_query", side_effect=create):
+            return self.ui.ui_save_query_description(graphname="G", creds=self.creds, payload=payload)
+
+    def _status(self, conn):
+        with mock.patch.object(self.ui, "_require_query_tool_admin"), \
+                mock.patch.object(self.ui, "_query_tool_conn", return_value=conn):
+            return self.ui.ui_query_install_status(graphname="G", query_name="orders", creds=self.creds)
+
+    def test_a_new_query_is_created_without_installing_by_default(self):
+        with mock.patch.object(qt, "write_description") as write, \
+                mock.patch.object(self.ui.threading, "Thread") as thread:
+            out = self._save(FakeConn({}))
+        self.assertEqual(out["status"], "not_installed")
+        write.assert_called_once()
+        thread.assert_not_called()
+        self.assertNotIn(("G", "orders"), self.ui._query_installs)
+
+    def test_the_description_is_saved_before_the_install_starts(self):
+        order = []
+        with mock.patch.object(qt, "write_description", side_effect=lambda *a, **k: order.append("describe")), \
+                mock.patch.object(self.ui.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = lambda: order.append("install")
+            out = self._save(FakeConn({}), create=lambda *a, **k: order.append("create"), install=True)
+        self.assertEqual(out["status"], "installing")
+        self.assertEqual(order, ["create", "describe", "install"])
+        self.assertEqual(self._status(FakeConn({}, created={"orders"}, installed=set()))["status"], "installing")
+
+    def test_a_failed_install_is_reported(self):
+        self.ui._query_installs[("G", "orders")] = {"status": "installing"}
+        with mock.patch("common.db.query_install.install_query_set", side_effect=Exception("boom")):
+            self.ui._install_query(FakeConn({}), "G", "orders")
+        state = self._status(FakeConn({}, created={"orders"}, installed=set()))
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("boom", state["error"])
+
+    def test_a_second_save_of_the_same_new_query_is_refused(self):
+        inner = {}
+
+        def create(*args, **kwargs):
+            # A second request arrives while the first one creates the query.
+            with self.assertRaises(HTTPException) as ctx:
+                self._save(FakeConn({}))
+            inner["status"] = ctx.exception.status_code
+
+        with mock.patch.object(qt, "write_description"), \
+                mock.patch.object(self.ui.threading, "Thread"):
+            self._save(FakeConn({}), create=create, install=True)
+        self.assertEqual(inner["status"], 409)
+
+    def test_a_failed_create_can_be_saved_again(self):
+        def create(*args, **kwargs):
+            raise HTTPException(status_code=400, detail="bad GSQL")
+
+        with self.assertRaises(HTTPException):
+            self._save(FakeConn({}), create=create, install=True)
+        self.assertNotIn(("G", "orders"), self.ui._query_installs)
+
+    def test_the_state_comes_from_tigergraph(self):
+        self.assertEqual(self._status(FakeConn({"orders": ORDERS}))["status"], "done")
+        self.assertEqual(self._status(FakeConn({}, created={"orders"}, installed=set(),
+                                               installing={"orders"}))["status"], "installing")
+        self.assertEqual(self._status(FakeConn({}, created={"orders"}, installed=set()))["status"],
+                         "not_installed")
+        self.assertEqual(self._status(FakeConn({}))["status"], "missing")
+
+    def test_an_existing_query_can_be_installed(self):
+        conn = FakeConn({}, created={"orders"}, installed=set())
+        with mock.patch.object(self.ui, "_require_query_tool_admin"), \
+                mock.patch.object(self.ui, "_query_tool_conn", return_value=conn), \
+                mock.patch.object(self.ui.threading, "Thread") as thread:
+            out = self.ui.ui_install_query(graphname="G", query_name="orders", creds=self.creds)
+            again = self.ui.ui_install_query(graphname="G", query_name="orders", creds=self.creds)
+        self.assertEqual(out["status"], "installing")
+        self.assertEqual(again["status"], "installing")
+        self.assertEqual(thread.call_count, 1)
+
+
+class TestToolsSavedBeforeTheLimits(_StoreTest):
+    def _store(self, names):
+        qt.save_registered("G", {n: {"query": n, "description": "d", "params": []} for n in names})
+
+    def test_agents_do_not_get_them(self):
+        long_name = "q" * (qt.MAX_QUERY_NAME + 1)
+        self._store(["orders", "StreamIds", long_name])
+        self.assertEqual(sorted(qt.registered_query_tools("G")), [qt.tool_name_for("orders")])
+
+    def test_discover_lists_them_with_the_reason(self):
+        self._store(["StreamIds"])
+        found = qt.discover(FakeConn({"orders": ORDERS, "StreamIds": ORDERS}), "G", qt.load_registered("G"))
+        self.assertEqual(found["missing"], [{"name": "StreamIds", "reason": "GraphRAG installs this query itself"}])
+
+
+class TestAgentsGetTheRules(unittest.TestCase):
+    def _ctx(self, tools):
+        from tools.tool_registry import ToolSpec
+        specs = {n: ToolSpec(name=n, description="d", args_schema_json={"type": "object", "properties": {}},
+                             fn=lambda ctx, **kw: None) for n in tools}
+        return SimpleNamespace(external_tools=specs, graphrag_cfg={}, emit=lambda *a, **k: None)
+
+    def _planner_prompt(self, tools):
+        from agent import agentic_planner as ap
+        from common.llm_services import base_llm
+        from common.py_schemas import Plan, PlanStep
+        seen = {}
+
+        def invoke(messages, schema_cls, **kw):
+            seen["system"] = messages[0][1]
+            return Plan(steps=[PlanStep(id="A", kind="answer", tool="")])
+
+        llm = SimpleNamespace(agentic_planner_prompt=base_llm.LLM_Model._AGENTIC_PLANNER_SYSTEM,
+                              config={}, invoke_structured=invoke)
+        ap.plan_question(llm, "q", [], ctx=self._ctx(tools))
+        return seen["system"]
+
+    def _react_prompt(self, tools):
+        from agent import agentic_react as ar
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def system_message(content):
+            seen["system"] = content
+            raise Stop()
+
+        llm = SimpleNamespace(agentic_agent_prompt="sys", get_user_portion=lambda name: "")
+        with mock.patch.object(ar, "SystemMessage", side_effect=system_message):
+            with self.assertRaises(Stop):
+                ar.run_react(self._ctx(tools), llm, "q")
+        return seen["system"]
+
+    def test_planner(self):
+        without = self._planner_prompt(["mcp__x"])
+        self.assertNotIn("REGISTERED (", without)
+        with_tools = self._planner_prompt(["graphrag__gsql__orders"])
+        kinds = with_tools.split(qt.PLANNER_KINDS_HEADER, 1)[1].split("\n\n", 1)[0]
+        self.assertIn("- REGISTERED (graphrag__gsql__*)", kinds)
+        self.assertIn("## Registered query tools", with_tools)
+
+    def test_react(self):
+        self.assertNotIn("## Registered query tools", self._react_prompt(["mcp__x"]))
+        self.assertIn("## Registered query tools", self._react_prompt(["graphrag__gsql__orders"]))
 
 
 if __name__ == "__main__":

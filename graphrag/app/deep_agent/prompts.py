@@ -151,8 +151,8 @@ KEYWORD_HINT = ("; keyword_search for a passage that must contain an exact name,
 
 
 REGISTERED_QUERY_HINT = """\
-- Registered queries (tools named graphrag__gsql__*) are installed GSQL \
-queries the administrator registered for this graph. Each description says \
+- Registered queries (tools named graphrag__gsql__*) are GSQL queries the \
+administrator registered for this graph. Each description says \
 what it returns and when to use it. Call one when its description matches a \
 part of the question; the match does not have to cover the whole question, so \
 use other tools for the remaining parts. Do not call one only because it is \
