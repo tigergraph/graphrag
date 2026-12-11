@@ -153,33 +153,54 @@ class TestHybridAddsOnlyStrongMatches(unittest.TestCase):
 class _Conn:
     """A graph with chunk Content and one document Content vertex. With
     ``paths``, its chunks have the heading_path attribute; without, asking
-    for it fails as on a graph created before chunk section paths."""
+    for it fails as on a graph created before chunk section paths. Each
+    chunk has an epoch_added; ``add`` gives a new chunk the next one."""
     def __init__(self, chunks, graphname="G", paths=None):
         self.chunks, self.graphname = dict(chunks), graphname
         self.paths = paths
+        self.clock = 1_000_000
+        self.epochs = {c: self.clock for c in self.chunks}
         self.loads = 0
+        self.checks = 0
+
+    def add(self, chunk_id, text, epoch=None):
+        self.clock += 1
+        self.chunks[chunk_id] = text
+        self.epochs[chunk_id] = self.clock if epoch is None else epoch
+
+    def delete(self, chunk_id):
+        del self.chunks[chunk_id]
+        del self.epochs[chunk_id]
 
     def getVertexCount(self, vtype, where=""):
         return len(self.chunks)
 
     def getVertices(self, vtype, select=""):
         if vtype == "DocumentChunk":
-            if select == "heading_path":
-                if self.paths is None:
-                    raise Exception("invalid attribute name 'heading_path'")
-                self.loads += 1
-                return [{"v_id": c, "attributes": {"heading_path": self.paths.get(c, "")}}
-                        for c in self.chunks]
+            if "heading_path" in select and self.paths is None:
+                raise Exception("invalid attribute name 'heading_path'")
             self.loads += 1
-            return [{"v_id": c, "attributes": {"idx": 0}} for c in self.chunks]
+            return [{"v_id": c, "attributes": {"heading_path": (self.paths or {}).get(c, ""),
+                                               "epoch_added": self.epochs[c]}}
+                    for c in self.chunks]
         rows = [{"v_id": c, "attributes": {"text": t}} for c, t in self.chunks.items()]
         return rows + [{"v_id": "doc1", "attributes": {"text": "state aid " * 50}}]
+
+    def runInterpretedQuery(self, query, params=None):
+        self.checks += 1
+        if "since" not in query:
+            return [{"chunks": len(self.chunks), "total": sum(self.epochs.values())}]
+        if "s.heading_path" in query and self.paths is None:
+            raise Exception("'heading_path' is not an attribute of DocumentChunk")
+        self.recent_reads = getattr(self, "recent_reads", 0) + 1
+        recent = {c: e for c, e in self.epochs.items() if e > params["since"]}
+        return [{"recent": recent, "paths": {c: (self.paths or {}).get(c, "") for c in recent}}]
 
     def runInstalledQuery(self, name, params=None, usePost=False):
         self.batches = getattr(self, "batches", 0) + 1
         ids = [d["v"] for d in json.loads(params["json_list_vts"])]
         return [{"results": [{"v_id": c, "attributes": {"context": [self.chunks[c]]}}
-                             for c in ids if c in self.chunks]}]
+                             for c in ids if c in self.chunks and self.chunks[c]]}]
 
 
 class _CacheTest(unittest.TestCase):
@@ -212,13 +233,14 @@ class TestKeywordIndexCache(_CacheTest):
         keyword_index.keyword_search(conn, "aid", 5)
         self.assertEqual(conn.loads, 1)
 
-    def test_rebuilds_when_the_chunk_count_changes(self):
+    def test_new_chunks_are_added_without_a_build(self):
         conn = _Conn({"c1": "state aid"})
         keyword_index.keyword_search(conn, "aid", 5)
-        conn.chunks["c2"] = "state aid note"
+        conn.add("c2", "state aid note")
         keyword_index._indexes["G"].checked_at = 0
         self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 2)
-        self.assertEqual(conn.loads, 2)
+        self.assertEqual(conn.loads, 1)
+        self.assertTrue(os.path.exists("configs/graph_data/G/keyword_index.json.gz"))
 
     def test_status_after_build(self):
         conn = _Conn({"c1": "state aid", "c2": "net sales"})
@@ -243,32 +265,47 @@ class TestSavedIndex(_CacheTest):
         keyword_index.build_keyword_index(conn)
         keyword_index._indexes.clear()  # a restart
         self.assertFalse(keyword_index.keyword_index_status("G")["built"])
-        status = keyword_index.keyword_index_status("G", connect=lambda: conn)
+        status = keyword_index.keyword_index_status("G", load_saved=True)
         self.assertTrue(status["built"])
         self.assertEqual((status["chunks"], status["terms"]), (2, 4))
         keyword_index.keyword_search(conn, "state aid", 5)
         self.assertEqual(conn.loads, 1)  # the search uses the index the status read
 
-    def test_status_after_a_restart_with_another_chunk_count_is_not_built(self):
+    def test_status_after_a_restart_shows_the_saved_index_before_new_chunks(self):
         conn = _Conn({"c1": "state aid"})
         keyword_index.build_keyword_index(conn)
         keyword_index._indexes.clear()
-        conn.chunks["c2"] = "state aid note"
-        status = keyword_index.keyword_index_status("G", connect=lambda: conn)
-        self.assertFalse(status["built"])
-        self.assertEqual(conn.loads, 1)  # the status does not build the index
+        conn.add("c2", "state aid note")
+        status = keyword_index.keyword_index_status("G", load_saved=True)
+        self.assertTrue(status["built"])
+        self.assertEqual(status["chunks"], 1)
+        self.assertEqual((conn.loads, conn.checks), (1, 0))  # the status reads only the file
 
     def test_status_without_a_saved_index_is_not_built(self):
         conn = _Conn({"c1": "state aid"})
-        self.assertFalse(keyword_index.keyword_index_status("G", connect=lambda: conn)["built"])
+        self.assertFalse(keyword_index.keyword_index_status("G", load_saved=True)["built"])
         self.assertEqual(conn.loads, 0)
 
-    def test_saved_index_with_another_chunk_count_is_rebuilt(self):
+    def test_saved_index_gets_the_chunks_added_after_it(self):
         conn = _Conn({"c1": "state aid"})
         keyword_index.build_keyword_index(conn)
         keyword_index._indexes.clear()
-        conn.chunks["c2"] = "state aid note"
+        conn.add("c2", "state aid note")
         self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 2)
+        self.assertEqual(conn.loads, 1)
+
+    def test_saved_index_of_an_older_format_is_rebuilt(self):
+        import gzip
+        conn = _Conn({"c1": "state aid"})
+        keyword_index.build_keyword_index(conn)
+        keyword_index._indexes.clear()
+        path = "configs/graph_data/G/keyword_index.json.gz"
+        with gzip.open(path, "rt") as f:
+            data = json.load(f)
+        del data["format"]
+        with gzip.open(path, "wt") as f:
+            json.dump(data, f)
+        keyword_index.keyword_search(conn, "aid", 5)
         self.assertEqual(conn.loads, 2)
 
     def test_saved_index_from_another_tokenizer_is_rebuilt(self):
@@ -642,3 +679,129 @@ class TestLanguageSettingRebuilds(_CacheTest):
             keyword_index._indexes.clear()  # a restart keeps the french index
             keyword_index.keyword_search(conn, "actionnaire", 5)
             self.assertEqual(conn.loads, 2)
+
+
+class TestIncrementalUpdates(_CacheTest):
+    """The index follows chunk changes found by one small query."""
+
+    def _search(self, conn, q="aid"):
+        keyword_index.recheck_keyword_index("G")
+        return [c for c, _ in keyword_index.keyword_search(conn, q, 10)]
+
+    def test_no_change_reads_no_chunk(self):
+        conn = _Conn({"c1": "state aid"})
+        self._search(conn)
+        batches = conn.batches
+        self._search(conn)
+        self.assertEqual((conn.loads, conn.batches, conn.checks), (1, batches, 1))
+        self.assertEqual(getattr(conn, "recent_reads", 0), 0)  # only the summary
+
+    def test_a_deleted_chunk_builds_the_index_again(self):
+        conn = _Conn({"c1": "state aid", "c2": "aid note"})
+        self._search(conn)
+        conn.delete("c2")
+        self.assertEqual(self._search(conn), ["c1"])
+        self.assertEqual(conn.loads, 2)
+
+    def test_delete_and_add_with_the_same_count_is_seen(self):
+        conn = _Conn({"c1": "state aid", "c2": "aid note"})
+        self._search(conn)
+        conn.delete("c2")
+        conn.add("c3", "aid escrow")
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c3"])
+        self.assertEqual(conn.loads, 2)
+
+    def test_a_chunk_written_again_builds_the_index_again(self):
+        conn = _Conn({"c1": "state aid", "c2": "net sales"})
+        self._search(conn)
+        conn.add("c2", "aid escrow")  # same id, new text and epoch
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c2"])
+        self.assertEqual(conn.loads, 2)
+
+    def test_delete_and_add_of_a_late_chunk_with_the_same_count_is_seen(self):
+        conn = _Conn({"c1": "state aid"})
+        conn.add("c2", "net sales")
+        self._search(conn)
+        conn.delete("c1")
+        conn.add("c3", "aid escrow", epoch=conn.clock - 5)
+        self.assertEqual(self._search(conn), ["c3"])
+        self.assertEqual(conn.loads, 2)
+
+    def test_a_late_chunk_with_an_older_epoch_is_added(self):
+        conn = _Conn({"c1": "state aid"})
+        conn.add("c2", "net sales")
+        self._search(conn)
+        conn.add("c3", "aid escrow", epoch=conn.clock - 5)
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c3"])
+        self.assertEqual(conn.loads, 1)
+
+    def test_a_chunk_older_than_the_window_builds_the_index_again(self):
+        conn = _Conn({"c1": "state aid"})
+        self._search(conn)
+        conn.add("c2", "aid escrow", epoch=conn.clock - keyword_index._EPOCH_SLACK_SECONDS - 10)
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c2"])
+        self.assertEqual(conn.loads, 2)
+
+    def test_a_chunk_without_text_yet_is_added_when_its_text_arrives(self):
+        conn = _Conn({"c1": "state aid"})
+        self._search(conn)
+        conn.add("c2", "")
+        self.assertEqual(self._search(conn), ["c1"])
+        conn.chunks["c2"] = "aid escrow"
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c2"])
+        self.assertEqual(conn.loads, 1)
+
+    def test_added_chunks_score_as_in_a_full_build(self):
+        texts = {"c1": "Return on Equity (ROE) rose. State aid.",
+                 "c2": "Net sales rose in Europe.",
+                 "c3": "The ROE target and the state aid decision.",
+                 "c4": "Martin Luther King spoke. Return on Equity (ROE) fell."}
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        self._search(conn)
+        for c in ("c3", "c4"):
+            conn.add(c, texts[c])
+        keyword_index.recheck_keyword_index("G")
+        incremental = keyword_index.keyword_search(conn, "ROE state aid", 10)
+        inc_index = keyword_index.get_keyword_index(conn)
+        self.assertEqual(conn.loads, 1)
+        full = _Conn(texts)
+        keyword_index._indexes.clear()
+        keyword_index.build_keyword_index(full)
+        self.assertEqual(incremental, keyword_index.keyword_search(full, "ROE state aid", 10))
+        full_index = keyword_index._indexes["G"].index
+        self.assertEqual(inc_index.abbreviations, full_index.abbreviations)
+        self.assertEqual(inc_index.initials, full_index.initials)
+        self.assertAlmostEqual(inc_index.avg_length, full_index.avg_length)
+
+    def test_adding_leaves_the_index_in_use_unchanged(self):
+        conn = _Conn({"c1": "state aid"})
+        self._search(conn)
+        before = keyword_index._indexes["G"].index
+        postings = list(before.postings["aid"])
+        conn.add("c2", "aid escrow")
+        self._search(conn)
+        self.assertIsNot(keyword_index._indexes["G"].index, before)
+        self.assertEqual((before.ids, before.postings["aid"]), (["c1"], postings))
+
+    def test_a_graph_without_section_paths_uses_the_plain_query(self):
+        conn = _Conn({"c1": "state aid"})  # no heading_path attribute
+        self._search(conn)
+        conn.add("c2", "aid escrow")
+        self.assertEqual(sorted(self._search(conn)), ["c1", "c2"])
+        self.assertEqual(conn.loads, 1)
+
+    def test_added_chunks_keep_their_section_path(self):
+        conn = _Conn({"c1": "state aid"}, paths={})
+        self._search(conn)
+        conn.paths["c2"] = "Note 5 > Income Taxes"
+        conn.add("c2", "The escrow balance.")
+        self.assertEqual(self._search(conn, "income taxes"), ["c2"])
+        self.assertEqual(conn.loads, 1)
+
+    def test_the_check_waits_for_the_interval(self):
+        conn = _Conn({"c1": "state aid"})
+        keyword_index.keyword_search(conn, "aid", 5)
+        conn.add("c2", "aid escrow")
+        self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 1)
+        keyword_index.recheck_keyword_index("G")
+        self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 2)
