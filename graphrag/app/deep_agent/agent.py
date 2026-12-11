@@ -355,7 +355,8 @@ class DeepGraphRAGAgent:
                     "description": "Answers one focused question from the structured graph "
                                    "data (counts, lookups, relationships, aggregations, "
                                    "installed analytics queries).",
-                    "system_prompt": prompts.graph_analyst_prompt(self.graphname, env.use_cypher),
+                    "system_prompt": prompts.graph_analyst_prompt(
+                        self.graphname, env.use_cypher, bool(registered_tools)),
                     "tools": [by_name["get_graph_schema"], by_name["query_graph"]]
                              + tg_tools + registered_tools,
                 },

@@ -452,6 +452,11 @@ class TestTools(_Base):
         self.assertIn("graphrag__gsql__", prompts.main_prompt(
             "g", "2026-01-01", False, registered_queries=True))
         self.assertNotIn("Registered queries (tools named", prompts.main_prompt("g", "2026-01-01", False))
+        self.assertIn("graphrag__gsql__", prompts.graph_analyst_prompt("g", False, True))
+        analyst = prompts.graph_analyst_prompt("g", False)
+        self.assertNotIn("graphrag__gsql__", analyst)
+        self.assertIn("query_graph", analyst)
+        self.assertNotIn("{", analyst)
 
     def test_tool_output_is_capped(self):
         env = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn()), max_output_chars=2000)

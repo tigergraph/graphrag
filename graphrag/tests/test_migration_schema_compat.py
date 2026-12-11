@@ -269,3 +269,63 @@ class TestRepairGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTemplatedRetrieverCheck(unittest.TestCase):
+    """A retriever installed by setup on a graph with a domain schema is
+    reported up to date, and Repair renders it the way setup does."""
+
+    QUERY = "GraphRAG_Community_Vector_Search"
+    PATH = os.path.join(_ROOT, "common", "gsql", "supportai", "retrievers", QUERY + ".gsql")
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from routers import ui
+        except Exception as exc:  # needs the app environment
+            raise unittest.SkipTest(f"app environment unavailable: {exc}")
+        cls.ui = ui
+
+    def _installed(self, include_entity):
+        from common.db.migrate import _gsql_hash
+        from common.db.retriever_render import render_retriever_body
+        with open(self.PATH, encoding="utf-8") as f:
+            body = f.read()
+        return _gsql_hash(render_retriever_body(
+            body, domain_vts=["Person"], domain_edges=["WORKS_AT"],
+            include_entity=include_entity,
+        ))
+
+    def test_retriever_with_or_without_entity_is_current(self):
+        hashes = self.ui._local_query_hashes(self.PATH, self.QUERY, ["Person"], ["WORKS_AT"])
+        self.assertIn(self._installed(False), hashes)  # setup default with a domain schema
+        self.assertIn(self._installed(True), hashes)   # forced while old entities remain
+        self.assertEqual(len(hashes), 2)
+
+    def test_other_query_has_one_body(self):
+        path = os.path.join(_ROOT, "common", "gsql", "graphrag", "StreamIds.gsql")
+        if not os.path.exists(path):
+            self.skipTest("query file moved")
+        self.assertEqual(len(self.ui._local_query_hashes(path, "StreamIds", ["Person"], [])), 1)
+
+    def _render_args(self, config):
+        from types import SimpleNamespace
+        from unittest import mock
+        import common.config as cfg
+        snapshot = SimpleNamespace(vertex_types=["Person", "Entity"], edge_pairs={"WORKS_AT": set()})
+        conn = mock.Mock()
+        conn.getSchema.return_value = {}
+        with mock.patch("common.db.schema_utils.read_existing_schema", return_value=snapshot), \
+             mock.patch.dict(cfg.graphrag_config, config):
+            if "retrieval_include_entity" not in config:
+                cfg.graphrag_config.pop("retrieval_include_entity", None)
+            return self.ui._get_domain_schema_for_render(conn, "g")
+
+    def test_repair_renders_like_setup(self):
+        vts, edges, include_entity, _ = self._render_args({})
+        self.assertEqual(vts, ["Person"])
+        self.assertFalse(include_entity)
+
+    def test_repair_follows_the_setting(self):
+        _, _, include_entity, _ = self._render_args({"retrieval_include_entity": True})
+        self.assertTrue(include_entity)

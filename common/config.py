@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 _config_file_lock = threading.Lock()
 from pyTigerGraph import TigerGraphConnection
 
+from common.utils.tg_json import use_jiter_for_tigergraph
+
+use_jiter_for_tigergraph()
+
 from common.embeddings.embedding_services import (
     AWS_Bedrock_Embedding,
     AzureOpenAI_Ada002,
