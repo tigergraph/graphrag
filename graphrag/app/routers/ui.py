@@ -1295,9 +1295,13 @@ def _get_domain_schema_for_render(conn, graphname: str):
             e for e in snapshot.edge_pairs.keys()
             if not is_structural_type(e) and not e.startswith("reverse_")
         )
-        # Always include Entity in the community-walk start set, matching
-        # what install_retrievers does at init.
-        return domain_vts, domain_edges, True, chunk_context
+        # Repair renders the retrievers the way setup installs them.
+        from common.config import graphrag_config
+        from common.db.retriever_render import resolve_include_entity
+        include_entity = resolve_include_entity(
+            graphrag_config.get, has_domain_schema=bool(domain_vts),
+        )
+        return domain_vts, domain_edges, include_entity, chunk_context
     except Exception as e:
         logger.warning(
             f"_get_domain_schema_for_render({graphname}) failed: {e}; "
@@ -1306,15 +1310,17 @@ def _get_domain_schema_for_render(conn, graphname: str):
         return [], [], False, False
 
 
-def _local_query_hash(q_path: str, q_name: str,
-                     domain_vts: list, domain_edges: list, include_entity: bool,
-                     chunk_context: bool = False):
-    """Return the normalized hash for the LOCAL query body.
+def _local_query_hashes(q_path: str, q_name: str,
+                        domain_vts: list, domain_edges: list,
+                        chunk_context: bool = False):
+    """Return the normalized hashes an up-to-date installed body may have.
 
     For templated retrievers, render the template with the graph's live
     domain VTs / edges first — otherwise the local template (no domain
     types injected) won't match the installed body (which has them
-    baked in at install time).
+    baked in at install time). A retriever installed with or without the
+    Entity layer is current: setup picks either one from
+    ``retrieval_include_entity`` and the graph's state at install time.
     """
     from common.db.migrate import _gsql_hash, _read_local_query
     from common.db.retriever_render import TEMPLATED_RETRIEVERS, render_retriever_body
@@ -1322,15 +1328,18 @@ def _local_query_hash(q_path: str, q_name: str,
     body = _read_local_query(q_path)
     if body is None:
         return None
-    if q_name in TEMPLATED_RETRIEVERS:
-        body = render_retriever_body(
+    if q_name not in TEMPLATED_RETRIEVERS:
+        return {_gsql_hash(body)}
+    return {
+        _gsql_hash(render_retriever_body(
             body,
             domain_vts=domain_vts,
             domain_edges=domain_edges,
             include_entity=include_entity,
             chunk_context=chunk_context,
-        )
-    return _gsql_hash(body)
+        ))
+        for include_entity in (True, False)
+    }
 
 
 # The queries the migration assistant checks for a GraphRAG graph come from the
@@ -1378,7 +1387,7 @@ def migration_status(
     schema_compatible, schema_check_failed, missing_pairs = _schema_compatibility(conn, graphname)
 
     # Read live domain schema once for templated-retriever rendering.
-    domain_vts, domain_edges, include_entity, chunk_context = _get_domain_schema_for_render(conn, graphname)
+    domain_vts, domain_edges, _, chunk_context = _get_domain_schema_for_render(conn, graphname)
 
     outdated: list[str] = []
     up_to_date: list[str] = []
@@ -1395,10 +1404,10 @@ def migration_status(
             missing_files.append(q_path)
             continue
         q_name = os.path.splitext(os.path.basename(q_path))[0]
-        local_hash = _local_query_hash(
-            q_path, q_name, domain_vts, domain_edges, include_entity, chunk_context
+        local_hashes = _local_query_hashes(
+            q_path, q_name, domain_vts, domain_edges, chunk_context
         )
-        if local_hash is None:
+        if local_hashes is None:
             missing_files.append(q_path)
             continue
         if q_name not in installed_names:
@@ -1414,7 +1423,7 @@ def migration_status(
             # Installed endpoint but no readable body — treat as needing repair.
             not_installed.append(q_name)
             continue
-        if _gsql_hash(installed_body) != local_hash:
+        if _gsql_hash(installed_body) not in local_hashes:
             outdated.append(q_name)
         else:
             up_to_date.append(q_name)
@@ -2078,10 +2087,10 @@ def _migration_apply_inner(
             if not os.path.exists(q_path):
                 continue
             q_name = os.path.splitext(os.path.basename(q_path))[0]
-            local_hash = _local_query_hash(
-                q_path, q_name, domain_vts, domain_edges, include_entity, chunk_context
+            local_hashes = _local_query_hashes(
+                q_path, q_name, domain_vts, domain_edges, chunk_context
             )
-            if local_hash is None:
+            if local_hashes is None:
                 continue
             if q_name not in installed_names:
                 paths_to_create.append((q_path, False))
@@ -2091,7 +2100,7 @@ def _migration_apply_inner(
             except Exception as e:
                 errors.append({"query": q_name, "phase": "detect", "error": str(e)})
                 continue
-            if not installed_body or _gsql_hash(installed_body) != local_hash:
+            if not installed_body or _gsql_hash(installed_body) not in local_hashes:
                 paths_to_create.append((q_path, True))
 
     # Pass 1: re-create each drifted/missing query body (CREATE OR REPLACE).
