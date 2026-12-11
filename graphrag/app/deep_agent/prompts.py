@@ -131,6 +131,7 @@ remembered across conversations.
 """
 
 CYPHER_HINT = ", or write your own read-only openCypher with run_cypher_query"
+GSQL_HINT = ", or write your own read-only GSQL with run_gsql_query"
 RESULT_TERM_RULE = """\
 - When the question quotes an exact error message, setting, command, code or \
 identifier, check whether a result contains its distinctive words. If none \
@@ -150,8 +151,8 @@ KEYWORD_HINT = ("; keyword_search for a passage that must contain an exact name,
 
 
 REGISTERED_QUERY_HINT = """\
-- Registered queries (tools named graphrag__gsql__*) are installed GSQL \
-queries the administrator registered for this graph. Each description says \
+- Registered queries (tools named graphrag__gsql__*) are GSQL queries the \
+administrator registered for this graph. Each description says \
 what it returns and when to use it. Call one when its description matches a \
 part of the question; the match does not have to cover the whole question, so \
 use other tools for the remaining parts. Do not call one only because it is \
@@ -167,7 +168,7 @@ def main_prompt(graphname: str, today: str, use_cypher: bool,
     extra = f"\n## Additional instructions\n{additional.strip()}\n" if additional.strip() else ""
     return MAIN_PROMPT.format(
         graphname=graphname, today=today,
-        cypher_hint=CYPHER_HINT if use_cypher else "",
+        cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT,
         keyword_hint=KEYWORD_HINT if keyword_search else "",
         registered_hint=REGISTERED_QUERY_HINT if registered_queries else "",
         exact_term_rule=EXACT_TERM_RULE if keyword_search else RESULT_TERM_RULE,
@@ -178,7 +179,7 @@ def main_prompt(graphname: str, today: str, use_cypher: bool,
 
 def graph_analyst_prompt(graphname: str, use_cypher: bool) -> str:
     return GRAPH_ANALYST_PROMPT.format(graphname=graphname,
-                                       cypher_hint=CYPHER_HINT if use_cypher else "")
+                                       cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT)
 
 
 def document_researcher_prompt(graphname: str, keyword_search: bool = False) -> str:

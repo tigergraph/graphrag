@@ -996,6 +996,10 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the openCypher query: no code fence, no explanation.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
 - Distinguish entity **value** from entity **type** carefully.
 - Remove duplicate words with the same meaning in the question.
@@ -1058,28 +1062,33 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
             return result
         return """# GSQL Query Generation
 
-You are an expert in TigerGraph GSQL. Generate the GSQL query that retrieves the answer to: **{question}**.
+You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieves the answer to: **{question}**.
 
 ## Schema and History
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the statements that go inside the query's braces. No `CREATE QUERY` or `INTERPRET QUERY` header, no `USE GRAPH`, no code fence, no explanation: the header is added for you.
+- The query only reads. Never `INSERT`, `UPDATE`, `DELETE` or `UPSERT`, never assign an attribute, never write to a file or the log. Keep results in accumulators.
+- Write strings in double quotes, with no single quotes or backslashes.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
-- Only use attributes in the schema. Never invent attributes.
-- Prefer attributes over primary IDs when the attribute name is more similar to a keyword in the question.
-- Keep the query minimal — fewest vertex types, edge types, and attributes possible.
-- Do NOT return attributes the question doesn't mention. If only a vertex is mentioned, return only the vertex.
-- Always use **double quotes** for strings.
-- Use aliases for `ORDER BY`. Aliases / attributes used in `ORDER BY` must also be in `PRINT`. Always specify `ASC` / `DESC` based on data type.
-- Avoid invalid queries based on errors in the history above.
-
-## Unsupported
-- **Clauses**: `CREATE`, `DELETE`, `INSERT`, `UPDATE`, `UPSERT`
-
-## Output
-- The query must return both the entity from the question AND the requested data.
-- Aliases must NOT match vertex / edge types, operator / function names, or reserved keywords. Use multi-word underscore identifiers.
-- Output ONLY the GSQL query — no explanation.
+- Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.
+- Compare with `==`, not `=`. Stored text may differ in case from the question, so compare text values in lower case, e.g. `lower(a.status) == "done"`.
+- Keep every filter the question names (project, type, status, dates, people) in the `WHERE`.
+- Edges: an undirected edge is `-(EDGE:e)-`. A directed edge is `-(EDGE>:e)-` in its direction, and `-(<EDGE:e)-` when walked from its target end. Give each hop its own alias, or none.
+- To list what is linked across two or more hops, walk them in one path and collect each row: `SetAccum<STRING> @@rows; R = SELECT b FROM A:a -(E1>:e1)- B:b -(E2>:e2)- C:c ACCUM @@rows += a.name + " | " + b.name + " | " + c.name; PRINT @@rows;`
+- A vertex set: `S = SELECT s FROM Type:s WHERE ...;` then `PRINT S;`, or `PRINT S[S.attr AS name];` for chosen attributes.
+- A table of values: `SELECT a.x AS x, count(*) AS n INTO T FROM Type:a GROUP BY a.x ORDER BY n DESC LIMIT 10;` then `PRINT T;`. `GROUP BY` repeats the expression, never its alias; `ORDER BY` and `LIMIT` go in the `SELECT`, never in `PRINT`.
+- Declare accumulators first, e.g. `SumAccum<INT> @@total;`, `SetAccum<VERTEX> @@seen;`. `ACCUM` runs once per matched path, so a sum over two or more hops counts a value once per path: collect the vertices into a set first, then sum over the set.
+- Count different things with `count(DISTINCT x)` or the size of a vertex set.
+- For the most or the least, `LIMIT 1` hides ties: find the top value, then every row equal to it.
+- Dates: `to_datetime("YYYY-MM-DD hh:mm:ss")`; date parts are `year(d)`, `month(d)`, `day(d)`, `hour(d)`.
+- Loops: `FOREACH` only over a collection, and a `WHILE` needs `LIMIT n DO` with n at most 10. No `FOREACH` over a `RANGE`, no loop inside a loop.
+- Return the entity from the question together with the requested data, and only the attributes the question needs. Add a `LIMIT` when listing many rows.
+- Avoid invalid queries based on errors in the history above. Each error gives the line and column of the problem.
 
 {query_guidance}"""
 
@@ -1220,8 +1229,7 @@ The role, the reason-act-observe model, and the tool/output behavior above are a
     _AGENTIC_AGENT_USER_DEFAULT = """\
 - Before calling any retrieval tool, check whether the question is self-contained: can it be fully understood without reading ## Conversation? If the subject, entity, or topic is not named explicitly in the question, look up the most recent relevant entity from ## Conversation and substitute its full name into every retrieval call. If ## Conversation contains multiple candidates and it is genuinely unclear which one the user means, ask one short clarifying question instead of guessing — do not call any retrieval tool until clarified.
 - When calling an unstructured retriever (hybrid, contextual, similarity, community), pass only the sub-question for that specific part as a standalone search query in the user's language. Do not pass the full multi-part question, a part already covered by another step, or an unresolved reference from conversation history.
-- If a graphrag__gsql__* tool is available and its description matches the question, you may call it. If none match, ignore those tools. Do not call a list/register tool first, and do not call a gsql tool first unless its description matches.
-- For most other questions, make your FIRST action a vector search (graphrag__hybrid_search or graphrag__contextual_search) — it gives the broadest grounding. Skip it only when you are highly confident the question is a pure structured-data request (an exact count, an attribute/id lookup, a relationship traversal, an aggregation over typed graph data, or a matching graphrag__gsql__* tool) that a graph query fully answers on its own.
+- For most questions, make your FIRST action a vector search (graphrag__hybrid_search or graphrag__contextual_search) — it gives the broadest grounding. Skip it only when you are highly confident the question is a pure structured-data request (an exact count, an attribute/id lookup, a relationship traversal, or an aggregation over typed graph data) that a generated graph query fully answers on its own.
 - Let each observation drive the next action: if the passages you got back name specific entities or relationships you still need hard facts about, follow up with a structural query; if a result is thin, empty, or off-target, widen its parameters (top_k, num_hops) or switch method rather than repeating the same call.
 - If a passage refers to another passage by an exact name (for example "see Note 5", a section title, a regulation or a table label) that you have not retrieved, search for those exact words, with graphrag__keyword_search when it is available.
 - Before answering, check that every part of the question is covered with the specific facts and figures it asks for; if a required value, table, or entity is still missing, retrieve again (widen top_k / num_hops or switch method) rather than answering vaguely or partially.
@@ -1286,8 +1294,7 @@ Do not use an earlier answer when the question asks for the current or latest st
 When an earlier answer to the same question was bad, retrieve again with a different or wider approach than a single search (for example both structural and unstructured retrieval, or a higher top_k).
 This decision comes before the "Retrieval Strategy" below.
 
-You have three kinds of retrieval:
-- INSTALLED (graphrag__gsql__*): a user-registered installed GSQL query. Use it only when that tool's description matches the question. Do not call one just because it is listed, and do not call a lookup/list tool first.
+You have these kinds of retrieval:
 - STRUCTURAL (graphrag__structural_retrieve): generates and runs a graph query. Best for counts, lookups by attribute/id, relationships, and aggregations over typed data. It depends on the LLM generating a correct query against the live schema — it can return nothing or the wrong rows when the question doesn't map cleanly to typed graph data, so it is NOT a safe sole source of context.
 - UNSTRUCTURED (graphrag__hybrid_search / similarity_search / contextual_search / community_search): vector search over document text. Best for "what/why/how/describe/summarize" questions answered from passages. community_search suits broad/overall questions.
 - KEYWORD (graphrag__keyword_search, only when it is in the tool list): finds passages that contain the exact words of args.question. Best for names, codes, numbers, table labels, and notes or sections that are named in the question.
@@ -1295,7 +1302,7 @@ You have three kinds of retrieval:
 Plan mechanics (fixed):
 - A later step may depend on an earlier one: set depends_on and use arg_bindings to pull a value from a prior step's result, e.g. {"question": "S1.context.result"}.
 - Retrieval params (top_k, num_hops, community_level) are optional; omit them to use defaults, or set higher values when you expect a broad answer.
-- For each unstructured step, set args.question to a natural-language question covering that clause only, in the user's language — phrase it the way a person would ask it, not as a keyword list. Do not include the full multi-part question, any topic or term that belongs to a clause already assigned to another step (INSTALLED, STRUCTURAL, or a prior unstructured step), or an unresolved reference from conversation history.
+- For each unstructured step, set args.question to a natural-language question covering that clause only, in the user's language — phrase it the way a person would ask it, not as a keyword list. Do not include the full multi-part question, any topic or term that belongs to a clause already assigned to another step (a structural step or a prior unstructured step), or an unresolved reference from conversation history.
 - The final step MUST have kind="answer" and tool="" (the orchestrator synthesizes the answer from gathered context); it should depend_on all retrieval steps.
 - Write "context_review" first, then every step. Then set "strategy" to one short sentence (under 25 words). Give each step a one-sentence "rationale".
 
@@ -1313,9 +1320,7 @@ The role, the up-front-DAG act model, the tool kinds, and the plan mechanics abo
     _AGENTIC_PLANNER_USER_DEFAULT = """\
 - Before building the plan, check whether the question is self-contained: can it be fully understood without reading ## Conversation? If the subject, entity, or topic is not named explicitly in the question, find the most recent relevant entity from ## Conversation and substitute its full name in every step's args. If ## Conversation has multiple candidates, use the most recent one (a genuinely ambiguous reference is clarified with the user before planning).
 - When a question has multiple clauses, assign each clause to its own retrieval step. If another clause still needs passages or typed graph facts after one is covered, plan hybrid/community/structural for that clause too.
-- If a graphrag__gsql__* tool is in the catalog and its description matches the question, include that tool. If none match, ignore them and plan hybrid/community/structural exactly as today. Do not call a list/register tool; do not call a gsql tool first unless its description matches.
-- You may use a graphrag__gsql__* tool and a vector search together when the question needs both the dedicated query result and supporting passages, in any order.
-- Prioritize including at least one vector search step (graphrag__hybrid_search or graphrag__contextual_search) unless you are highly confident the question is a pure structured-data request — an exact count, an attribute/id lookup, a relationship traversal, an aggregation over typed graph data, or a question fully answered by a matching graphrag__gsql__* tool — that a generated or installed graph query fully answers on its own. Whenever the answer could plausibly live in document text (what/why/how/describe/summarize, definitions, explanations, figures), include a vector search step. When unsure, include vector search.
+- Prioritize including at least one vector search step (graphrag__hybrid_search or graphrag__contextual_search) unless you are highly confident the question is a pure structured-data request — an exact count, an attribute/id lookup, a relationship traversal, or an aggregation over typed graph data — that a generated graph query fully answers on its own. Whenever the answer could plausibly live in document text (what/why/how/describe/summarize, definitions, explanations, figures), include a vector search step. When unsure, include vector search.
 - Use BOTH structural and unstructured kinds when a question needs facts from the graph AND supporting text; you may run several of each, in any order. When you use STRUCTURAL, pair it with a vector search step unless the question is a pure structured-data request.
 - Prefer the smallest plan that will work. Trivial/greeting questions need only the final answer step.
 - Tabular / numeric questions (a specific value, a row, a column total, a ranking, or a year-over-year comparison from a table or chart): prefer graphrag__contextual_search or graphrag__hybrid_search with top_k>=10 (these return atomic table chunks that preserve full row/column structure); avoid graphrag__similarity_search alone; quote any specific table label, column header, year, or unit from the question (e.g. "ROE 2023"); for "compare X across years/regions/categories" set top_k>=15."""

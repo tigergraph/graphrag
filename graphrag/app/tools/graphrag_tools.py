@@ -34,6 +34,8 @@ from typing import Any, Callable, Dict, Optional
 
 from common.utils.query_results import describe_rows, is_empty_result
 from tools.generate_cypher import CYPHER_MAX_ATTEMPTS, generate_and_run_cypher
+from tools.generate_gsql import generate_and_run_gsql
+from tools.gsql_text import DEFAULT_QUERY_NAME, wrap_created
 from common.utils.retrieval_stats import describe_retrieval
 from tools import tool_guards as guards
 from tools.validation_utils import MapQuestionToSchemaException
@@ -58,6 +60,7 @@ class GraphRAGToolContext:
     graphrag_cfg: dict
     cypher_gen: Optional[Any] = None     # GenerateCypher (when use_cypher)
     use_cypher: bool = False
+    gsql_gen: Optional[Any] = None       # GenerateGSQL (when not use_cypher)
     conversation: Optional[list] = None
     progress: Optional[Callable[[str], None]] = None
     # External MCP-addon tools discovered for this request and the manager
@@ -104,13 +107,17 @@ def _attempt(query: str = "", error: str = "", outcome: str = "") -> dict:
     return entry
 
 
-def _with_queries(out: dict, query: str = "", attempts: Optional[list] = None) -> dict:
-    """Add the query that produced the result, and the attempts that did
-    not, to a tool output. The executor shows both in the trace."""
+def _with_queries(out: dict, query: str = "", attempts: Optional[list] = None,
+                  budget: Optional[dict] = None) -> dict:
+    """Add the query that produced the result, the attempts that did not,
+    and the checks and runs used generating queries, to a tool output. The
+    executor shows them in the trace."""
     if query:
         out["query"] = query
     if attempts:
         out["attempts"] = attempts
+    if budget:
+        out["budget"] = budget
     return out
 
 
@@ -151,7 +158,8 @@ def structural_retrieve(ctx: GraphRAGToolContext, question: str) -> dict:
     """Answer a question against the structured graph by generating and
     executing a dynamic query. Maps the question to concrete schema
     elements, then generates a pyTigerGraph function call (or, when
-    ``use_cypher``, an openCypher query) and executes it through the
+    ``use_cypher``, an openCypher query, otherwise a GSQL query) and
+    executes it through the
     per-user connection. Returns the structured rows.
     """
     ctx.emit("Mapping the question to the schema")
@@ -190,23 +198,29 @@ def structural_retrieve(ctx: GraphRAGToolContext, question: str) -> dict:
         # generate_function returns (rather than raises) some errors.
         attempts.append(_attempt(error=step))
 
-    # Optional cypher fallback when configured and available.
+    # Query fallback: openCypher when configured, GSQL otherwise.
+    budget: dict = {}
     if ctx.use_cypher and ctx.cypher_gen is not None:
-        cy = _cypher_retrieve(ctx, question, attempts)
+        cy = _cypher_retrieve(ctx, question, attempts, budget)
         if cy["ok"]:
-            return _with_queries(cy, cy["context"].get("cypher", ""), attempts)
+            return _with_queries(cy, cy["context"].get("cypher", ""), attempts, budget)
+    elif not ctx.use_cypher and getattr(ctx, "gsql_gen", None) is not None:
+        gs = _gsql_retrieve(ctx, question, attempts, budget)
+        if gs["ok"]:
+            return _with_queries(gs, gs["context"].get("gsql", ""), attempts, budget)
 
-    return _with_queries(_empty("structural query returned no rows"), attempts=attempts)
+    return _with_queries(_empty("structural query returned no rows"), attempts=attempts, budget=budget)
 
 
-def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None) -> dict:
+def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None,
+                     stats: Optional[dict] = None) -> dict:
     """Generate, check and run an openCypher query (see
     ``generate_and_run_cypher``). Attempts that do not produce rows are
-    appended to ``attempts``."""
+    appended to ``attempts``; ``stats`` gets the checks and runs used."""
     attempts = [] if attempts is None else attempts
     ctx.emit("Generating a graph query")
     max_attempts = (getattr(ctx, "graphrag_cfg", None) or {}).get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS)
-    cypher, first = generate_and_run_cypher(ctx.cypher_gen, ctx.conn, question, max_attempts, attempts)
+    cypher, first = generate_and_run_cypher(ctx.cypher_gen, ctx.conn, question, max_attempts, attempts, stats)
     if cypher is None:
         return _empty("graph query returned no rows after retries")
     if first is None:
@@ -215,6 +229,27 @@ def _cypher_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional
         describe_rows("graph query", first),
         {"result": first, "cypher": cypher,
          "reasoning": f"The following openCypher query was executed:\n{cypher}"},
+    )
+
+
+def _gsql_retrieve(ctx: GraphRAGToolContext, question: str, attempts: Optional[list] = None,
+                   stats: Optional[dict] = None) -> dict:
+    """Generate, check and run a read-only GSQL query (see
+    ``generate_and_run_gsql``). Attempts that do not produce rows are
+    appended to ``attempts``; ``stats`` gets the checks and runs used."""
+    attempts = [] if attempts is None else attempts
+    ctx.emit("Generating a graph query")
+    max_attempts = (getattr(ctx, "graphrag_cfg", None) or {}).get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS)
+    body, result = generate_and_run_gsql(ctx.gsql_gen, ctx.conn, question, max_attempts, attempts, stats)
+    if body is None:
+        return _empty("graph query returned no rows after retries")
+    if result is None:
+        return _empty("graph query returned no rows")
+    return _ok(
+        describe_rows("graph query", result),
+        {"result": result, "gsql": body,
+         "reasoning": "The following GSQL query was executed:\n"
+                      + wrap_created(ctx.conn.graphname, DEFAULT_QUERY_NAME, body)},
     )
 
 

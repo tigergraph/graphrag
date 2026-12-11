@@ -255,7 +255,7 @@ class DeepGraphRAGAgent:
 
     def _graph_tool_context(self, conversation):
         """The context the existing GraphRAG tools run against."""
-        from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+        from tools import GenerateCypher, GenerateFunction, GenerateGSQL, MapQuestionToSchema
         from tools.graphrag_tools import GraphRAGToolContext
 
         if self._tool_helpers is None:
@@ -263,13 +263,14 @@ class DeepGraphRAGAgent:
                 MapQuestionToSchema(self.conn, self.llm),
                 GenerateFunction(self.conn, self.llm, self.embedding_model, self.embedding_store),
                 GenerateCypher(self.conn, self.llm) if self.use_cypher else None,
+                None if self.use_cypher else GenerateGSQL(self.conn, self.llm),
             )
-        mq2s, gen_func, cypher_gen = self._tool_helpers
+        mq2s, gen_func, cypher_gen, gsql_gen = self._tool_helpers
         return GraphRAGToolContext(
             conn=self.conn, llm_provider=self.llm,
             embedding_model=self.embedding_model, embedding_store=self.embedding_store,
             mq2s=mq2s, gen_func=gen_func, graphrag_cfg=self.graphrag_cfg,
-            cypher_gen=cypher_gen, use_cypher=self.use_cypher,
+            cypher_gen=cypher_gen, use_cypher=self.use_cypher, gsql_gen=gsql_gen,
             conversation=conversation, progress=self.emit_progress,
             user=self.user or getattr(self.conn, "username", None),
         )
@@ -503,7 +504,7 @@ class DeepGraphRAGAgent:
         steps = []
         for i, entry in enumerate(env.trace if env else [], 1):
             output = {"ok": entry["ok"], "summary": entry["summary"]}
-            for key in ("query", "attempts"):
+            for key in ("query", "attempts", "budget"):
                 if entry.get(key):
                     output[key] = entry[key]
             steps.append({
@@ -541,7 +542,7 @@ class DeepGraphRAGAgent:
         reasoning = [("* " if pid in cited else "") + f"{pid}: {env.retrieved[pid][:500]}"
                      for pid in retrieved]
         structured_rows = next((e for e in reversed(env.trace)
-                                if e["tool"] in ("query_graph", "run_cypher_query", "get_vertices",
+                                if e["tool"] in ("query_graph", "run_cypher_query", "run_gsql_query", "get_vertices",
                                                  "run_installed_query") and e["ok"]), None)
         todos = values.get("todos") or []
         final = {"answer": answer[:4000], "citations": citations,

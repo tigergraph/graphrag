@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import traceback
 import uuid
 from base64 import b64decode
@@ -51,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["DeepAgent"])
 security = HTTPBase(scheme="basic", auto_error=False)
-use_cypher = os.getenv("USE_CYPHER", "false").lower() == "true"
 
 
 class AgentChatRequest(BaseModel):
@@ -108,7 +106,8 @@ async def agent_chat(
 ) -> AgentChatResponse:
     from routers.inquiryai import _caller_is_superadmin, check_embedding_store_status
     from deep_agent import DeepGraphRAGAgent
-    from common.config import get_chat_config, get_embedding_service, get_embedding_store, get_llm_service
+    from common.config import (get_chat_config, get_embedding_service, get_embedding_store,
+                               get_llm_service, get_use_cypher)
 
     conn, user = _access(request, graphname)
     check_embedding_store_status()
@@ -116,7 +115,7 @@ async def agent_chat(
     llm = get_llm_service(get_chat_config(graphname))
     agent = DeepGraphRAGAgent(
         llm, conn, get_embedding_service(), get_embedding_store(),
-        use_cypher=use_cypher, conversation_id=conversation_id, user=user or "",
+        use_cypher=get_use_cypher(graphname), conversation_id=conversation_id, user=user or "",
     )
     try:
         resp = await asyncio.to_thread(agent.question_for_agent, body.query)
@@ -146,7 +145,7 @@ async def agent_chat(
 def agent_tools(graphname: str, request: Request,
                 credentials: Annotated[HTTPBase, Depends(security)]):
     """Tools the Deep Agent can use on this graph, by family."""
-    from common.config import get_graphrag_config
+    from common.config import get_graphrag_config, get_use_cypher
     from deep_agent.settings import agent_settings
     from deep_agent.tools import ToolEnv, build_tools
 
@@ -169,7 +168,7 @@ def agent_tools(graphname: str, request: Request,
         logger.info(f"deep_agent tools: registered query tools skipped: {exc}")
     env = ToolEnv(graph_ctx=SimpleNamespace(conn=conn, graphrag_cfg=graphrag_cfg),
                   allow_installed_queries=settings.allow_installed_queries,
-                  use_cypher=use_cypher)
+                  use_cypher=get_use_cypher(graphname))
     groups = build_tools(env, external, registered)
     return {family: [{"name": t.name, "description": t.description,
                       "args": (t.args if isinstance(t.args, dict) else {})}

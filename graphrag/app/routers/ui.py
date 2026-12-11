@@ -52,7 +52,7 @@ from pyTigerGraph import TigerGraphConnection
 from pyTigerGraph.common.exception import TigerGraphException
 from tools.validation_utils import MapQuestionToSchemaException
 
-from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services
+from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services, get_use_cypher, use_cypher_default
 from common.db.connections import get_db_connection_pwd_manual
 from common.db import schema_utils as schema_utils_mod
 from common.utils import graph_docs, run_usage
@@ -161,7 +161,6 @@ def _save_trace_log(message_id: str, conversation_id: str, user_query: str, resp
 # Validated graph name path parameter — rejects path traversal characters
 ValidGraphName = Annotated[str, Path(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
-use_cypher = os.getenv("USE_CYPHER", "false").lower() == "true"
 route_prefix = "/ui"  # APIRouter's prefix doesn't work with the websocket, so it has to be done here
 router = APIRouter(tags=["UI"])
 llm_config_lock = asyncio.Lock()
@@ -2252,8 +2251,8 @@ def _query_tool_conn(creds, graphname: str):
     return conn
 
 
-def _query_name_or_400(name) -> str:
-    from tools.gsql_query_tools import valid_query_name
+def _query_name_or_400(name, new_tool: bool = True) -> str:
+    from tools.gsql_query_tools import MAX_QUERY_NAME, graphrag_query_names, valid_query_name
 
     name = str(name or "").strip()
     if not valid_query_name(name):
@@ -2262,7 +2261,62 @@ def _query_name_or_400(name) -> str:
             detail=f"Invalid query name '{name}'. Use letters, digits and underscores; "
             "start with a letter or underscore.",
         )
+    if not new_tool:
+        return name
+    if len(name) > MAX_QUERY_NAME:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query name '{name}' is too long. Use at most {MAX_QUERY_NAME} characters.",
+        )
+    if name in graphrag_query_names():
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{name}' is a query that GraphRAG installs itself; it cannot be a tool.",
+        )
     return name
+
+
+# Queries installing in the background from the Query Tools card:
+# (graph, query) -> state. TigerGraph also reports a query that is installing,
+# so the state survives a restart of this service; this record adds the
+# outcome of a failed install.
+_query_installs: dict[tuple[str, str], dict] = {}
+_query_installs_lock = threading.Lock()
+
+
+def _start_install(conn, graphname: str, name: str) -> None:
+    """Mark the query as installing, or raise 409 when it already is."""
+    key = (graphname, name)
+    with _query_installs_lock:
+        if _query_installs.get(key, {}).get("status") == "installing":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being installed.")
+        _query_installs[key] = {"status": "installing", "error": None, "started": time.time()}
+
+
+def _install_in_background(conn, graphname: str, name: str) -> None:
+    # Installing can take minutes, longer than a request may wait.
+    threading.Thread(
+        target=_install_query, args=(conn, graphname, name),
+        name=f"install-{graphname}-{name}", daemon=True,
+    ).start()
+
+
+def _install_query(conn, graphname: str, name: str) -> None:
+    """Install a query whose description is already saved; record the
+    outcome."""
+    from common.db.query_install import install_query_set
+
+    try:
+        install_query_set(conn, [name])
+        state = {"status": "done", "error": None}
+        from tools.gsql_query_tools import _run_mode
+        _run_mode.pop((graphname, name), None)
+    except Exception as exc:
+        logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+        state = {"status": "failed", "error": f"The query was not installed: {concise_gsql_error(exc)}"}
+    with _query_installs_lock:
+        key = (graphname, name)
+        _query_installs[key] = {**_query_installs.get(key, {}), **state, "finished": time.time()}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions")
@@ -2270,15 +2324,16 @@ def ui_list_installed_queries(
     graphname: ValidGraphName,
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
 ):
-    """Stage 1: the names of the installed queries, to pick one to describe."""
-    from common.db.migrate import get_installed_query_names
+    """Stage 1: the names of the graph's queries, installed or not, to pick
+    one to describe."""
+    from tools.gsql_query_tools import query_states, user_query_names
 
     _require_query_tool_admin(creds[1], graphname)
     try:
-        names = get_installed_query_names(_query_tool_conn(creds, graphname), graphname)
+        states = query_states(_query_tool_conn(creds, graphname), graphname)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not list queries: {exc}") from exc
-    return {"queries": sorted(names)}
+    return {"queries": user_query_names(states)}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}")
@@ -2308,6 +2363,7 @@ def ui_get_query_description(
     fields, other, problem = qt.parse_tool_block(row.get("description"))
     return {
         "name": name,
+        "install": _install_state(conn, graphname, name),
         "fields": fields,
         "problem": problem if qt.BLOCK_START in (row.get("description") or "") else None,
         "other_text": other,
@@ -2322,9 +2378,9 @@ def ui_save_query_description(
     payload: Annotated[dict | None, Body()] = None,
 ):
     """Stage 1: write a query's tool block and parameter descriptions. With
-    ``gsql``, create and install the query first. Does not register a tool."""
-    from common.db.migrate import get_installed_query_names
-    from common.db.query_install import install_query_set
+    ``gsql``, create the query first; with ``install`` also, install it in the
+    background (``status: installing``; see the install route). Does not
+    register a tool."""
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
@@ -2338,36 +2394,108 @@ def ui_save_query_description(
     if not isinstance(param_descriptions, dict):
         raise HTTPException(status_code=400, detail="param_descriptions must be an object.")
     gsql = str(body.get("gsql") or "").strip()
+    install = bool(body.get("install"))
     conn = _query_tool_conn(creds, graphname)
-    created = False
-    if gsql and name in get_installed_query_names(conn, graphname):
+    created = qt.query_states(conn, graphname)
+    if gsql and name in created:
         raise HTTPException(
             status_code=400,
             detail=f"Query '{name}' already exists on graph '{graphname}'. GSQL is only for "
             "a new query; change an existing query in TigerGraph.",
         )
     if gsql:
-        _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
+        key = (graphname, name)
+        # Marked before the query is created, so a second save of the same
+        # new query is refused.
+        _start_install(conn, graphname, name)
         try:
-            install_query_set(conn, [name])
+            _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
+            # TigerGraph keeps a created query's descriptions through its
+            # install, so the description is saved before the install starts
+            # and survives a restart of this service during the install.
+            qt.write_description(conn, graphname, name, fields, param_descriptions)
         except Exception as exc:
-            logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+            with _query_installs_lock:
+                _query_installs.pop(key, None)
+            if isinstance(exc, HTTPException):
+                raise
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             raise HTTPException(
                 status_code=400,
-                detail=f"Created but failed to install: {concise_gsql_error(exc)}",
+                detail=f"Created the query, but its description was not saved: {exc}",
             ) from exc
-        created = True
-    if name not in get_installed_query_names(conn, graphname):
+        if not install:
+            with _query_installs_lock:
+                _query_installs.pop(key, None)
+            return {"name": name, "created": True, "status": "not_installed", "registered": False}
+        _install_in_background(conn, graphname, name)
+        return {"name": name, "created": True, "status": "installing", "registered": False}
+    if name not in created:
         raise HTTPException(
             status_code=400,
-            detail=f"Query '{name}' is not installed on graph '{graphname}'. "
-            "Paste its GSQL to create and install it, or install it first.",
+            detail=f"Query '{name}' does not exist on graph '{graphname}'. "
+            "Paste its GSQL to create it.",
         )
     try:
         qt.write_description(conn, graphname, name, fields, param_descriptions)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"name": name, "created": created, "registered": name in qt.load_registered(graphname)}
+    return {"name": name, "created": False, "status": "done",
+            "registered": name in qt.load_registered(graphname)}
+
+
+def _install_state(conn, graphname: str, name: str) -> dict:
+    """``{"status", "error"}``: ``done`` (installed), ``installing``,
+    ``failed`` (the last install from this card failed), ``not_installed``,
+    or ``missing`` (no such query)."""
+    from tools.gsql_query_tools import query_states
+
+    state = query_states(conn, graphname).get(name)
+    with _query_installs_lock:
+        record = dict(_query_installs.get((graphname, name)) or {})
+    if state is None:
+        return {"status": "missing", "error": None}
+    if state["installed"]:
+        return {"status": "done", "error": None}
+    if state["installing"] or record.get("status") == "installing":
+        return {"status": "installing", "error": None}
+    if record.get("status") == "failed":
+        return {"status": "failed", "error": record.get("error")}
+    return {"status": "not_installed", "error": None}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_query_install_status(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: a query's install state (see ``_install_state``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    return {"name": name, **_install_state(_query_tool_conn(creds, graphname), graphname, name)}
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_install_query(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: install a query that is created but not installed, in the
+    background (``status: installing``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    conn = _query_tool_conn(creds, graphname)
+    state = _install_state(conn, graphname, name)
+    if state["status"] == "missing":
+        raise HTTPException(status_code=404, detail=f"Query '{name}' is not on graph '{graphname}'.")
+    if state["status"] in ("done", "installing"):
+        return {"name": name, **state}
+    _start_install(conn, graphname, name)
+    _install_in_background(conn, graphname, name)
+    return {"name": name, "status": "installing", "error": None}
 
 
 @router.post(route_prefix + "/{graphname}/query_descriptions/remove")
@@ -2418,11 +2546,11 @@ def ui_discover_query_tools(
         raise HTTPException(status_code=400, detail=f"Discover failed: {exc}") from exc
 
 
-def _names_from(payload) -> list[str]:
+def _names_from(payload, new_tools: bool = True) -> list[str]:
     names = (payload or {}).get("names") or []
     if isinstance(names, str):
         names = [names]
-    names = [_query_name_or_400(n) for n in names]
+    names = [_query_name_or_400(n, new_tools) for n in names]
     if not names:
         raise HTTPException(status_code=400, detail="Select at least one query.")
     return names
@@ -2457,7 +2585,7 @@ def ui_unregister_query_tools(
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
-    return {"unregistered": qt.unregister(graphname, _names_from(payload))}
+    return {"unregistered": qt.unregister(graphname, _names_from(payload, new_tools=False))}
 
 
 @router.post(route_prefix + "/{graphname}/initialize_graph")
@@ -3914,7 +4042,7 @@ async def graph_query(
             _, _, agent_user = _get_user_role_details(creds.username, creds.password)
         except Exception:
             agent_user = None
-        agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern,
+        agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern,
                             conversation_id=convo_id, user=agent_user)
 
         prev_id = None
@@ -4075,7 +4203,7 @@ async def chat(
     await websocket.send_text(json.dumps({"conversation_id": convo_id}))
 
     # create agent from the menu selection (engine + style/retriever)
-    agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern, ws=websocket,
+    agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern, ws=websocket,
                         conversation_id=convo_id, user=ws_username)
     # If Agent mode was requested but the model can't tool-call, make_agent
     # downgraded to the Classic engine — tell the user once.
@@ -5740,6 +5868,7 @@ async def get_config(
                 "graph_overrides": safe_graph_overrides,
                 "graphrag_config": graphrag_config,
                 "graphrag_overrides": graph_cfg.get("graphrag_config", {}),
+                "use_cypher_default": use_cypher_default(),
                 "llm_config_access": "full",
                 "scope": "graph",
             }
@@ -5754,6 +5883,7 @@ async def get_config(
             "llm_config": safe_llm_config,
             "db_config": safe_db_config,
             "graphrag_config": graphrag_config,
+            "use_cypher_default": use_cypher_default(),
             "llm_config_access": "full",
             "scope": "global",
         }
