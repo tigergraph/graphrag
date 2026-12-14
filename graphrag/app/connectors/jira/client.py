@@ -6,10 +6,11 @@ import concurrent.futures
 import logging
 import time
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -69,6 +70,7 @@ class JiraCloudClient:
         max_attempts: int = 4,
     ):
         self.source = source
+        self._account_tz: tzinfo | None = None
         self._sleep = sleep
         self._max_attempts = max_attempts
         self._owns_client = client is None
@@ -190,6 +192,28 @@ class JiraCloudClient:
             f"/rest/api/3/project/{quote(project_key, safe='')}",
         )
 
+    def _account_timezone(self) -> tzinfo:
+        """Time zone of the Jira account, in which Jira reads JQL dates.
+
+        A JQL date such as "2026-12-14 08:57" has no offset: Jira takes it in
+        the time zone of the account that runs the search. Writing a UTC time
+        there would ask for the wrong moment, hours off for any account not
+        set to UTC.
+        """
+        if self._account_tz is None:
+            name = ""
+            try:
+                name = str(self.myself().get("timeZone") or "")
+                self._account_tz = ZoneInfo(name) if name else timezone.utc
+            except (JiraAPIError, httpx.HTTPError, ZoneInfoNotFoundError, ValueError):
+                logger.warning(
+                    "Could not read the Jira account time zone %r; "
+                    "using UTC for the incremental search",
+                    name,
+                )
+                self._account_tz = timezone.utc
+        return self._account_tz
+
     def _jql(
         self,
         *,
@@ -215,7 +239,7 @@ class JiraCloudClient:
             checkpoint = self.source.sync.checkpoint
             if checkpoint.tzinfo is None:
                 checkpoint = checkpoint.replace(tzinfo=timezone.utc)
-            checkpoint = checkpoint.astimezone(timezone.utc) - timedelta(
+            checkpoint = checkpoint.astimezone(self._account_timezone()) - timedelta(
                 seconds=self.source.sync.overlap_seconds
             )
             clauses.append(f'updated >= "{checkpoint:%Y-%m-%d %H:%M}"')

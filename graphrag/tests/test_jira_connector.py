@@ -1468,3 +1468,40 @@ def test_schema_status_marks_partial_graph_incomplete():
 
     result = jira_schema_status(conn)
     assert result["status"] == "incomplete"
+
+
+def _incremental_jql(account_time_zone):
+    """The JQL of an incremental search from a checkpoint of 08:59:53 PST,
+    for an account in the given time zone."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/myself":
+            return httpx.Response(200, json={"timeZone": account_time_zone})
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"issues": []})
+
+    configured = source(scope={"project_keys": ["PAY"]})
+    configured.sync.checkpoint = datetime.fromisoformat(
+        "2026-12-14T08:59:53-08:00"
+    )
+    configured.sync.overlap_seconds = 120
+    http_client = httpx.Client(
+        base_url="https://acme.atlassian.net",
+        transport=httpx.MockTransport(handler),
+    )
+    list(JiraCloudClient(configured, client=http_client).iter_issues())
+    return bodies[0]["jql"]
+
+
+def test_incremental_search_writes_the_checkpoint_in_the_account_time_zone():
+    # Jira reads a JQL date in the account's time zone. In UTC this
+    # checkpoint is 16:57, which a Los Angeles account would read as eight
+    # hours later, so the search missed every issue updated since.
+    assert 'updated >= "2026-12-14 08:57"' in _incremental_jql("America/Los_Angeles")
+    assert 'updated >= "2026-12-14 22:27"' in _incremental_jql("Asia/Kolkata")
+    assert 'updated >= "2026-12-14 16:57"' in _incremental_jql("UTC")
+
+
+def test_incremental_search_uses_utc_when_the_time_zone_is_unknown():
+    assert 'updated >= "2026-12-14 16:57"' in _incremental_jql("Not/AZone")
