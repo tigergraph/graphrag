@@ -47,6 +47,10 @@ class MappedPage:
     comments: list[MappedComment]
     issue_keys: list[str]
     zendesk_tickets: list[tuple[str, str]]
+    # The parts the page hash covers. Ingests before comments were compared
+    # on their own stored a hash of these plus every comment body; the sync
+    # rebuilds that form to recognise an unchanged page.
+    hash_parts: tuple[str, ...] = ()
 
 
 def page_vertex_id(site: str, content_type: str, page_id: str) -> str:
@@ -133,13 +137,10 @@ class ConfluenceMapper:
             self._comment(page_id, comment, users) for comment in comments
         ]
         mapped_comments = [comment for comment in mapped_comments if comment.body.strip()]
-        content_hash = _hash(
-            title,
-            body,
-            status,
-            label_text,
-            *[comment.body for comment in mapped_comments],
-        )
+        # Comments are hashed and embedded on their own, so a new comment
+        # does not re-embed the page body.
+        hash_parts = (title, body, status, label_text)
+        content_hash = _hash(*hash_parts)
         vertices = [
             VertexRecord(
                 "ConfluencePage",
@@ -211,6 +212,7 @@ class ConfluenceMapper:
             comments=mapped_comments,
             issue_keys=issue_keys(*texts),
             zendesk_tickets=zendesk_tickets(*texts),
+            hash_parts=hash_parts,
         )
 
     def _comment(

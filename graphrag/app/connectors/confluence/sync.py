@@ -17,6 +17,7 @@ from connectors.upsert import upsert_payload
 from .client import (
     ConfluenceAPIError,
     ConfluenceClient,
+    comment_cql,
     content_cql,
     search_since,
 )
@@ -24,8 +25,10 @@ from .config import ConfluenceDataSource
 from .links import jira_project, known_issue_keys
 from .mapper import (
     MappedChunk,
+    MappedComment,
     MappedPage,
     ConfluenceMapper,
+    _hash,
     jira_issue_vertex_id,
     person_vertex_id,
     zendesk_ticket_vertex_id,
@@ -90,14 +93,29 @@ class ConfluenceSyncService:
                 if self._ingest_id(content_id, move_checkpoint=False):
                     self._drop(self.source.sync.pending_comment_content_ids, content_id)
             since = search_since(self.source)
+            seen: set[str] = set()
             for item in client.search(content_cql(self.source, since)):
                 content_id = str(item.get("id") or "")
                 content_type = str(item.get("type") or "page")
                 if content_type not in self.source.scope.content_types:
                     continue
+                seen.add(content_id)
                 if not self._ingest_item(item, move_checkpoint=True):
                     continue
                 written += 1
+            if since is not None:
+                # Pages with a new comment but no edit of their own. The page
+                # hash covers its comments, so the new comment gets written.
+                for content_id, content_type in client.commented_content(
+                    comment_cql(self.source, since)
+                ):
+                    if content_id in seen or content_type not in self.source.scope.content_types:
+                        continue
+                    seen.add(content_id)
+                    if self._ingest_item(
+                        {"id": content_id, "type": content_type}, move_checkpoint=False
+                    ):
+                        written += 1
             self.source.sync.last_completed_at = datetime.now(timezone.utc)
             self.source.sync.last_page_count = written
             self.source.sync.progress_phase = None
@@ -166,8 +184,28 @@ class ConfluenceSyncService:
             raise
         self._use_existing_jira_person(mapped)
         stored = self._stored_hash(mapped.vertex_id)
-        if stored != mapped.content_hash:
-            self._write_page(mapped)
+        stored_comments = self._stored_comment_hashes(mapped)
+        # Before comments were compared on their own, the stored page hash
+        # also covered the bodies of the comments the page had then: the
+        # comments already stored unchanged.
+        legacy_hash = _hash(
+            *mapped.hash_parts,
+            *[
+                comment.body
+                for comment in mapped.comments
+                if stored_comments.get(comment.vertex_id) == comment.content_hash
+            ],
+        )
+        page_changed = not stored or stored not in (mapped.content_hash, legacy_hash)
+        changed_comments = [
+            comment
+            for comment in mapped.comments
+            if stored_comments.get(comment.vertex_id) != comment.content_hash
+        ]
+        if page_changed or changed_comments or stored != mapped.content_hash:
+            self._write_page(
+                mapped, embed_page=page_changed, comments=changed_comments
+            )
         self._write_links(mapped)
         self._write_memberships(mapped)
         if comments_failed:
@@ -223,12 +261,20 @@ class ConfluenceSyncService:
                 found[account_id] = user
         return found
 
-    def _write_page(self, mapped: MappedPage) -> None:
+    def _write_page(
+        self,
+        mapped: MappedPage,
+        *,
+        embed_page: bool,
+        comments: list[MappedComment],
+    ) -> None:
+        """Write the page record, and chunk and embed only the text that
+        changed: the page body when embed_page, and the given comments."""
         self._replace_edges(mapped.vertex_id, "ConfluencePage", [AUTHORED, EDITED, OWNED])
         self._upsert(mapped.vertices, mapped.edges)
-        self._upsert_chunks(mapped)
-        chunks = list(mapped.page_chunks)
-        for comment in mapped.comments:
+        self._upsert_chunks(mapped, embed_page=embed_page, comments=comments)
+        chunks = list(mapped.page_chunks) if embed_page else []
+        for comment in comments:
             chunks.extend(comment.chunks)
         self._embed(chunks)
 
@@ -366,6 +412,16 @@ class ConfluenceSyncService:
                 for edge in mapped.edges
             ]
 
+    def _stored_comment_hashes(self, mapped: MappedPage) -> dict[str, str]:
+        ids = [comment.vertex_id for comment in mapped.comments]
+        if not ids:
+            return {}
+        try:
+            stored = stored_values(self.conn, "ConfluenceComment", ids, "content_hash")
+        except Exception:
+            return {}
+        return {vertex_id: str(value or "") for vertex_id, value in stored.items()}
+
     def _stored_hash(self, vertex_id: str) -> str:
         try:
             stored = stored_values(self.conn, "ConfluencePage", [vertex_id], "content_hash")
@@ -399,18 +455,24 @@ class ConfluenceSyncService:
                         "TigerGraph rejected part of the Confluence graph upsert"
                     )
 
-    def _upsert_chunks(self, mapped: MappedPage) -> None:
+    def _upsert_chunks(
+        self,
+        mapped: MappedPage,
+        *,
+        embed_page: bool,
+        comments: list[MappedComment],
+    ) -> None:
         epoch_added = int(time.time())
         vertices: list[VertexRecord] = []
         edges: list[EdgeRecord] = []
         previous = None
-        for chunk in mapped.page_chunks:
+        for chunk in mapped.page_chunks if embed_page else []:
             vertices.extend(_chunk_vertices(chunk, epoch_added, "confluence_page"))
             edges.extend(
                 _chunk_edges(chunk.chunk_id, mapped.vertex_id, (), previous)
             )
             previous = chunk.chunk_id
-        for comment in mapped.comments:
+        for comment in comments:
             previous = None
             for chunk in comment.chunks:
                 vertices.extend(_chunk_vertices(chunk, epoch_added, "confluence_comment"))

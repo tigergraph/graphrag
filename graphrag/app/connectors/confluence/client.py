@@ -40,6 +40,21 @@ def content_cql(source: ConfluenceDataSource, since: datetime | None) -> str:
     return " AND ".join(clauses) + " ORDER BY lastModified ASC"
 
 
+def comment_cql(source: ConfluenceDataSource, since: datetime) -> str:
+    """CQL for comments changed since ``since``, in the configured spaces.
+
+    A new comment does not change its page's lastModified, so content_cql
+    alone misses it.
+    """
+    clauses = ["type = comment"]
+    if source.scope.space_keys:
+        keys = ", ".join(f'"{key}"' for key in source.scope.space_keys)
+        clauses.append(f"space in ({keys})")
+    stamp = since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    clauses.append(f'lastModified >= "{stamp}"')
+    return " AND ".join(clauses) + " ORDER BY lastModified ASC"
+
+
 def search_since(source: ConfluenceDataSource) -> datetime | None:
     """Checkpoint minus overlap, else updated_after."""
     if source.sync.checkpoint is not None:
@@ -177,11 +192,22 @@ class ConfluenceClient:
     def spaces(self) -> list[dict[str, Any]]:
         return list(self._iter_results("/api/v2/spaces", {"limit": 250}))
 
-    def search(self, cql: str) -> Iterator[dict[str, Any]]:
-        yield from self._iter_results(
-            "/rest/api/content/search",
-            {"cql": cql, "limit": 100},
-        )
+    def search(self, cql: str, expand: str | None = None) -> Iterator[dict[str, Any]]:
+        params: dict[str, Any] = {"cql": cql, "limit": 100}
+        if expand:
+            params["expand"] = expand
+        yield from self._iter_results("/rest/api/content/search", params)
+
+    def commented_content(self, cql: str) -> list[tuple[str, str]]:
+        """(id, type) of the pages and blog posts the matching comments are on."""
+        found: dict[str, str] = {}
+        for comment in self.search(cql, expand="container"):
+            container = comment.get("container") or {}
+            content_id = str(container.get("id") or "")
+            content_type = str(container.get("type") or "")
+            if content_id and content_type in ("page", "blogpost"):
+                found.setdefault(content_id, content_type)
+        return list(found.items())
 
     def count(self, cql: str) -> int:
         """Total number of results for a CQL query, without paging through them."""

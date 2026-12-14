@@ -569,6 +569,9 @@ class PageClient:
     def search(self, cql):
         yield {"id": "65541", "type": "page"}
 
+    def commented_content(self, cql):
+        return []
+
     def content(self, page_id, content_type):
         return {
             "id": page_id,
@@ -690,3 +693,138 @@ def test_confluence_question_selects_page_guidance():
     )
     assert mapped.vertex_id == "confluence:acme.atlassian.net:page:1"
     assert mapped.vertices[0].attributes["body"] == "Hello"
+
+
+def test_comment_cql_finds_changed_comments_in_the_scope():
+    from datetime import datetime, timezone
+
+    from connectors.confluence.client import comment_cql
+
+    configured = source()
+    configured.scope.space_keys = ["DOCS"]
+    cql = comment_cql(configured, datetime(2026, 10, 5, 8, 30, tzinfo=timezone.utc))
+    assert cql == (
+        'type = comment AND space in ("DOCS") AND lastModified >= "2026-10-05 08:30"'
+        " ORDER BY lastModified ASC"
+    )
+
+
+class CommentedPageClient(PageClient):
+    """The page itself is unchanged; only a new footer comment was added."""
+
+    def __init__(self, comments):
+        super().__init__()
+        self.comments = comments
+        self.comment_queries = []
+
+    def search(self, cql):
+        return iter(())
+
+    def commented_content(self, cql):
+        self.comment_queries.append(cql)
+        return [("65541", "page"), ("65541", "page"), ("777", "attachment")]
+
+    def footer_comments(self, page_id, content_type="page"):
+        return self.comments
+
+
+def test_new_comment_on_an_unedited_page_is_ingested(tmp_path, monkeypatch):
+    embeddings = Embeddings()
+    monkeypatch.setattr(
+        "connectors.confluence.sync.get_embedding_store",
+        lambda graphname=None: embeddings,
+    )
+    store = ConfluenceSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    saved.sync.last_tested_at = source().sync.last_tested_at
+    graph = PageGraph()
+    ConfluenceSyncService("TestGraph", saved, graph, store=store, client=PageClient()).run()
+    saved = store.get("TestGraph", "conf-acme")
+    checkpoint = saved.sync.checkpoint
+    before = len(embeddings.added)
+    old = PageClient().footer_comments("65541")
+    new = {
+        "id": "9002",
+        "version": {"authorId": "712020:abc", "createdAt": "2026-10-06T00:00:00.000Z"},
+        "body": {"storage": {"value": "<p>Pause step fails on 4.2.</p>"}},
+    }
+    client = CommentedPageClient(old + [new])
+    result = ConfluenceSyncService("TestGraph", saved, graph, store=store, client=client).run()
+    assert len(client.comment_queries) == 1
+    assert result["pages_written"] == 1
+    texts = json.dumps(embeddings.added[before:])
+    assert "Pause step fails" in texts
+    # Only the new comment is embedded: not the unchanged page body or the
+    # comment that was already there.
+    assert "Backup runbook" not in texts
+    assert "Updated the pause step" not in texts
+    # The comment search does not move the page checkpoint.
+    assert store.get("TestGraph", "conf-acme").sync.checkpoint == checkpoint
+
+
+def test_page_stored_with_the_old_hash_is_not_embedded_again(tmp_path, monkeypatch):
+    from connectors.confluence.mapper import _hash
+
+    embeddings = Embeddings()
+    monkeypatch.setattr(
+        "connectors.confluence.sync.get_embedding_store",
+        lambda graphname=None: embeddings,
+    )
+    store = ConfluenceSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    saved.sync.last_tested_at = source().sync.last_tested_at
+    graph = PageGraph()
+    ConfluenceSyncService("TestGraph", saved, graph, store=store, client=PageClient()).run()
+    page = ("ConfluencePage", "confluence:acme.atlassian.net:page:65541")
+    attrs = graph.attrs[page]
+    # Ingests before this change stored a page hash that also covered the
+    # comment bodies.
+    attrs["content_hash"] = _hash(
+        attrs["title"], attrs["body"], attrs["status"], attrs["labels"],
+        "Updated the pause step.",
+    )
+    before = len(embeddings.added)
+    saved = store.get("TestGraph", "conf-acme")
+    saved.sync.checkpoint = None
+    ConfluenceSyncService("TestGraph", saved, graph, store=store, client=PageClient()).run()
+    assert embeddings.added[before:] == []
+    # The stored hash moves to the new form.
+    assert graph.attrs[page]["content_hash"] == _hash(
+        attrs["title"], attrs["body"], attrs["status"], attrs["labels"]
+    )
+
+
+def test_old_hash_page_with_a_new_comment_embeds_only_that_comment(tmp_path, monkeypatch):
+    from connectors.confluence.mapper import _hash
+
+    embeddings = Embeddings()
+    monkeypatch.setattr(
+        "connectors.confluence.sync.get_embedding_store",
+        lambda graphname=None: embeddings,
+    )
+    store = ConfluenceSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    saved.sync.last_tested_at = source().sync.last_tested_at
+    graph = PageGraph()
+    ConfluenceSyncService("TestGraph", saved, graph, store=store, client=PageClient()).run()
+    page = ("ConfluencePage", "confluence:acme.atlassian.net:page:65541")
+    attrs = graph.attrs[page]
+    # The hash an earlier ingest stored: page parts plus its one comment.
+    attrs["content_hash"] = _hash(
+        attrs["title"], attrs["body"], attrs["status"], attrs["labels"],
+        "Updated the pause step.",
+    )
+    before = len(embeddings.added)
+    saved = store.get("TestGraph", "conf-acme")
+    old = PageClient().footer_comments("65541")
+    new = {
+        "id": "9002",
+        "version": {"authorId": "712020:abc", "createdAt": "2026-10-06T00:00:00.000Z"},
+        "body": {"storage": {"value": "<p>Pause step fails on 4.2.</p>"}},
+    }
+    client = CommentedPageClient(old + [new])
+    ConfluenceSyncService("TestGraph", saved, graph, store=store, client=client).run()
+    texts = json.dumps(embeddings.added[before:])
+    assert "Pause step fails" in texts
+    assert "Backup runbook" not in texts
+    assert "Updated the pause step" not in texts
