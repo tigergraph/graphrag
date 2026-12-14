@@ -125,7 +125,7 @@ class TestDeepAgent(unittest.TestCase):
         agent.llm, agent.graphname, agent.user, agent._graphrag_cfg = svc, "g", "", None
         agent.use_cypher = False
         groups = {"graphrag": [], "tigergraph": [], "mcp": [], "registered": []}
-        settings = types.SimpleNamespace(subagents=False, long_term_memory=False)
+        settings = types.SimpleNamespace(subagents=False, long_term_memory=False, show_thinking=False)
         env = types.SimpleNamespace(use_cypher=False, user_question="")
         with mock.patch.object(da, "build_tools", return_value=groups), \
                 mock.patch.object(da, "agent_settings", return_value=settings), \

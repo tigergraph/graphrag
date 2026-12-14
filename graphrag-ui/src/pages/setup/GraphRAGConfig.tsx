@@ -36,6 +36,11 @@ const GraphRAGConfig = () => {
   const [agentMode, setAgentMode] = useState<"agentic" | "classic">("agentic");
   const [agentEngine, setAgentEngine] = useState<"default" | "legacy">("default");
   const [useCypher, setUseCypher] = useState(true);
+  // deep_agent.show_thinking: the Deep Agent asks the model for a summary of
+  // its reasoning, shown as Thinking in View Trace. The other deep_agent
+  // settings are kept as loaded.
+  const [showThinking, setShowThinking] = useState(true);
+  const loadedDeepAgent = useRef<Record<string, any>>({});
   // Query language used when the config does not set use_cypher.
   const useCypherDefault = useRef(true);
 
@@ -114,6 +119,8 @@ const GraphRAGConfig = () => {
     setAgentMode(graphragConfig.agent_mode === "classic" ? "classic" : "agentic");
     setAgentEngine(graphragConfig.agent_engine === "legacy" ? "legacy" : "default");
     setUseCypher(graphragConfig.use_cypher ?? useCypherDefault.current);
+    loadedDeepAgent.current = { ...(graphragConfig.deep_agent || {}) };
+    setShowThinking(graphragConfig.deep_agent?.show_thinking ?? true);
     setLoadBatchSize(String(graphragConfig.load_batch_size ?? 500));
     setUpsertDelay(String(graphragConfig.upsert_delay ?? 0));
     setMaxConcurrency(String(graphragConfig.default_concurrency ?? 10));
@@ -273,6 +280,7 @@ const GraphRAGConfig = () => {
         agent_mode: agentMode,
         agent_engine: agentEngine,
         use_cypher: useCypher,
+        deep_agent: { ...loadedDeepAgent.current, show_thinking: showThinking },
         load_batch_size: parseInt(loadBatchSize),
         upsert_delay: parseInt(upsertDelay),
         default_concurrency: parseInt(maxConcurrency),
@@ -311,6 +319,7 @@ const GraphRAGConfig = () => {
         agent_mode: "agentic",
         agent_engine: "default",
         use_cypher: useCypherDefault.current,
+        deep_agent: { show_thinking: true },
         load_batch_size: 500,
         upsert_delay: 0,
         default_concurrency: 10,
@@ -555,6 +564,26 @@ const GraphRAGConfig = () => {
                   </Select>
                   <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
                     Language of the graph queries written to answer chat questions.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium mb-2 text-black dark:text-white">
+                    Agent Thinking
+                  </label>
+                  <label className="flex items-center gap-2 text-sm text-black dark:text-white h-10">
+                    <input
+                      type="checkbox"
+                      checked={showThinking}
+                      disabled={agentMode !== "agentic" || agentEngine !== "default"}
+                      onChange={(e) => setShowThinking(e.target.checked)}
+                    />
+                    Show thinking in traces
+                  </label>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    The Deep Agent asks the model for a summary of its reasoning at each step and shows it
+                    as Thinking in View Trace. Gemini, and OpenAI models with a reasoning effort set.
+                    Turning it off saves output tokens.
                   </p>
                 </div>
               </div>

@@ -25,7 +25,8 @@ through ``get_graphrag_config``)::
         "long_term_memory": true,
         "subagents": true,
         "allow_installed_queries": true,
-        "max_tool_output_chars": 60000
+        "max_tool_output_chars": 60000,
+        "show_thinking": true            # ask the model for a reasoning summary per step
       }
     }
 
@@ -59,6 +60,9 @@ class DeepAgentSettings:
     # Admin are a separate opt-in and stay available when this is false.
     allow_installed_queries: bool = True
     max_tool_output_chars: int = 60000
+    # Ask the model to return a summary of its reasoning with each reply, so
+    # the trace shows why the agent made each call. See with_thinking.
+    show_thinking: bool = True
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ def agent_settings(graphrag_cfg) -> DeepAgentSettings:
         subagents=_bool(sec.get("subagents"), d.subagents),
         allow_installed_queries=_bool(sec.get("allow_installed_queries"), d.allow_installed_queries),
         max_tool_output_chars=_int(sec.get("max_tool_output_chars"), d.max_tool_output_chars, 2000, 1_000_000),
+        show_thinking=_bool(sec.get("show_thinking"), d.show_thinking),
     )
 
 

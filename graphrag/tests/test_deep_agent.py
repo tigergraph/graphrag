@@ -22,6 +22,8 @@ from deep_agent.agent import (
     connector_guidance,
     guidance_question,
     history_messages,
+    message_thought,
+    with_thinking,
 )
 from deep_agent import prompts, settings
 from deep_agent.settings import memory_settings, use_deep_agent
@@ -166,6 +168,20 @@ class TestDeepAgentRun(_Base):
             items.append(i)
         self.assertIn("Searching the documents", items)
         self.assertEqual(items[-1], "DONE")
+
+    def test_each_step_shows_what_the_model_thought_before_the_call(self):
+        agent = self.make_agent([
+            AIMessage(content=[{"type": "thinking", "thinking": "Find the passages on Acme first."}],
+                      tool_calls=[call("hybrid_search", {"query": "Acme revenue"}, "t1")]),
+            AIMessage(content="The first search had no year; searching again with 2024.",
+                      tool_calls=[call("hybrid_search", {"query": "Acme revenue 2024"}, "t2")]),
+            answer("Acme earned $5M [doc1_chunk_0].", ["doc1_chunk_0"]),
+        ])
+        steps = agent.question_for_agent("What did Acme earn?").query_sources["agent_steps"]
+        self.assertEqual([s["node"] for s in steps], ["1: hybrid_search", "2: hybrid_search", "3: answer"])
+        self.assertEqual(steps[0]["thought"], "Find the passages on Acme first.")
+        self.assertEqual(steps[1]["thought"], "The first search had no year; searching again with 2024.")
+        self.assertNotIn("thought", steps[2])
 
     def test_image_links_in_the_answer_are_rewritten(self):
         agent = self.make_agent([answer("Sales rose. ![Sales chart](tg://report_pdf_image_1)")])
@@ -734,3 +750,78 @@ class TestSearchGuidance(unittest.TestCase):
         p = main_prompt("G", "2026-11-16", use_cypher=False)
         self.assertIn("start with a document", p)
         self.assertIn("search for those exact words", p)
+
+
+class TestThinking(unittest.TestCase):
+    def test_thought_from_each_provider_form(self):
+        # Gemini thinking part, then the text the model wrote.
+        gem = AIMessage(content=[{"type": "thinking", "thinking": "Count by project."},
+                                 {"type": "text", "text": "Counting now."}])
+        self.assertEqual(message_thought(gem), "Count by project.\n\nCounting now.")
+        # OpenAI Responses reasoning item with a summary list.
+        oai = AIMessage(content="", additional_kwargs={"reasoning": {
+            "type": "reasoning", "summary": [{"type": "summary_text", "text": "Need the 2024 rows."}]}})
+        self.assertEqual(message_thought(oai), "Need the 2024 rows.")
+        self.assertEqual(message_thought(AIMessage(content="")), "")
+
+    def test_with_thinking_turns_on_summaries_only_where_it_changes_nothing_else(self):
+        from pydantic import BaseModel
+
+        class Gemini(BaseModel):
+            include_thoughts: bool = None
+
+        class OpenAI(BaseModel):
+            reasoning: dict = None
+
+        self.assertTrue(with_thinking(Gemini()).include_thoughts)
+        # No reasoning effort set: the model does not reason, so nothing changes.
+        self.assertIsNone(with_thinking(OpenAI()).reasoning)
+        self.assertIsNone(with_thinking(OpenAI(reasoning={"effort": "none"})).reasoning.get("summary"))
+        self.assertEqual(with_thinking(OpenAI(reasoning={"effort": "low"})).reasoning,
+                         {"effort": "low", "summary": "auto"})
+
+    def test_show_thinking_setting(self):
+        self.assertTrue(settings.agent_settings({}).show_thinking)
+        self.assertFalse(settings.agent_settings({"deep_agent": {"show_thinking": False}}).show_thinking)
+
+
+
+class TestTraceResult(unittest.TestCase):
+    """View Trace shows what each tool returned, not only its summary."""
+
+    def _record(self, out):
+        from deep_agent.tools import _run_tool
+        env = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn()))
+        _run_tool(env, "get_vertex_count", "Counting", {"vertex_type": "T"}, lambda: out)
+        return env
+
+    def test_result_kept_in_trace_and_step_output(self):
+        from deep_agent.agent import DeepGraphRAGAgent
+        env = self._record({"ok": True, "summary": "vertex count", "result": 3128})
+        self.assertEqual(env.trace[0]["result"], 3128)
+        usage = SimpleNamespace(thoughts=[], calls=[], totals=lambda: {})
+        step = DeepGraphRAGAgent._steps(env, usage, None)[0]
+        self.assertEqual(step["output"], {"ok": True, "summary": "vertex count", "result": 3128})
+
+    def test_zero_and_empty_results_are_kept(self):
+        self.assertEqual(self._record({"ok": True, "summary": "vertex count", "result": 0}).trace[0]["result"], 0)
+        self.assertEqual(self._record({"ok": False, "summary": "no rows", "result": []}).trace[0]["result"], [])
+
+    def test_passages_and_errors_when_no_result(self):
+        env = self._record({"ok": True, "summary": "1 chunk", "passages": {"c1": "text"}})
+        self.assertEqual(env.trace[0]["result"], {"c1": "text"})
+        env = self._record({"ok": False, "summary": "the query was rejected", "errors": ["bad PRINT"]})
+        self.assertEqual(env.trace[0]["result"], ["bad PRINT"])
+
+    def test_nothing_kept_for_the_schema(self):
+        env = self._record({"ok": True, "summary": "schema", "schema": "x" * 50000})
+        self.assertNotIn("result", env.trace[0])
+
+    def test_long_result_is_cut(self):
+        from deep_agent.tools import TRACE_RESULT_CHARS
+        rows = [{"id": i, "text": "y" * 100} for i in range(200)]
+        kept = self._record({"ok": True, "summary": "rows returned", "result": rows}).trace[0]["result"]
+        self.assertIsInstance(kept, str)
+        self.assertTrue(kept.startswith('[{"id": 0'))
+        self.assertLess(len(kept), TRACE_RESULT_CHARS + 60)
+        self.assertIn("more characters]", kept)

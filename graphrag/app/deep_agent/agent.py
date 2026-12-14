@@ -95,6 +95,9 @@ class _UsageCallback(BaseCallbackHandler):
 
     def __init__(self, llm_config: Optional[dict]):
         self.calls: list = []
+        # One entry per tool call the model asked for, in the order it asked:
+        # {"tool": name, "thought": what it wrote about that reply}.
+        self.thoughts: list = []
         self._config = llm_config or {}
 
     def on_llm_end(self, response, **kwargs):
@@ -102,6 +105,10 @@ class _UsageCallback(BaseCallbackHandler):
             for gens in response.generations or []:
                 for gen in gens:
                     msg = getattr(gen, "message", None)
+                    calls = getattr(msg, "tool_calls", None) or []
+                    if calls:
+                        thought = message_thought(msg)
+                        self.thoughts.extend({"tool": tc.get("name"), "thought": thought} for tc in calls)
                     um = getattr(msg, "usage_metadata", None) or {}
                     if not um:
                         continue
@@ -163,6 +170,64 @@ def _text(content) -> str:
     if isinstance(content, list):
         return "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
     return str(content or "")
+
+
+# Characters of one step's reasoning kept in the trace.
+THOUGHT_CHARS = 4000
+
+
+def message_thought(msg) -> str:
+    """What the model wrote about one reply: its reasoning summary, then any
+    plain text it wrote with its tool calls. '' when it wrote neither.
+
+    Reasoning comes as standard ``reasoning`` content blocks; the raw
+    provider forms (Gemini ``thinking`` parts, an OpenAI ``reasoning`` item
+    with a ``summary`` list) are read when the standard view is missing."""
+    parts: list = []
+    try:
+        blocks = msg.content_blocks
+    except Exception:
+        blocks = None
+    for b in blocks or []:
+        if isinstance(b, dict) and b.get("type") == "reasoning" and b.get("reasoning"):
+            parts.append(str(b["reasoning"]))
+    if not parts:
+        content = getattr(msg, "content", None)
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking"):
+                parts.append(str(b["thinking"]))
+        summary = ((getattr(msg, "additional_kwargs", None) or {}).get("reasoning") or {}).get("summary")
+        for s in summary if isinstance(summary, list) else []:
+            if isinstance(s, dict) and s.get("text"):
+                parts.append(str(s["text"]))
+    said = _text(getattr(msg, "content", "")).strip()
+    if said and said not in parts:
+        parts.append(said)
+    return "\n\n".join(p.strip() for p in parts if p and p.strip())[:THOUGHT_CHARS]
+
+
+def with_thinking(model):
+    """``model`` set to return a summary of its reasoning with each reply.
+
+    Gemini: ``include_thoughts``; the model reasons at its configured
+    thinking level either way, so only the summary is new. OpenAI: a
+    reasoning summary, and only when the LLM config already sets a reasoning
+    effort above "none". GPT-5.2 and later do not reason at their default
+    effort "none" and reject ``temperature`` at any other effort, so turning
+    reasoning on here would change how the model answers. Other models are
+    returned unchanged; any text they write with a tool call still reaches
+    the trace."""
+    fields = getattr(type(model), "model_fields", None) or {}
+    try:
+        if "include_thoughts" in fields:
+            return model.model_copy(update={"include_thoughts": True})
+        reasoning = getattr(model, "reasoning", None)
+        if "reasoning" in fields and isinstance(reasoning, dict) \
+                and str(reasoning.get("effort") or "none").lower() != "none":
+            return model.model_copy(update={"reasoning": {**reasoning, "summary": reasoning.get("summary") or "auto"}})
+    except Exception as exc:
+        logger.warning(f"deep_agent: could not turn on reasoning summaries: {exc}")
+    return model
 
 
 def final_answer(messages: list) -> tuple:
@@ -460,10 +525,13 @@ class DeepGraphRAGAgent:
 
         from common.llm_services.base_llm import LLM_Model
 
+        model = LLM_Model.with_structured_temperature(self.llm, self.llm.llm)
+        if settings.show_thinking:
+            model = with_thinking(model)
         return create_deep_agent(
             # Gemini 3 can loop below temperature 1.0, and every Deep Agent
             # step plans or calls a tool.
-            model=LLM_Model.with_structured_temperature(self.llm, self.llm.llm),
+            model=model,
             tools=all_tools,
             system_prompt=system_prompt,
             subagents=subagents or None,
@@ -578,25 +646,46 @@ class DeepGraphRAGAgent:
 
     @staticmethod
     def _steps(env: Optional[ToolEnv], usage: _UsageCallback, final: Optional[dict]) -> list:
+        # Each traced call takes the thought of the earliest unused request
+        # for the same tool. Requests for untraced tools (planning,
+        # delegation, files) are never taken.
+        pending = list(usage.thoughts)
+
+        def take(tool: str) -> str:
+            for j, t in enumerate(pending):
+                if t["tool"] == tool:
+                    return pending.pop(j)["thought"]
+            return ""
+
         steps = []
         for i, entry in enumerate(env.trace if env else [], 1):
             output = {"ok": entry["ok"], "summary": entry["summary"]}
             for key in ("query", "attempts", "budget"):
                 if entry.get(key):
                     output[key] = entry[key]
-            steps.append({
+            if "result" in entry:
+                output["result"] = entry["result"]
+            step = {
                 "node": f"{i}: {entry['tool']}", "kind": "tool",
                 "duration_s": entry["duration_s"],
                 "input": entry["args"], "output": output,
-            })
+            }
+            thought = take(entry["tool"])
+            if thought:
+                step["thought"] = thought
+            steps.append(step)
         if final is not None:
-            steps.append({
+            step = {
                 "node": f"{len(steps) + 1}: answer", "kind": "answer",
                 "duration_s": final.pop("duration_s", 0),
                 "input": {"model_calls": len(usage.calls)},
                 "output": final,
                 "usage": usage.totals(),
-            })
+            }
+            thought = take(DeepAgentAnswer.__name__)
+            if thought:
+                step["thought"] = thought
+            steps.append(step)
         return steps
 
     def _answer_from_evidence(self, values: dict, env: ToolEnv, usage: _UsageCallback) -> str:

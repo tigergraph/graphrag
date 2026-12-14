@@ -102,6 +102,28 @@ def _cap_args(args: dict) -> dict:
     return out
 
 
+# Characters of one tool's result kept in the trace, so View Trace shows
+# what came back and not only the summary.
+TRACE_RESULT_CHARS = 2000
+
+
+def _trace_result(out: dict) -> Any:
+    """What the tool returned, for the trace: the result, else the retrieved
+    passages, else the errors. A value whose JSON is longer than
+    TRACE_RESULT_CHARS is kept as that JSON, cut to length. None when the tool
+    returned none of these (for example the schema)."""
+    for key in ("result", "passages", "errors"):
+        if key in out and out[key] is not None:
+            value = out[key]
+            break
+    else:
+        return None
+    text = json.dumps(value, default=str, ensure_ascii=False)
+    if len(text) <= TRACE_RESULT_CHARS:
+        return value
+    return text[:TRACE_RESULT_CHARS] + f"... [{len(text) - TRACE_RESULT_CHARS} more characters]"
+
+
 def _run_tool(env: ToolEnv, name: str, label: str, args: dict, fn: Callable[[], dict]) -> str:
     """Run one tool body, record its trace entry, and return the model-facing
     JSON. A tool never raises to the agent: errors come back as text so the
@@ -120,6 +142,9 @@ def _run_tool(env: ToolEnv, name: str, label: str, args: dict, fn: Callable[[], 
     for key in ("query", "attempts", "budget"):
         if out.get(key):
             entry[key] = out[key]
+    result = _trace_result(out)
+    if result is not None:
+        entry["result"] = result
     env.trace.append(entry)
     model_view = {k: v for k, v in out.items() if k not in ("attempts", "budget")}
     return _dump(model_view, env.max_output_chars)

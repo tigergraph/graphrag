@@ -47,6 +47,7 @@ interface ToolCallEntry {
   durationMs: number;
   input?: string;
   output?: string;
+  thought?: string;
   usage?: TokenUsage & { calls?: LlmCall[] };
 }
 
@@ -161,6 +162,7 @@ function buildTraceFromMessage(message: any, userQuery?: string): TraceData {
     duration_s: number;
     input?: string;
     output?: any;
+    thought?: string;
     usage?: TokenUsage & { calls?: LlmCall[] };
   }[] = qs.agent_steps || [];
 
@@ -173,6 +175,7 @@ function buildTraceFromMessage(message: any, userQuery?: string): TraceData {
         durationMs: Math.round(step.duration_s * 1000),
         input: safeJson(step.input),
         output: safeJson(step.output),
+        thought: typeof step.thought === "string" ? step.thought : undefined,
         usage: step.usage,
       });
     });
@@ -503,6 +506,11 @@ const LogsPanel: FC<{ trace: TraceData }> = ({ trace }) => {
   );
 };
 
+// The first line of a step's thinking, without Markdown bold markers, for the
+// collapsed row.
+const thoughtTitle = (thought: string): string =>
+  (thought.trim().split("\n")[0] || "").replace(/\*\*/g, "").trim();
+
 const ToolCallExpandable: FC<{ tc: ToolCallEntry }> = ({ tc }) => {
   const [open, setOpen] = useState(false);
   return (
@@ -515,8 +523,13 @@ const ToolCallExpandable: FC<{ tc: ToolCallEntry }> = ({ tc }) => {
           <span className="flex items-center justify-center w-7 h-7 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 text-xs font-bold shrink-0">
             {tc.id}
           </span>
-          <span className="text-sm font-semibold truncate">{tc.name}</span>
-          <span className="text-xs text-muted-foreground">{tc.timestamp}</span>
+          <span className="text-sm font-semibold whitespace-nowrap shrink-0">{tc.name}</span>
+          <span className="text-xs text-muted-foreground shrink-0">{tc.timestamp}</span>
+          {tc.thought && (
+            <span className="text-xs text-muted-foreground italic truncate min-w-0" title={tc.thought}>
+              {thoughtTitle(tc.thought)}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2 ml-2 shrink-0">
           {tc.usage && tc.usage.total_tokens > 0 && (
@@ -570,6 +583,18 @@ const ToolCallExpandable: FC<{ tc: ToolCallEntry }> = ({ tc }) => {
                     {formatCallerNames(tc.usage.calls)}
                   </div>
                 )}
+            </div>
+          )}
+          {tc.thought && (
+            <div>
+              <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1">
+                Thinking
+              </p>
+              <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm rounded-lg p-3 whitespace-pre-wrap [overflow-wrap:anywhere] max-h-[300px] overflow-auto">
+                {tc.thought.split(/\*\*([^*]+)\*\*/g).map((part, i) =>
+                  i % 2 ? <strong key={i}>{part}</strong> : part,
+                )}
+              </div>
             </div>
           )}
           <div>
