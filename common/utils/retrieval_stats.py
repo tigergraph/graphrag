@@ -17,10 +17,12 @@
 import re
 from dataclasses import dataclass
 
-# DocumentChunk ids are "<document id>_chunk_<n>"; every other entry (entity
-# text, community summaries, whole documents, the community
-# ``Similarity_Context``) is counted separately.
-_CHUNK_ID = re.compile(r"_chunk_\d+$")
+# DocumentChunk ids are "<document id>_chunk_<n>" for uploaded documents.
+# Connector chunks use "<record id>:chunk:<...>", and Jira issue facts use
+# "<issue id>:fact:<n>:<hash>". Every other entry (entity text, community
+# summaries, whole documents, the community ``Similarity_Context``) is counted
+# separately.
+_CHUNK_ID = re.compile(r"_chunk_\d+$|:chunk:|:fact:\d+:")
 
 
 @dataclass

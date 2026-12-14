@@ -66,6 +66,20 @@ class TestRetrievalLog(unittest.TestCase):
             f"{Q} retrieved 1 chunk(s), 10 chars; 2 other entries, 350 chars",
         )
 
+    def test_connector_chunk_ids_are_chunks(self):
+        from common.utils.retrieval_stats import describe_retrieval
+        fr = {
+            "confluence:example.atlassian.net:chunk:page:5299208193:4": ["a" * 10],
+            "zendesk:example:ticket:60269:chunk:0:5aa1f39a542b": ["b" * 20],
+            "jira:abc-1:comment:77:chunk:0:0123456789ab": ["c" * 30],
+            "jira:abc-1:issue:fact:0:36e6be8a61a7": ["d" * 40],
+            "Kubernetes": ["e" * 5],
+        }
+        self.assertEqual(
+            describe_retrieval(Q, fr),
+            f"{Q} retrieved 4 chunk(s), 100 chars; 1 other entry, 5 chars",
+        )
+
     def test_retriever_logs_after_the_query(self):
         try:
             from supportai.retrievers.BaseRetriever import BaseRetriever
