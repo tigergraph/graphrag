@@ -18,7 +18,7 @@ from connectors.upsert import upsert_payload
 from .client import COMMENT_FETCH_WORKERS, ZendeskAPIError, ZendeskClient
 from .config import ZendeskDataSource
 from .linking import LinkReconciliationResult, reconcile_links
-from .mapper import MappedChunk, MappedTicket, ZendeskMapper
+from .mapper import MappedChunk, MappedTicket, ZendeskMapper, _content_hash
 from .schema import zendesk_schema_status
 from .state import ZendeskSourceStore
 
@@ -67,6 +67,7 @@ class ZendeskSyncService:
             self.store.update_runtime_state(self.graphname, self.source)
             mapper = ZendeskMapper(self.source, graphname=self.graphname)
             try:
+                self._requester_ids, self._organization_ids = self._resolve_filters()
                 tickets_upserted, comments_upserted = self._retry_failed_tickets(
                     mapper
                 )
@@ -116,6 +117,8 @@ class ZendeskSyncService:
         for ticket_id in pending:
             try:
                 ticket = self.client.ticket(ticket_id)
+                if not self._keep(ticket):
+                    continue
                 comments, failed = self._comments_for([ticket])
                 if failed:
                     still_failed.append(str(ticket_id))
@@ -282,7 +285,53 @@ class ZendeskSyncService:
             if hashes.get(vertex_id) and created.get(vertex_id)
         }
 
+    def _resolve_filters(self) -> tuple[set[str] | None, set[str] | None]:
+        """Zendesk ids for the requester and organization filters, or None
+        when a filter is not set. A value with no match is logged; with
+        "include" it then matches no ticket."""
+        scope = self.source.scope
+        requesters = organizations = None
+        if scope.requester_emails:
+            found = self.client.user_ids_for_emails(scope.requester_emails)
+            self._warn_missing("requester", found)
+            requesters = {value for ids in found.values() for value in ids}
+        if scope.organizations:
+            found = self.client.organization_ids_for_names(scope.organizations)
+            self._warn_missing("organization", found)
+            organizations = {value for ids in found.values() for value in ids}
+        return requesters, organizations
+
+    def _warn_missing(self, what: str, found: dict[str, list[str]]) -> None:
+        missing = [value for value, ids in found.items() if not ids]
+        if missing:
+            logger.warning(
+                "Zendesk source %s: no %s found for %s",
+                self.source.id,
+                what,
+                ", ".join(missing),
+            )
+
+    @staticmethod
+    def _passes(value: Any, ids: set[str] | None, mode: str) -> bool:
+        if ids is None:
+            return True
+        matched = value is not None and str(value) in ids
+        return matched if mode == "include" else not matched
+
     def _keep(self, ticket: dict[str, Any]) -> bool:
+        scope = self.source.scope
+        if not self._passes(
+            ticket.get("requester_id"),
+            getattr(self, "_requester_ids", None),
+            scope.requester_filter,
+        ):
+            return False
+        if not self._passes(
+            ticket.get("organization_id"),
+            getattr(self, "_organization_ids", None),
+            scope.organization_filter,
+        ):
+            return False
         statuses = {status.casefold() for status in self.source.scope.statuses}
         if statuses and str(ticket.get("status") or "").casefold() not in statuses:
             return False
@@ -440,8 +489,12 @@ class ZendeskSyncService:
         changed_comments: list[tuple[MappedTicket, Any]] = []
         for item in mapped:
             edges.extend(item.edges)
-            ticket_changed = ticket_hashes.get(item.vertex_id, "") != item.content_hash
-            if ticket_changed and ticket_hashes.get(item.vertex_id, ""):
+            stored = ticket_hashes.get(item.vertex_id, "")
+            ticket_changed = not stored or stored not in (
+                item.content_hash,
+                _legacy_ticket_hash(item, comment_hashes),
+            )
+            if ticket_changed and stored:
                 self._delete_chunks("ZendeskTicket", item.vertex_id)
             if ticket_changed:
                 changed_tickets.append(item)
@@ -705,3 +758,16 @@ def _parse_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _legacy_ticket_hash(item: MappedTicket, comment_hashes: dict[str, str]) -> str:
+    """The ticket hash in the form ingests stored before comments were
+    compared on their own: the ticket fields plus the bodies of the comments
+    it had then. Those are the comments already stored unchanged, so a new
+    comment does not make an unchanged ticket look changed."""
+    bodies = [
+        comment.body
+        for comment in item.comments
+        if comment_hashes.get(comment.vertex_id) == comment.content_hash
+    ]
+    return _content_hash({**item.hash_fields, "comments": bodies})

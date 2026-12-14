@@ -119,14 +119,25 @@ def ticket_search_query(source: ZendeskDataSource) -> str:
     updated_after = source.scope.updated_after
     if updated_after is not None:
         parts.append(f"updated>={updated_after.date().isoformat()}")
-    statuses = list(source.scope.statuses)
-    if len(statuses) == 1:
-        parts.append(f"status:{statuses[0]}")
-    elif statuses:
-        parts.append(
-            "(" + " OR ".join(f"status:{status}" for status in statuses) + ")"
+    parts.extend(_filter_terms("status", list(source.scope.statuses), "include"))
+    scope = source.scope
+    parts.extend(_filter_terms("requester", scope.requester_emails, scope.requester_filter))
+    parts.extend(
+        _filter_terms(
+            "organization",
+            [f'"{name}"' for name in scope.organizations],
+            scope.organization_filter,
         )
+    )
     return " ".join(parts)
+
+
+def _filter_terms(keyword: str, values: list[str], mode: str) -> list[str]:
+    """Zendesk search terms for one filter. Zendesk matches any of several
+    values of the same keyword (``status:open status:pending``); it returns
+    nothing for ``(a OR b)``. Excluded values are each negated."""
+    sign = "-" if mode == "exclude" else ""
+    return [f"{sign}{keyword}:{value}" for value in values]
 
 
 def _latest_ticket_time(tickets: list[dict[str, Any]]) -> int | None:
@@ -365,6 +376,36 @@ class ZendeskClient:
                 params={"ids": ",".join(batch)},
             ) or {}
             found.extend(payload.get("users") or [])
+        return found
+
+    def user_ids_for_emails(self, emails: list[str]) -> dict[str, list[str]]:
+        """Zendesk user ids per email. An email with no user maps to []."""
+        found: dict[str, list[str]] = {}
+        for email in emails:
+            payload = self._request(
+                "GET", "/api/v2/users/search.json", params={"query": email}
+            ) or {}
+            found[email] = [
+                str(user.get("id"))
+                for user in payload.get("users") or []
+                if str(user.get("email") or "").strip().lower() == email
+                and user.get("id") is not None
+            ]
+        return found
+
+    def organization_ids_for_names(self, names: list[str]) -> dict[str, list[str]]:
+        """Zendesk organization ids per name (exact, case-insensitive)."""
+        found: dict[str, list[str]] = {}
+        for name in names:
+            payload = self._request(
+                "GET", "/api/v2/organizations/search.json", params={"name": name}
+            ) or {}
+            found[name] = [
+                str(row.get("id"))
+                for row in payload.get("organizations") or []
+                if str(row.get("name") or "").strip().casefold() == name.casefold()
+                and row.get("id") is not None
+            ]
         return found
 
     def _show_many(self, path: str, ids: list[str], key: str) -> list[dict[str, Any]]:

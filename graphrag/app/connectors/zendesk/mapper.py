@@ -68,6 +68,7 @@ class MappedComment:
     vertex_id: str
     content_hash: str
     chunks: list[MappedChunk] = field(default_factory=list)
+    body: str = ""
 
 
 @dataclass
@@ -79,6 +80,10 @@ class MappedTicket:
     edges: list[EdgeRecord]
     ticket_chunks: list[MappedChunk]
     comments: list[MappedComment]
+    # The fields the ticket hash covers. Ingests before comments were
+    # compared on their own stored a hash of these plus every comment body;
+    # the sync rebuilds that form to recognise an unchanged ticket.
+    hash_fields: dict = field(default_factory=dict)
 
 
 def ticket_vertex_id(subdomain: str, ticket_id: str) -> str:
@@ -254,23 +259,24 @@ class ZendeskMapper:
                     vertex_id=comment_vertex,
                     content_hash=comment_hash,
                     chunks=self._chunks(comment_vertex, comment_text),
+                    body=body,
                 )
             )
             self._add_attachments(vertices, comment, ticket_id)
 
         self._add_changes(vertices, edges, ticket_id, audits or [], users_by_id)
 
-        ticket_hash = _content_hash(
-            {
-                "subject": subject,
-                "description": description,
-                "status": status,
-                "priority": priority,
-                "ticket_type": ticket_type,
-                "tags": tags,
-                "comments": comment_bodies,
-            }
-        )
+        # Comments are hashed and embedded on their own, so a new comment
+        # does not re-embed the ticket text.
+        ticket_fields = {
+            "subject": subject,
+            "description": description,
+            "status": status,
+            "priority": priority,
+            "ticket_type": ticket_type,
+            "tags": tags,
+        }
+        ticket_hash = _content_hash(ticket_fields)
         ticket_vertex = vertices[0]
         ticket_attributes = dict(ticket_vertex.attributes)
         ticket_attributes["content_hash"] = ticket_hash
@@ -290,6 +296,7 @@ class ZendeskMapper:
             edges=edges,
             ticket_chunks=self._chunks(vertex_id, ticket_text),
             comments=mapped_comments,
+            hash_fields=ticket_fields,
         )
 
     def _add_person(

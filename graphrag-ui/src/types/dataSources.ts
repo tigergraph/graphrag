@@ -55,6 +55,10 @@ export interface ZendeskSource {
     statuses?: ZendeskTicketStatus[];
     include_comments?: boolean;
     jira_integration_external_id?: string | null;
+    requester_emails?: string[];
+    requester_filter?: "include" | "exclude";
+    organizations?: string[];
+    organization_filter?: "include" | "exclude";
   };
   sync: {
     overlap_seconds: number;

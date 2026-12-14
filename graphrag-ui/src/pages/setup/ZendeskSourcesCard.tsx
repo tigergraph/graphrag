@@ -64,6 +64,10 @@ const emptySource = (): ZendeskSource => ({
     statuses: [],
     include_comments: true,
     jira_integration_external_id: null,
+    requester_emails: [],
+    requester_filter: "exclude",
+    organizations: [],
+    organization_filter: "exclude",
   },
   sync: { overlap_seconds: 120, last_ticket_count: 0 },
 });
@@ -857,6 +861,59 @@ const ZendeskSourcesCard: React.FC<{ graph: string }> = ({ graph }) => {
                     })}
                   </div>
                 </div>
+                {(
+                  [
+                    {
+                      label: "Requesters",
+                      listKey: "requester_emails",
+                      modeKey: "requester_filter",
+                      placeholder: "Comma-separated emails, for example monitoring@acme.com",
+                    },
+                    {
+                      label: "Organizations",
+                      listKey: "organizations",
+                      modeKey: "organization_filter",
+                      placeholder: "Comma-separated organization names, for example Acme Inc",
+                    },
+                  ] as const
+                ).map((filter) => (
+                  <div key={filter.listKey} className="md:col-span-2">
+                    <label className={labelClass}>{filter.label}</label>
+                    <div className="flex gap-2">
+                      <select
+                        aria-label={`${filter.label} filter`}
+                        value={editing.scope[filter.modeKey] || "exclude"}
+                        onChange={(event) =>
+                          patch({
+                            scope: {
+                              ...editing.scope,
+                              [filter.modeKey]: event.target.value as "include" | "exclude",
+                            },
+                          })
+                        }
+                        className={`${inputClass} w-40 rounded-md border px-2 text-sm`}
+                      >
+                        <option value="exclude">Exclude</option>
+                        <option value="include">Only include</option>
+                      </select>
+                      <Input
+                        value={(editing.scope[filter.listKey] || []).join(",")}
+                        onChange={(event) =>
+                          patch({
+                            scope: {
+                              ...editing.scope,
+                              [filter.listKey]: event.target.value
+                                ? event.target.value.split(",")
+                                : [],
+                            },
+                          })
+                        }
+                        className={inputClass}
+                        placeholder={`Optional. ${filter.placeholder}`}
+                      />
+                    </div>
+                  </div>
+                ))}
                 <div className="md:col-span-2 flex justify-end">
                   <Button variant="outline" onClick={previewCount} disabled={!!busy}>
                     {busy === "count" && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}

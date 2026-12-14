@@ -344,6 +344,26 @@ class FakeClient:
     def audits(self, ticket_id):
         return []
 
+    def organization_ids_for_names(self, names):
+        return {
+            name: [
+                str(row["id"])
+                for row in self.organization_rows
+                if str(row.get("name") or "").casefold() == name.casefold()
+            ]
+            for name in names
+        }
+
+    def user_ids_for_emails(self, emails):
+        return {
+            email: [
+                str(user["id"])
+                for user in self.user_rows
+                if str(user.get("email") or "").lower() == email
+            ]
+            for email in emails
+        }
+
     def iter_jira_link_pages(self):
         if isinstance(self.link_pages, Exception):
             raise self.link_pages
@@ -588,7 +608,7 @@ def test_search_query_and_export_start_follow_scope():
     assert ticket_search_query(configured) == "type:ticket updated>=2026-10-01 status:open"
     several = source()
     several.scope.statuses = ["open", "pending"]
-    assert "status:open OR status:pending" in ticket_search_query(several)
+    assert ticket_search_query(several).endswith("status:open status:pending")
     assert export_start_time(source()) == int(
         datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp()
     )
@@ -1090,3 +1110,242 @@ def test_resume_skips_tickets_that_are_already_stored(tmp_path, monkeypatch):
     ZendeskSyncService("TestGraph", saved, graph, store=store, client=resume).run()
     assert set(resume.comment_calls) == {"10", "12"}
     assert "11" not in resume.comment_calls
+
+
+def test_requester_and_organization_filters_build_the_count_query():
+    base = {"statuses": ["open"], "updated_after": "2026-10-01T00:00:00Z"}
+    excluded = source(
+        scope={
+            **base,
+            "requester_emails": [" Monitor@Acme.com ", "", "monitor@acme.com"],
+            "organizations": ["  Acme   Inc "],
+        }
+    )
+    assert excluded.scope.requester_emails == ["monitor@acme.com"]
+    assert excluded.scope.organizations == ["Acme Inc"]
+    assert ticket_search_query(excluded) == (
+        'type:ticket updated>=2026-10-01 status:open -requester:monitor@acme.com '
+        '-organization:"Acme Inc"'
+    )
+    included = source(
+        scope={
+            **base,
+            "requester_emails": ["a@acme.com", "b@acme.com"],
+            "requester_filter": "include",
+            "organizations": ["Acme"],
+            "organization_filter": "include",
+        }
+    )
+    assert ticket_search_query(included) == (
+        'type:ticket updated>=2026-10-01 status:open '
+        'requester:a@acme.com requester:b@acme.com organization:"Acme"'
+    )
+    with pytest.raises(ValueError):
+        source(scope={"requester_emails": ["not an email"]})
+    with pytest.raises(ValueError):
+        source(scope={"requester_filter": "maybe"})
+
+
+def test_first_version_exclude_field_still_loads():
+    old = source(scope={"exclude_requester_emails": ["monitor@acme.com"]})
+    assert old.scope.requester_emails == ["monitor@acme.com"]
+    assert old.scope.requester_filter == "exclude"
+
+
+def _filtered_run(tmp_path, monkeypatch, scope):
+    _install_sync_patches(monkeypatch)
+    store = ZendeskSourceStore(str(tmp_path))
+    saved = store.upsert(
+        "TestGraph",
+        source(scope={"statuses": ["open"], "updated_after": "2026-10-01T00:00:00Z", **scope}),
+    )
+    graph = Graph()
+    client = FakeClient(
+        pages=[(
+            [
+                _ticket(10, organization_id=100),
+                _ticket(11, requester_id=9),
+                _ticket(12, organization_id=200),
+            ],
+            1700000000,
+            True,
+            None,
+        )],
+        comments={},
+        users=[
+            {"id": 7, "name": "Ada", "email": "ada@acme.com"},
+            {"id": 9, "name": "Monitor", "email": "monitor@acme.com"},
+        ],
+        organizations=[{"id": 100, "name": "Acme"}, {"id": 200, "name": "Globex"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=client).run()
+    return {
+        vertex_id.rsplit(":", 1)[-1]
+        for vertex_type, vertex_id in graph.present
+        if vertex_type == "ZendeskTicket"
+    }
+
+
+def test_sync_excludes_a_requester(tmp_path, monkeypatch):
+    kept = _filtered_run(tmp_path, monkeypatch, {"requester_emails": ["monitor@acme.com"]})
+    assert kept == {"10", "12"}
+
+
+def test_sync_includes_only_a_requester(tmp_path, monkeypatch):
+    kept = _filtered_run(
+        tmp_path, monkeypatch,
+        {"requester_emails": ["monitor@acme.com"], "requester_filter": "include"},
+    )
+    assert kept == {"11"}
+
+
+def test_sync_filters_by_organization(tmp_path, monkeypatch):
+    only_acme = _filtered_run(
+        tmp_path / "a", monkeypatch,
+        {"organizations": ["acme"], "organization_filter": "include"},
+    )
+    assert only_acme == {"10"}
+    not_globex = _filtered_run(tmp_path / "b", monkeypatch, {"organizations": ["Globex"]})
+    assert not_globex == {"10", "11"}
+
+
+def test_include_filter_with_no_match_ingests_nothing(tmp_path, monkeypatch):
+    kept = _filtered_run(
+        tmp_path, monkeypatch,
+        {"requester_emails": ["nobody@acme.com"], "requester_filter": "include"},
+    )
+    assert kept == set()
+
+
+def test_new_comment_on_an_ingested_ticket_is_ingested_on_the_next_run(
+    tmp_path, monkeypatch
+):
+    embeddings = _install_sync_patches(monkeypatch)
+    store = ZendeskSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    graph = Graph()
+    first = FakeClient(
+        pages=[([_ticket(10)], 1700000000, True, None)],
+        comments={"10": [{"id": 3, "author_id": 7, "body": "First reply"}]},
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=first).run()
+    before = len(embeddings.added)
+    saved = store.get("TestGraph", "zendesk-acme")
+    # A new comment moves the ticket's updated_at past the checkpoint.
+    second = FakeClient(
+        pages=[([_ticket(10, updated_at="2026-10-05T00:00:00Z")], 1700000000, True, None)],
+        comments={
+            "10": [
+                {"id": 3, "author_id": 7, "body": "First reply"},
+                {"id": 4, "author_id": 7, "body": "Second reply"},
+            ]
+        },
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=second).run()
+    assert second.comment_calls == ["10"]
+    assert ("ZendeskComment", "zendesk:acme:comment:4") in graph.present
+    new_texts = [
+        text
+        for batch, _metadatas in embeddings.added[before:]
+        for text, _meta in batch
+    ]
+    assert any("Second reply" in text for text in new_texts)
+    # Only the new comment is embedded: not the unchanged ticket text or the
+    # comment that was already there.
+    assert not any("Login fails" in text for text in new_texts)
+    assert not any("First reply" in text for text in new_texts)
+
+
+def test_ticket_stored_with_the_old_hash_is_not_embedded_again(
+    tmp_path, monkeypatch
+):
+    from connectors.zendesk.mapper import _content_hash
+
+    embeddings = _install_sync_patches(monkeypatch)
+    store = ZendeskSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    graph = Graph()
+    client = FakeClient(
+        pages=[([_ticket(10)], 1700000000, True, None)],
+        comments={"10": [{"id": 3, "author_id": 7, "body": "First reply"}]},
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=client).run()
+    # Ingests before this change stored a ticket hash that also covered the
+    # comment bodies.
+    graph.attrs[("ZendeskTicket", "zendesk:acme:ticket:10")]["content_hash"] = (
+        _content_hash(
+            {
+                "subject": "Login fails",
+                "description": "See https://acme.atlassian.net/browse/PAY-1",
+                "status": "open",
+                "priority": "",
+                "ticket_type": "",
+                "tags": "",
+                "comments": ["First reply"],
+            }
+        )
+    )
+    before = len(embeddings.added)
+    saved = store.get("TestGraph", "zendesk-acme")
+    again = FakeClient(
+        pages=[([_ticket(10, updated_at="2026-10-05T00:00:00Z")], 1700000000, True, None)],
+        comments={"10": [{"id": 3, "author_id": 7, "body": "First reply"}]},
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=again).run()
+    assert embeddings.added[before:] == []
+
+
+def test_old_hash_ticket_with_a_new_comment_embeds_only_that_comment(
+    tmp_path, monkeypatch
+):
+    from connectors.zendesk.mapper import _content_hash
+
+    embeddings = _install_sync_patches(monkeypatch)
+    store = ZendeskSourceStore(str(tmp_path))
+    saved = store.upsert("TestGraph", source())
+    graph = Graph()
+    client = FakeClient(
+        pages=[([_ticket(10)], 1700000000, True, None)],
+        comments={"10": [{"id": 3, "author_id": 7, "body": "First reply"}]},
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=client).run()
+    # The hash an earlier ingest stored: ticket fields plus its one comment.
+    graph.attrs[("ZendeskTicket", "zendesk:acme:ticket:10")]["content_hash"] = (
+        _content_hash(
+            {
+                "subject": "Login fails",
+                "description": "See https://acme.atlassian.net/browse/PAY-1",
+                "status": "open",
+                "priority": "",
+                "ticket_type": "",
+                "tags": "",
+                "comments": ["First reply"],
+            }
+        )
+    )
+    before = len(embeddings.added)
+    saved = store.get("TestGraph", "zendesk-acme")
+    again = FakeClient(
+        pages=[([_ticket(10, updated_at="2026-10-05T00:00:00Z")], 1700000000, True, None)],
+        comments={
+            "10": [
+                {"id": 3, "author_id": 7, "body": "First reply"},
+                {"id": 4, "author_id": 7, "body": "Second reply"},
+            ]
+        },
+        users=[{"id": 7, "name": "Ada"}],
+    )
+    ZendeskSyncService("TestGraph", saved, graph, store=store, client=again).run()
+    new_texts = [
+        text
+        for batch, _metadatas in embeddings.added[before:]
+        for text, _meta in batch
+    ]
+    assert any("Second reply" in text for text in new_texts)
+    assert not any("Login fails" in text for text in new_texts)
+    assert not any("First reply" in text for text in new_texts)

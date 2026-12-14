@@ -13,6 +13,7 @@ SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SUBDOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 EXTERNAL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TicketStatus = Literal["new", "open", "pending", "hold", "solved", "closed"]
+FilterMode = Literal["include", "exclude"]
 
 
 class ZendeskConnection(BaseModel):
@@ -45,6 +46,47 @@ class ZendeskScope(BaseModel):
     updated_after: datetime | None = None
     statuses: list[TicketStatus] = Field(default_factory=list)
     jira_integration_external_id: str | None = None
+    # Requester and organization filters. "include" keeps only tickets that
+    # match a listed value; "exclude" drops them, for example the account
+    # that internal monitoring opens tickets with.
+    requester_emails: list[str] = Field(default_factory=list)
+    requester_filter: FilterMode = "exclude"
+    organizations: list[str] = Field(default_factory=list)
+    organization_filter: FilterMode = "exclude"
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_exclude_requester_emails(cls, data):
+        # Saved by the first version of the requester filter.
+        if isinstance(data, dict) and "exclude_requester_emails" in data:
+            data = dict(data)
+            emails = data.pop("exclude_requester_emails") or []
+            if emails and not data.get("requester_emails"):
+                data["requester_emails"] = emails
+                data["requester_filter"] = "exclude"
+        return data
+
+    @field_validator("requester_emails")
+    @classmethod
+    def normalize_requester_emails(cls, values: list[str]) -> list[str]:
+        emails: list[str] = []
+        for value in values:
+            email = str(value or "").strip().lower()
+            if not email:
+                continue
+            if "@" not in email or any(ch.isspace() for ch in email):
+                raise ValueError(f"requester_emails: {value!r} is not an email")
+            emails.append(email)
+        return list(dict.fromkeys(emails))
+
+    @field_validator("organizations")
+    @classmethod
+    def normalize_organizations(cls, values: list[str]) -> list[str]:
+        names = [" ".join(str(value or "").split()) for value in values]
+        names = [name for name in names if name]
+        if any('"' in name for name in names):
+            raise ValueError("organizations: names cannot contain double quotes")
+        return list(dict.fromkeys(names))
 
     @field_validator("statuses")
     @classmethod
