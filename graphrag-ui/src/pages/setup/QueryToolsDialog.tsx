@@ -290,6 +290,12 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
           param_descriptions: changedParams,
         }),
       });
+      if (data.status === "creating") {
+        // TigerGraph creates the query once another install ends; the page
+        // asks for the outcome without blocking.
+        waitForInstall(graph, n, "", true);
+        return;
+      }
       if (data.status === "installing") {
         // The query was created with its description and installs in the
         // background; the page asks for the outcome without blocking.
@@ -322,11 +328,16 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
     }
   };
 
-  const waitForInstall = async (g: string, n: string, note = "") => {
+  const waitForInstall = async (g: string, n: string, note = "", creating = false) => {
     pollRun.current += 1;
     const run = pollRun.current;
-    setInstallStatus("installing");
-    setMessage(`${note}Installing the query. This could take a few minutes…`);
+    const installingMessage = `${note}Installing the query. This could take a few minutes…`;
+    setInstallStatus(creating ? "creating" : "installing");
+    setMessage(
+      creating
+        ? "Creating the query. TigerGraph is installing another query; the query is created when that install ends…"
+        : installingMessage
+    );
     const deadline = Date.now() + 35 * 60 * 1000;
     const url = `/ui/${g}/query_descriptions/${encodeURIComponent(n)}/install`;
     let failures = 0;
@@ -344,15 +355,44 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
         state = { status: "unknown" };
       }
       if (pollRun.current !== run) return;
-      if (state.status !== "installing") break;
+      if (state.status === "installing" && creating) {
+        creating = false;
+        setNewMode(false);
+        setInstalledNames(null);
+        await loadQuery(n, true);
+        if (pollRun.current !== run) return;
+        setInstallStatus("installing");
+        setMessage(
+          "✅ Created the query and saved its description. Describe its parameters below and save again if it has any. " +
+            "Installing the query. This could take a few minutes…"
+        );
+      }
+      if (state.status !== "installing" && state.status !== "creating") break;
     }
     if (pollRun.current !== run) return;
-    if (state.status === "done") {
+    if (state.status === "create_failed") {
+      setInstallStatus("");
+      setMessage(`Save failed: ${state.error || "the query was not created."}`);
+    } else if (creating && state.status === "not_installed") {
+      setNewMode(false);
+      setInstalledNames(null);
+      await loadQuery(n, true);
+      setMessage(
+        "✅ Saved. The query was created. Describe its parameters below and save again if it has any. " +
+          "It is not a tool yet: register it on the Register tab."
+      );
+    } else if (creating && state.status === "missing") {
+      setInstallStatus("");
+      setMessage("The query was not created. Save it again.");
+    } else if (state.status === "done") {
       await loadQuery(n, true);
       setMessage("✅ The query is installed.");
     } else if (state.status === "failed") {
       setInstallStatus("failed");
       setMessage(`Install failed: ${state.error || "the query was not installed."}`);
+    } else if (state.status === "creating") {
+      setInstallStatus("");
+      setMessage("Could not confirm that the query was created. Open the query again later.");
     } else if (state.status === "installing" || state.status === "unknown") {
       setMessage("Could not confirm the install. It may still be running; open the query again later.");
     } else {
@@ -628,6 +668,11 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                           {statusBadge(m.status)}
                           {m.installed !== undefined && (
                             <span
+                              title={
+                                m.installed
+                                  ? "The query is installed on TigerGraph."
+                                  : "The query runs without being installed, which is slower. Install it on the Describe tab."
+                              }
                               className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded ${
                                 m.installed
                                   ? "bg-gray-100 text-gray-700 dark:bg-[#3D3D3D] dark:text-[#D9D9D9]"
@@ -930,10 +975,10 @@ const QueryToolsDialog: React.FC<Props> = ({ open, onOpenChange, graphs }) => {
                   <div className="flex gap-2">
                     <Button
                       onClick={saveDescription}
-                      disabled={disabled}
+                      disabled={disabled || installStatus === "creating"}
                       className="gradient text-white"
                     >
-                      {busy === "save" ? (
+                      {busy === "save" || installStatus === "creating" ? (
                         <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                       ) : null}
                       {isNewQuery ? "Create query and save description" : "Save description"}

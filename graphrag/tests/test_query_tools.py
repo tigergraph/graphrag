@@ -4,6 +4,7 @@ stored tool list and admin registration (stage 2)."""
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -466,22 +467,35 @@ class TestNewQueryInstallsInTheBackground(unittest.TestCase):
 
     def test_a_new_query_is_created_without_installing_by_default(self):
         with mock.patch.object(qt, "write_description") as write, \
-                mock.patch.object(self.ui.threading, "Thread") as thread:
+                mock.patch.object(self.ui, "_install_query") as install:
             out = self._save(FakeConn({}))
         self.assertEqual(out["status"], "not_installed")
         write.assert_called_once()
-        thread.assert_not_called()
+        install.assert_not_called()
         self.assertNotIn(("G", "orders"), self.ui._query_installs)
 
     def test_the_description_is_saved_before_the_install_starts(self):
         order = []
         with mock.patch.object(qt, "write_description", side_effect=lambda *a, **k: order.append("describe")), \
-                mock.patch.object(self.ui.threading, "Thread") as thread:
-            thread.return_value.start.side_effect = lambda: order.append("install")
+                mock.patch.object(self.ui, "_install_query", side_effect=lambda *a, **k: order.append("install")):
             out = self._save(FakeConn({}), create=lambda *a, **k: order.append("create"), install=True)
+            for _ in range(100):
+                if "install" in order:
+                    break
+                time.sleep(0.01)
         self.assertEqual(out["status"], "installing")
         self.assertEqual(order, ["create", "describe", "install"])
         self.assertEqual(self._status(FakeConn({}, created={"orders"}, installed=set()))["status"], "installing")
+
+    def test_a_save_does_not_wait_for_the_install(self):
+        release = threading.Event()
+        with mock.patch.object(qt, "write_description"), \
+                mock.patch.object(self.ui, "_install_query", side_effect=lambda *a, **k: release.wait(5)):
+            started = time.time()
+            out = self._save(FakeConn({}), install=True)
+            release.set()
+        self.assertEqual(out["status"], "installing")
+        self.assertLess(time.time() - started, 2)
 
     def test_a_failed_install_is_reported(self):
         self.ui._query_installs[("G", "orders")] = {"status": "installing"}
@@ -496,22 +510,62 @@ class TestNewQueryInstallsInTheBackground(unittest.TestCase):
 
         def create(*args, **kwargs):
             # A second request arrives while the first one creates the query.
-            with self.assertRaises(HTTPException) as ctx:
+            try:
                 self._save(FakeConn({}))
-            inner["status"] = ctx.exception.status_code
+            except HTTPException as exc:
+                inner["status"] = exc.status_code
 
         with mock.patch.object(qt, "write_description"), \
-                mock.patch.object(self.ui.threading, "Thread"):
+                mock.patch.object(self.ui, "_install_query"):
             self._save(FakeConn({}), create=create, install=True)
-        self.assertEqual(inner["status"], 409)
+        self.assertEqual(inner.get("status"), 409)
 
     def test_a_failed_create_can_be_saved_again(self):
         def create(*args, **kwargs):
             raise HTTPException(status_code=400, detail="bad GSQL")
 
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(HTTPException) as ctx:
             self._save(FakeConn({}), create=create, install=True)
+        self.assertEqual(ctx.exception.detail, "bad GSQL")
         self.assertNotIn(("G", "orders"), self.ui._query_installs)
+
+    def test_a_slow_create_goes_on_in_the_background(self):
+        # TigerGraph creates a query only after another install ends.
+        release = threading.Event()
+        with mock.patch.object(self.ui, "CREATE_WAIT_SECONDS", 0.05), \
+                mock.patch.object(qt, "write_description") as write:
+            out = self._save(FakeConn({}), create=lambda *a, **k: release.wait(5))
+            self.assertEqual(out["status"], "creating")
+            self.assertEqual(self._status(FakeConn({}))["status"], "creating")
+            with self.assertRaises(HTTPException) as ctx:
+                self._save(FakeConn({}))
+            self.assertEqual(ctx.exception.status_code, 409)
+            release.set()
+            for _ in range(100):
+                if ("G", "orders") not in self.ui._query_installs:
+                    break
+                time.sleep(0.01)
+        write.assert_called_once()
+        self.assertEqual(self._status(FakeConn({}, created={"orders"}, installed=set()))["status"],
+                         "not_installed")
+
+    def test_a_slow_create_that_fails_is_reported_once(self):
+        release = threading.Event()
+
+        def create(*args, **kwargs):
+            release.wait(5)
+            raise HTTPException(status_code=400, detail="bad GSQL")
+
+        with mock.patch.object(self.ui, "CREATE_WAIT_SECONDS", 0.05):
+            self.assertEqual(self._save(FakeConn({}), create=create)["status"], "creating")
+            release.set()
+            for _ in range(100):
+                if self.ui._query_installs.get(("G", "orders"), {}).get("status") == "create_failed":
+                    break
+                time.sleep(0.01)
+        state = self._status(FakeConn({}))
+        self.assertEqual((state["status"], state["error"]), ("create_failed", "bad GSQL"))
+        self.assertEqual(self._status(FakeConn({}))["status"], "missing")
 
     def test_the_state_comes_from_tigergraph(self):
         self.assertEqual(self._status(FakeConn({"orders": ORDERS}))["status"], "done")

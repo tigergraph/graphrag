@@ -92,8 +92,7 @@ GRAPH_ANALYST_PROMPT = """\
 You are a graph data analyst for the TigerGraph knowledge graph "{graphname}". \
 You answer one focused question from structured graph data. Read \
 get_graph_schema first, then use the exact TigerGraph tools (counts, vertex and \
-edge lookups) or query_graph{cypher_hint}. When a registered query (a tool named graphrag__gsql__*) \
-has a description that matches the question, call it. Check \
+edge lookups) or query_graph{cypher_hint}.{registered_rule} Check \
 list_installed_queries for analytics. Change approach when a result is empty. Never invent values. Reply \
 with the facts you found (values, names, ids) and the queries that produced \
 them, or state clearly that the data is not in the graph."""
@@ -177,9 +176,19 @@ def main_prompt(graphname: str, today: str, use_cypher: bool,
     )
 
 
-def graph_analyst_prompt(graphname: str, use_cypher: bool) -> str:
-    return GRAPH_ANALYST_PROMPT.format(graphname=graphname,
-                                       cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT)
+ANALYST_REGISTERED_RULE = (
+    " When a registered query (a tool named graphrag__gsql__*) has a description"
+    " that matches the question, call it."
+)
+
+
+def graph_analyst_prompt(graphname: str, use_cypher: bool,
+                         registered_queries: bool = False) -> str:
+    return GRAPH_ANALYST_PROMPT.format(
+        graphname=graphname,
+        cypher_hint=CYPHER_HINT if use_cypher else GSQL_HINT,
+        registered_rule=ANALYST_REGISTERED_RULE if registered_queries else "",
+    )
 
 
 def document_researcher_prompt(graphname: str, keyword_search: bool = False) -> str:
