@@ -185,50 +185,38 @@ def _normalize_roles(raw_roles: str) -> list[str]:
 
 
 def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[str]], str]:
-    """Single-pass parser for ``SHOW USER`` output. Returns
-    ``(global_roles, graph_roles, current_user)`` where ``current_user``
-    is the username flagged by TG's ``*`` marker (the effective user
-    for the session that ran the call). Roles are extracted only from
-    that ``*``-marked block.
+    """Parse ``SHOW USER`` output into ``(global_roles, graph_roles,
+    current_user)`` for the user who ran it.
 
-    Returning the resolved user lets callers handle the case where the
-    login name was a sentinel like ``__GSQL__secret`` and the real
-    identity is whoever the secret belongs to.
+    TigerGraph lists every user, with ``*`` before the caller, only for a
+    superuser. Any other user gets one block, their own, without the ``*``.
+    The caller's block is therefore the ``*`` block, or else the only block.
+    When neither exists the caller is unknown and the result is empty.
     """
-    global_roles: list[str] = []
-    graph_roles: dict[str, list[str]] = {}
-    current_user = ""
-    is_user_section = False
+    blocks: list[tuple[bool, str, list[str], dict[str, list[str]]]] = []
+    current = None
     for line in user_info.splitlines():
-        line_stripped = line.lstrip()
-        # Capture the leading marker (``*`` for current user, ``-`` for
-        # the other users, possibly absent on a header) so we can pick
-        # the right block.
+        line_stripped = line.strip()
+        # ``*`` marks the caller, ``-`` any other user.
         match = re.match(
             r"^([\*\-])?\s*-?\s*(?:Name|User Name|User)\s*:\s*(.+)$",
             line_stripped,
             re.IGNORECASE,
         )
         if match:
-            marker = match.group(1)
-            name = match.group(2).strip()
-            if marker == "*":
-                current_user = name
-                is_user_section = True
-            else:
-                is_user_section = False
+            current = (match.group(1) == "*", match.group(2).strip(), [], {})
+            blocks.append(current)
             continue
-        if not is_user_section:
+        if current is None:
             continue
 
-        line_stripped = line_stripped.strip()
         roles_match = re.match(
             r"^[\*\-]?\s*\-?\s*(Global Roles|Roles)\s*:\s*(.+)$",
             line_stripped,
             re.IGNORECASE,
         )
         if roles_match:
-            global_roles.extend(_normalize_roles(roles_match.group(2)))
+            current[2].extend(_normalize_roles(roles_match.group(2)))
             continue
 
         graph_roles_match = re.match(
@@ -237,11 +225,14 @@ def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[
             re.IGNORECASE,
         )
         if graph_roles_match:
-            graph_name = graph_roles_match.group(1).strip()
             roles = _normalize_roles(graph_roles_match.group(2))
             if roles:
-                graph_roles[graph_name] = roles
+                current[3][graph_roles_match.group(1).strip()] = roles
 
+    own = [b for b in blocks if b[0]] or blocks
+    if len(own) != 1:
+        return [], {}, ""
+    _, current_user, global_roles, graph_roles = own[0]
     return global_roles, graph_roles, current_user
 
 
@@ -311,7 +302,7 @@ def _get_user_role_details(
         try:
             user_info = conn.gsql("SHOW USER")
             roles, graph_roles, resolved = _parse_user_roles_detail(user_info)
-            if not resolved:
+            if not resolved and not _is_shared_login_name(username):
                 resolved = username
             result = (roles, graph_roles, resolved)
             with _role_cache_lock:
@@ -328,6 +319,26 @@ def _get_user_role_details(
 def _get_user_roles(username: str, password: str) -> list[str]:
     global_roles, _, _ = _get_user_role_details(username, password)
     return global_roles
+
+
+def _is_shared_login_name(username: str) -> bool:
+    """Every secret login sends the same user name, and so does every API
+    token, so such a name never identifies a user."""
+    return username == _UI_TOKEN_SENTINEL or username.startswith("__GSQL__")
+
+
+def _caller_name(username: str, password: str) -> str:
+    """The caller's TigerGraph user name, or "" when it is not known.
+
+    The name typed at a password login was checked with that password, so it
+    can stand in when the lookup fails; a shared login name never can."""
+    try:
+        resolved = _get_user_role_details(username, password)[2]
+    except Exception:
+        resolved = ""
+    if resolved or _is_shared_login_name(username):
+        return resolved
+    return username
 
 def _require_roles(credentials: HTTPBasicCredentials, allowed_roles: set[str]) -> list[str]:
     try:
@@ -507,21 +518,10 @@ def _parse_auth_header(authorization: str | None) -> HTTPBasicCredentials:
 
 
 def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
-    """Build the Basic-auth header used when proxying to chat-history.
-
-    Chat-history identifies the caller by the Basic-auth username only
-    (it ignores the password). For sentinel logins
-    (``__graphrag_token__`` / ``__GSQL__secret``) we substitute the
-    TG-resolved username so conversations get stored / fetched under
-    the user's real identity instead of the sentinel string.
-    """
-    try:
-        _, _, resolved = _get_user_role_details(creds.username, creds.password)
-    except Exception:
-        resolved = creds.username
-    username = resolved or creds.username
-    encoded = base64.b64encode(f"{username}:{creds.password}".encode()).decode()
-    return f"Basic {encoded}"
+    """The Authorization header for chat-history: the user's own sign-in
+    (password, secret or API token). chat-history checks it with TigerGraph
+    and stores the conversations under the user TigerGraph names."""
+    return _ecc_auth_header(creds)
 
 
 CHAT_HISTORY_LOCKED = "Chat history is locked. An admin must provide the encryption key."
@@ -611,7 +611,20 @@ def auth(usr: str, password: str, conn=None) -> tuple[list[str], TigerGraphConne
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication failed",
             )
-        raise
+        if "permission" not in msg and "privilege" not in msg:
+            raise
+        # Listing the graphs needs a global privilege. A user with roles on
+        # single graphs only is signed in and gets the graphs of those roles.
+        try:
+            _, graph_roles, _ = _get_user_role_details(usr, password)
+        except Exception:
+            graph_roles = {}
+        if not graph_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="The user has no role on any graph.",
+            )
+        graphs = sorted(graph_roles)
     except Exception as e:
         raise e
     return graphs, conn
@@ -684,12 +697,13 @@ def login(auth: Annotated[list[str], Depends(ui_basic_auth)]):
         )
     except Exception as e:
         logger.warning(f"Failed to fetch roles at login: {e}")
-        global_roles, graph_roles, resolved = [], {}, creds.username
+        global_roles, graph_roles = [], {}
+        resolved = "" if _is_shared_login_name(creds.username) else creds.username
     return {
         "graphs": graphs,
         "roles": global_roles,
         "graph_roles": graph_roles,
-        "username": resolved or creds.username,
+        "username": resolved,
     }
 
 
@@ -906,11 +920,8 @@ def get_trace_log(
     # Compare against the TG-resolved username so sentinel logins (e.g.
     # ``__GSQL__secret``) can still read their own traces.
     owner = data.get("username")
-    try:
-        _, _, resolved = _get_user_role_details(creds[1].username, creds[1].password)
-    except Exception:
-        resolved = creds[1].username
-    if owner != (resolved or creds[1].username):
+    resolved = _caller_name(creds[1].username, creds[1].password)
+    if not resolved or owner != resolved:
         logger.warning(
             "User %r (resolved=%r) attempted to read trace owned by %r (message_id=%s)",
             creds[1].username, resolved, owner, message_id,
@@ -3009,6 +3020,8 @@ async def convert_sample_files(
     Per-file size is bounded only by the cumulative cap, so a single
     file may use the full budget.
     """
+    # The samples are kept as the graph's uploaded files.
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     max_files = int(graphrag_config.get("schema_max_sample_files", 5))
     max_total_mb = int(graphrag_config.get("schema_max_total_mb", 50))
     max_total_bytes = max_total_mb * 1024 * 1024
@@ -3701,6 +3714,9 @@ async def get_user_conversations(
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        logger.error(f"HTTP error occurred: {e}")
+        raise HTTPException(status_code=e.response.status_code, detail="Failed to fetch conversations")
     except Exception as e:
         exc = traceback.format_exc()
         logger.debug_pii(
@@ -3734,6 +3750,9 @@ async def get_conversation_contents(
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        logger.error(f"HTTP error occurred: {e}")
+        raise HTTPException(status_code=e.response.status_code, detail="Failed to fetch the conversation")
     except Exception as e:
         exc = traceback.format_exc()
         logger.debug_pii(
@@ -4230,8 +4249,9 @@ async def chat(
             )
             ws_is_superadmin = _is_superadmin(ws_global_roles)
         except Exception:
+            ws_username = ""
+        if not ws_username and not _is_shared_login_name(usr_creds.username):
             ws_username = usr_creds.username
-        ws_username = ws_username or usr_creds.username
         logger.info("Authentication successful")
     except asyncio.TimeoutError:
         logger.error("WebSocket authentication timeout - no credentials received")

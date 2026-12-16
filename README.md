@@ -807,15 +807,24 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 
 ```json
 {
-    "chat-history": {
+    "chat_config": {
         "apiPort":"8002",
         "dbPath": "chats.db",
         "dbLogPath": "db.log",
         "logPath": "requestLogs.jsonl",
-        "conversationAccessRoles": ["superuser", "globaldesigner"]
+        "conversationAccessRoles": ["superuser", "globaldesigner"],
+        "authCacheSeconds": 60
     }
 }
 ```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `apiPort` | string | `"8002"` | Port of the chat history service. |
+| `conversationAccessRoles` | list | `["superuser", "globaldesigner"]` | TigerGraph roles that can read all users' feedback and conversations. |
+| `authCacheSeconds` | int | `60` | How long, in seconds, the chat history service remembers a signed-in user that TigerGraph has verified. `0` verifies every request. |
+
+The chat history service checks every request with TigerGraph, as the user who sent it. The provided Docker Compose files do not publish its port: only GraphRAG reaches it.
 
 [Go back to top](#top)
 
