@@ -64,14 +64,21 @@ _test_backends: Optional[_Backends] = None
 # Ids and namespaces
 # --------------------------------------------------------------------------
 
-_UNSAFE = re.compile(r"[^A-Za-z0-9_.@+\-]")
+_UNSAFE = re.compile(r"[^A-Za-z0-9_@+\-]")
+
+
+def _escape_char(m: "re.Match") -> str:
+    return "".join(f"~{b:02X}" for b in m.group(0).encode("utf-8"))
 
 
 def _safe(part: str) -> str:
-    """A namespace/thread component: store namespaces reject '.'-free wildcards
-    and some punctuation, so anything unusual is replaced."""
-    part = _UNSAFE.sub("_", str(part or "").strip())
-    return part or "_"
+    """A namespace/thread component. Store namespace labels may not contain
+    '.', and ':' separates the parts of a thread id, so every character other
+    than letters, digits and ``_@+-`` is written as ``~`` and its UTF-8 bytes
+    in hex. The escape can be undone, so two different names never share a
+    component ("Jörg" and "Jürg" stay apart, "a.b@c.com" has no dot)."""
+    part = _UNSAFE.sub(_escape_char, str(part or "").strip())
+    return part or "~"
 
 
 def thread_id(graphname: str, user: str, conversation_id: str) -> str:

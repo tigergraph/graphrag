@@ -26,6 +26,7 @@ import time
 import traceback
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
 import asyncer
 import httpx
@@ -4429,7 +4430,8 @@ async def list_uploaded_files(
 def _id_conflict_message(id_conflicts: dict) -> str:
     parts = [f"{name} (same as {', '.join(others)})" for name, others in id_conflicts.items()]
     return (
-        "These files have the same name as stored files when letter case is ignored: "
+        "These files clash with other files: they have the same name when letter case "
+        "is ignored, or one is the other's name with .jsonl added: "
         + "; ".join(parts)
         + ". Rename them, or delete the stored files first."
     )
@@ -4821,6 +4823,21 @@ def ingest_documents(
     return {**result, "usage": usage.summary()}
 
 
+def _delete_document_chunks(conn, doc_id: str) -> int:
+    """Delete the chunks of a document (each DocumentChunk and its Content;
+    their edges go with them) and return how many there were."""
+    edges = conn.getEdges("Document", quote(str(doc_id), safe=""), edgeType="HAS_CHILD",
+                          targetVertexType="DocumentChunk") or []
+    ids = sorted({str(e.get("to_id")) for e in edges if e.get("to_id")})
+    for i in range(0, len(ids), 500):
+        batch = ids[i:i + 500]
+        conn.delVerticesById("DocumentChunk", batch)
+        conn.delVerticesById("Content", batch)
+    if ids:
+        LogWriter.info(f"Deleted {len(ids)} chunk(s) of document {doc_id} before it is processed again")
+    return len(ids)
+
+
 def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
     """Load selected kept files into the graph.
 
@@ -4926,19 +4943,29 @@ def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
                                    "error": r.get("error") or "The file could not be loaded."})
 
         # 4. Mark overridden documents for processing again, and record
-        #    superseded older versions.
+        #    superseded older versions. The chunks of the replaced text are
+        #    deleted first: processing writes "<doc>_chunk_<i>" for the new
+        #    text only, so a shorter new version would leave the old tail,
+        #    and a superseded older version would still be searched.
         now = int(time.time())
+        removed_chunks = 0
         for f in loaded:
             if f.state in (graph_docs.CHANGED, graph_docs.NOT_VERIFIED):
                 for did in f.doc_ids:
+                    removed_chunks += _delete_document_chunks(conn, did)
                     conn.upsertVertex("Document", did, {"epoch_processing": 0, "epoch_processed": 0})
             elif f.state == graph_docs.OLDER_VERSION and f.legacy_id:
                 new_id = graph_docs.doc_id(f.name)
+                removed_chunks += _delete_document_chunks(conn, f.legacy_id)
                 conn.upsertVertex("Document", f.legacy_id, {graph_docs.OUTDATED_ATTR: True})
                 conn.upsertEdge(
                     "Document", f.legacy_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
                     {"epoch_added": now},
                 )
+
+        if removed_chunks:
+            from supportai.keyword_index import invalidate_keyword_index
+            invalidate_keyword_index(graphname)
 
         return {
             "graphname": graphname,

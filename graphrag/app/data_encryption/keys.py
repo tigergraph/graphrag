@@ -281,16 +281,16 @@ class DataKeys:
         self.keys = keys
         self.active = active
 
-    def encrypt(self, plaintext: bytes) -> bytes:
+    def encrypt(self, plaintext: bytes, aad: bytes = b"") -> bytes:
         kid = self.active
-        return VALUE_VERSION + bytes.fromhex(kid) + seal(self.keys[kid], plaintext)
+        return VALUE_VERSION + bytes.fromhex(kid) + seal(self.keys[kid], plaintext, aad)
 
-    def decrypt(self, blob: bytes) -> bytes:
+    def decrypt(self, blob: bytes, aad: bytes = b"") -> bytes:
         kid = value_key_id(blob)
         key = self.keys.get(kid or "")
         if key is None:
             raise DecryptError(f"no data key {kid}")
-        return unseal(key, blob[1 + ID_BYTES:])
+        return unseal(key, blob[1 + ID_BYTES:], aad)
 
 
 def value_key_id(blob: bytes) -> Optional[str]:
@@ -300,21 +300,44 @@ def value_key_id(blob: bytes) -> Optional[str]:
     return blob[1:1 + ID_BYTES].hex()
 
 
-# Text form, for chat history fields.
-TEXT_PREFIX = "enc:v1:"
+# Text form, for chat history fields. "enc:v2:" values are bound to the
+# place they are stored in (``aad``: for chat, the message id and the field),
+# so a value copied into another message does not decrypt. "enc:v1:" values,
+# written by earlier 2.1.0 builds without that binding, are only read to be
+# encrypted again.
+TEXT_PREFIX = "enc:v2:"
+TEXT_PREFIX_V1 = "enc:v1:"
+_TEXT_PREFIXES = (TEXT_PREFIX, TEXT_PREFIX_V1)
 
 
 def is_encrypted_text(text) -> bool:
-    return isinstance(text, str) and text.startswith(TEXT_PREFIX)
+    return isinstance(text, str) and text.startswith(_TEXT_PREFIXES)
 
 
-def encrypt_text(keys: DataKeys, text: str) -> str:
-    return TEXT_PREFIX + _b64(keys.encrypt(text.encode("utf-8")))
+def is_unbound_text(text) -> bool:
+    """An "enc:v1:" value, written without a binding."""
+    return isinstance(text, str) and text.startswith(TEXT_PREFIX_V1)
+
+
+def encrypt_text(keys: DataKeys, text: str, aad: bytes) -> str:
+    return TEXT_PREFIX + _b64(keys.encrypt(text.encode("utf-8"), aad))
 
 
 def text_blob(text: str) -> bytes:
-    return _unb64(text[len(TEXT_PREFIX):])
+    for prefix in _TEXT_PREFIXES:
+        if text.startswith(prefix):
+            return _unb64(text[len(prefix):])
+    raise KeyFileError("not an encrypted value")
 
 
-def decrypt_text(keys: DataKeys, text: str) -> str:
+def decrypt_text(keys: DataKeys, text: str, aad: bytes) -> str:
+    """Decrypt an "enc:v2:" value stored at ``aad``. An "enc:v1:" value is
+    refused here: see ``decrypt_unbound_text``."""
+    if not text.startswith(TEXT_PREFIX):
+        raise DecryptError("value is not bound to where it is stored")
+    return keys.decrypt(text_blob(text), aad).decode("utf-8")
+
+
+def decrypt_unbound_text(keys: DataKeys, text: str) -> str:
+    """Decrypt an "enc:v1:" value, to encrypt it again with a binding."""
     return keys.decrypt(text_blob(text)).decode("utf-8")

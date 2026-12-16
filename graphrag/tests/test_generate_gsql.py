@@ -77,6 +77,11 @@ class TestRun(unittest.TestCase):
         self.assertEqual(len(result["S"]), 50)
         self.assertEqual(result["n"], 50)
 
+    def test_repeated_print_keys_keep_every_value(self):
+        blocks = [{"total": 1}, {"total": 2}, {"total": 3, "n": 9}]
+        result = gg.run_gsql(_conn(runs=[blocks]), GOOD)
+        self.assertEqual(result, {"total": 1, "total#2": 2, "total#3": 3, "n": 9})
+
     def test_run_has_a_time_limit(self):
         conn = _conn()
         with mock.patch.object(gg, "run_interpreted", return_value=ROWS) as run:

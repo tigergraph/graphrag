@@ -489,12 +489,14 @@ async def _run_regen(graphname, credentials, task_suffix, run_func):
     task_key = f"{graphname}:{task_suffix}"
     if task_key in running_tasks and running_tasks[task_key].get("status") == "running":
         raise HTTPException(status_code=409, detail=f"{task_suffix} already running for {graphname}")
-    # Building the connection runs its own short-lived loop (asyncio.run),
-    # so it runs in a worker thread; the connection opens its session on
-    # this loop at first use.
-    conn = await asyncio.to_thread(_regen_build_conn, graphname, credentials)
+    # Marked running before the first await: a second request that arrives
+    # while the connection is being built must see it and get the 409.
     running_tasks[task_key] = {"status": "running", "started_at": time.time()}
     try:
+        # Building the connection runs its own short-lived loop
+        # (asyncio.run), so it runs in a worker thread; the connection opens
+        # its session on this loop at first use.
+        conn = await asyncio.to_thread(_regen_build_conn, graphname, credentials)
         with run_usage.track_run(task_suffix, graphname) as usage:
             result = await run_func(graphname, conn)
         LogWriter.info(f"Completed ECC task: {task_key} -> {result}")

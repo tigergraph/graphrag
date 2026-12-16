@@ -37,6 +37,7 @@ def register(manager: EncryptionManager) -> EncryptionManager:
     manager.sweepers["memory"] = sweep_memory
     manager.sweepers["chat"] = chat_crypto.sweep_chat
     manager.sweepers["reset_chat"] = chat_crypto.reset_chat
+    manager.sweepers["chat_has_encrypted"] = chat_crypto.has_encrypted_messages
 
     def close_memory(target):
         if target != CHAT_TARGET:

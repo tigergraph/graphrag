@@ -115,7 +115,15 @@ def run_gsql(conn, body: str, timeout_ms: int = QUERY_TIMEOUT_MS) -> dict:
     merged: dict = {}
     for block in blocks:
         if isinstance(block, dict):
-            merged.update(block)
+            for key, value in block.items():
+                # A key printed again (two PRINTs with the same name, or a
+                # PRINT in a loop) keeps every value: the later ones are
+                # stored as "key#2", "key#3", ...
+                name, n = key, 1
+                while name in merged:
+                    n += 1
+                    name = f"{key}#{n}"
+                merged[name] = value
     return merged
 
 
