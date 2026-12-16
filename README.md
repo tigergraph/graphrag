@@ -27,7 +27,7 @@
   - [Agentic](#agentic)
   - [Agent memory](#agent-memory)
   - [Agent API](#agent-api)
-  - [Installed queries as agent tools](#installed-queries-as-agent-tools)
+  - [GSQL queries as agent tools](#gsql-queries-as-agent-tools)
   - [Classic](#classic)
 - [Document Ingestion for Knowledge Graph](#document-ingestion-for-knowledge-graph)
   - [Ingest Documents from the UI](#ingest-documents-from-the-ui)
@@ -71,6 +71,7 @@
 ---
 
 ## Releases
+* **12/15/2026**: GraphRAG v2.1.0 released. Agentic answers run on a Deep Agent that remembers conversations and user preferences, graph admins can register GSQL queries as agent tools, GSQL can be chosen as the query language, and added per-graph keyword search, the Docling document parser, a Stored Files tab that ingests selected documents, and encryption of agent memory and chat history. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.1.0) for details.
 * **10/21/2026**: GraphRAG v2.0.4 released. Agentic answers reuse what the conversation and the graph schema already hold and plan from the graph's schema, Trace Logs show the structured queries that ran and the error of a failed answer, external MCP servers load again, and fixed planning and structured-query issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.4) for details.
 * **10/12/2026**: GraphRAG v2.0.3 released. Improved agentic answers to multi-part and follow-up questions, kept answers within the chat model's input limit, added deleting chat conversations individually, in groups, or all at once, made the Migration Assistant check a graph's schema before repairing it, and fixed document retrieval, ingestion, and contextual search issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.3) for details.
 * **8/28/2026**: GraphRAG v2.0.2 released. Added Migration Assistant data-integrity checks with targeted re-embedding of missing embeddings and re-summarization of incomplete community summaries, made agentic chat work with current and future tool-calling models automatically, and fixed rebuild, PDF extraction, and chat issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.2) for details.
@@ -520,9 +521,9 @@ Another agent can use GraphRAG as a tool. Give it a tool definition and the inst
 }
 ```
 
-### Installed queries as agent tools
+### GSQL queries as agent tools
 
-An installed GSQL query can become a tool that the agents call by name, for questions a fixed query answers better than a generated one. This takes two steps: a query gets a tool description, and a graph admin registers it as a tool. A query is never a tool only because of its description.
+A GSQL query on the graph can become a tool that the agents call by name, for questions a fixed query answers better than a generated one. This takes two steps: a query gets a tool description, and a graph admin registers it as a tool. A query is never a tool only because of its description.
 
 **Step 1: the tool description.** Write it in TigerGraph, or on the **Describe** tab of **Query Tools** on the Knowledge Graph Setup page. The query description holds a block in this format; text outside the block is kept:
 
@@ -549,11 +550,11 @@ UPDATE DESCRIPTION OF QUERY orders_per_month "[GRAPHRAG_TOOL]\nReturns: ...\nUse
 UPDATE DESCRIPTION OF QUERY_PARAM orders_per_month.since "First day of the period, YYYY-MM-DD, such as 2024-01-31"
 ```
 
-The Describe tab writes the same description, can create and install a new query from its GSQL first, and **Remove tool description** removes only the block.
+The Describe tab writes the same description, and **Remove tool description** removes only the block. The Describe tab can also create a new query from its GSQL, with its description. With **Install the query** selected, the query is also installed in the background, which could take a few minutes; a query that is not installed can be installed later with **Install**. An installed query runs faster. A query that is not installed runs in interpreted mode. A query name can have at most 48 characters. The queries that GraphRAG installs itself are not listed and cannot become tools.
 
-**Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the installed queries once and lists those with a valid block, and the others with the reason they were skipped. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
+**Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the graph's queries, installed or not, once and lists those with a valid block, marks the ones that are not installed, and the others with the reason they were skipped. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
 
-A tool's result is cut to its first 30,000 characters of JSON, and the agent is told so. A registered tool stays as it was saved until an admin registers it again. Discover marks a registered tool whose description or parameters changed in TigerGraph, and one whose query is no longer installed. A tool whose query was dropped returns an error that says so when it runs.
+A tool's result is cut to its first 30,000 characters of JSON, and the agent is told so. A registered tool stays as it was saved until an admin registers it again. Discover marks a registered tool whose description or parameters changed in TigerGraph, and one whose query no longer exists. A tool whose query was dropped returns an error that says so when it runs. A tool runs its query installed when the query is installed, and in interpreted mode otherwise.
 
 **Roles.** Discover, Register, Unregister and the Describe tab need a superuser, a globaldesigner, or a user with the admin role on the graph. Any user can list the registered tools. A tool runs with the signed-in user's connection, so TigerGraph permissions apply to every call.
 
@@ -561,11 +562,13 @@ A tool's result is cut to its first 30,000 characters of JSON, and the agent is 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/ui/{graph}/query_descriptions` | The names of the installed queries. Admin. |
-| GET | `/ui/{graph}/query_descriptions/{query}` | A query's tool block, other description text and parameters. Admin. |
-| POST | `/ui/{graph}/query_descriptions` | Write the tool block and parameter descriptions; with `gsql`, create and install a new query first (refused for a query that already exists). Admin. |
+| GET | `/ui/{graph}/query_descriptions` | The names of the graph's queries, installed or not. Admin. |
+| GET | `/ui/{graph}/query_descriptions/{query}` | A query's install state, tool block, other description text and parameters. Admin. |
+| POST | `/ui/{graph}/query_descriptions` | Write the tool block and parameter descriptions; with `gsql`, create a new query first (refused for a query that already exists), and with `install` also install it in the background. Admin. |
+| GET | `/ui/{graph}/query_descriptions/{query}/install` | A query's install state: `done` (installed), `installing`, `failed`, `not_installed` or `missing`. Admin. |
+| POST | `/ui/{graph}/query_descriptions/{query}/install` | Install a query that is not installed, in the background. Admin. |
 | POST | `/ui/{graph}/query_descriptions/remove` | Remove only the tool block. Admin. |
-| POST | `/ui/{graph}/query_tools/discover` | List the installed queries with a valid block and the skipped ones. Admin. |
+| POST | `/ui/{graph}/query_tools/discover` | List the graph's queries with a valid block, with their install state, and the skipped ones. Admin. |
 | GET | `/ui/{graph}/query_tools` | The registered tools. |
 | POST | `/ui/{graph}/query_tools/register` | Register the queries in `names`. Admin. |
 | POST | `/ui/{graph}/query_tools/unregister` | Unregister the queries in `names`. Admin. |
@@ -761,7 +764,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `num_hops` | int | `2` | Number of graph hops to traverse from seed nodes during hybrid search. More hops expand the result set with related context. |
 | `num_seen_min` | int | `2` | Minimum occurrence count for a node to be included during hybrid search traversal. Higher values filter out loosely connected nodes, reducing context size. |
 | `max_results` | int | `2 × top_k` | Caps the number of result chunks hybrid and community search return, ranked by relevance to the question, instead of every chunk the expansion (or community membership) reaches. When unset it is twice `top_k`, which is also the minimum; set higher to return more context. Lowering it reduces the context sent to the LLM. |
-| `keyword_search` | bool | `false` | If true, hybrid search also returns the chunks whose section path and text hold most of the question's distinctive words (BM25 keyword search), such as names, codes, numbers and table labels that vector search can miss, and the agentic engines can run a keyword search. Turn it on per graph with the **Keyword Search** card on the Knowledge Graph Setup page, which also builds the graph's keyword index. The index is saved in `configs/graph_data/<graph>/` and reused after a restart. Keyword search works in any language, matches other forms of a word, searches a misspelled word as the closest word in the documents, finds the long form of an abbreviation that a document defines, such as "Return on Equity (ROE)", and finds a name by its initials written in capitals, such as "MLK" for "Martin Luther King". |
+| `keyword_search` | bool | `false` | If true, hybrid search also returns the chunks whose section path and text hold most of the question's distinctive words (BM25 keyword search), such as names, codes, numbers and table labels that vector search can miss, and the agentic engines can run a keyword search. Turn it on per graph with the **Keyword Search** card on the Knowledge Graph Setup page, which also builds the graph's keyword index. The index is saved in `configs/graph_data/<graph>/` and reused after a restart. Documents ingested later are added to the index within a minute. Keyword search works in any language, matches other forms of a word, searches a misspelled word as the closest word in the documents, finds the long form of an abbreviation that a document defines, such as "Return on Equity (ROE)", and finds a name by its initials written in capitals, such as "MLK" for "Martin Luther King". |
 | `keyword_language` | string | (detected) | The language whose word forms keyword search matches in Latin-script text, for example "plans" and "plan". By default it is the language most of the graph's Latin-script text is written in, found when the index is built (English when there is too little Latin-script text). Text in other scripts uses the language of its script (Russian for Cyrillic, Arabic, Greek, Hindi and others). Set it per graph only to use another Snowball language name, such as `french`, or `none` to match exact word forms only. |
 | `rerank` | bool | same as `keyword_search` | If true, hybrid search gathers about three times as many candidate passages, including keyword matches when keyword search is on, and the chat model orders them by how directly each answers the question. The usual number of results is kept. Adds one model call per hybrid search. |
 | `community_level` | int | `2` | Community hierarchy level for community search. Higher levels retrieve broader, higher-order community summaries. |
@@ -772,7 +775,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | ↳ `long_term_memory` | bool | `true` | Keep each user's lasting preferences across conversations. |
 | ↳ `subagents` | bool | `true` | Let the agent hand focused research to its helper agents. |
 | ↳ `recursion_limit` | int | `80` | Most steps the agent may take for one question. |
-| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's installed queries with its generic installed-query tool. Queries an admin registered as tools (see [Installed queries as agent tools](#installed-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
+| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's installed queries with its generic installed-query tool. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
 | ↳ `installed_query_allowlist` | list | `["*"]` | Name patterns of the installed queries the agent may run. |
 | ↳ `max_tool_output_chars` | int | `60000` | Most characters of one tool result the agent reads. |
 | `agent_style` | string | `"planned"` | Planned / Reactive agent only. Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |

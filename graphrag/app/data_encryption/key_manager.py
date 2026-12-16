@@ -188,6 +188,23 @@ class EncryptionManager:
     def _targets(self) -> List[str]:
         return self._graph_targets() + [CHAT_TARGET]
 
+    def _live_alias(self, name: str, live) -> Optional[str]:
+        """The live graph whose folders ``name`` reaches when ``name`` differs
+        from it only in letter case and the file system ignores case (Docker
+        Desktop on Mac and Windows), or None. Such a name is not a removed
+        graph: deleting its memory would delete the live graph's."""
+        for g in live or ():
+            if g == name or g.lower() != name.lower():
+                continue
+            for base in (self.paths.graph_configs, self.paths.graph_data):
+                a, b = os.path.join(_real(base), name), os.path.join(_real(base), g)
+                try:
+                    if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+                        return g
+                except OSError:
+                    continue
+        return None
+
     def _load_dk(self, target: str) -> Optional[DataKeyFile]:
         return DataKeyFile.load(_real(self.paths.data_keys(target)))
 
@@ -219,6 +236,20 @@ class EncryptionManager:
     def _has_encrypted_memory(self, graph: str) -> bool:
         return self._memory_query(
             graph, "SELECT 1 FROM checkpoints WHERE type LIKE '%+gre1' LIMIT 1")
+
+    def _chat_has_encrypted(self) -> bool:
+        """Whether the chat-history service holds encrypted messages. A new
+        chat data key must not be made while it does: those messages could
+        not be read again. When the service cannot be asked, the answer is
+        yes; the check runs again at the next use."""
+        probe = self.sweepers.get("chat_has_encrypted")
+        if probe is None:
+            return False
+        try:
+            return bool(probe())
+        except Exception as exc:
+            logger.warning(f"encryption: cannot check the chat history for encrypted messages: {exc}")
+            return True
 
     def _has_plain_memory(self, graph: str) -> bool:
         return any(self._memory_query(graph, sql) for sql in (
@@ -263,7 +294,10 @@ class EncryptionManager:
         """(keys, whether stored values must be encrypted again)."""
         dk = self._load_dk(target)
         if dk is None:
-            if target != CHAT_TARGET and self._has_encrypted_memory(target):
+            if target == CHAT_TARGET:
+                if self._chat_has_encrypted():
+                    raise Locked(target, "data_key_missing")
+            elif self._has_encrypted_memory(target):
                 raise Locked(target, "data_key_missing")
             ring = self.ensure_global_key()
             if ring is None:
@@ -596,6 +630,10 @@ class EncryptionManager:
         def do():
             with self._lock:
                 removed = graph not in set(live_graphs)
+                alias = self._live_alias(graph, live_graphs) if removed else None
+                if alias:
+                    raise Rejected(f"{graph} is the folder of the graph {alias} (the file system "
+                                   f"ignores letter case). Delete the memory of {alias} instead.")
                 locked = self.locked(graph) is not None
                 for hook in self.on_reset:
                     hook(graph)
@@ -676,7 +714,8 @@ class EncryptionManager:
                 "target": self._target_info(graph, live),
             }
         return {"key": self._ring_info("global", None),
-                "targets": [self._target_info(t, live) for t in self._targets()]}
+                "targets": [self._target_info(t, live) for t in self._targets()
+                            if live is None or t in live or not self._live_alias(t, live)]}
 
     # ------------------------------------------------------------------ jobs
 

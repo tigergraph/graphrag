@@ -26,6 +26,7 @@ import time
 import traceback
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
 import asyncer
 import httpx
@@ -1295,9 +1296,13 @@ def _get_domain_schema_for_render(conn, graphname: str):
             e for e in snapshot.edge_pairs.keys()
             if not is_structural_type(e) and not e.startswith("reverse_")
         )
-        # Always include Entity in the community-walk start set, matching
-        # what install_retrievers does at init.
-        return domain_vts, domain_edges, True, chunk_context
+        # Repair renders the retrievers the way setup installs them.
+        from common.config import graphrag_config
+        from common.db.retriever_render import resolve_include_entity
+        include_entity = resolve_include_entity(
+            graphrag_config.get, has_domain_schema=bool(domain_vts),
+        )
+        return domain_vts, domain_edges, include_entity, chunk_context
     except Exception as e:
         logger.warning(
             f"_get_domain_schema_for_render({graphname}) failed: {e}; "
@@ -1306,15 +1311,17 @@ def _get_domain_schema_for_render(conn, graphname: str):
         return [], [], False, False
 
 
-def _local_query_hash(q_path: str, q_name: str,
-                     domain_vts: list, domain_edges: list, include_entity: bool,
-                     chunk_context: bool = False):
-    """Return the normalized hash for the LOCAL query body.
+def _local_query_hashes(q_path: str, q_name: str,
+                        domain_vts: list, domain_edges: list,
+                        chunk_context: bool = False):
+    """Return the normalized hashes an up-to-date installed body may have.
 
     For templated retrievers, render the template with the graph's live
     domain VTs / edges first — otherwise the local template (no domain
     types injected) won't match the installed body (which has them
-    baked in at install time).
+    baked in at install time). A retriever installed with or without the
+    Entity layer is current: setup picks either one from
+    ``retrieval_include_entity`` and the graph's state at install time.
     """
     from common.db.migrate import _gsql_hash, _read_local_query
     from common.db.retriever_render import TEMPLATED_RETRIEVERS, render_retriever_body
@@ -1322,15 +1329,18 @@ def _local_query_hash(q_path: str, q_name: str,
     body = _read_local_query(q_path)
     if body is None:
         return None
-    if q_name in TEMPLATED_RETRIEVERS:
-        body = render_retriever_body(
+    if q_name not in TEMPLATED_RETRIEVERS:
+        return {_gsql_hash(body)}
+    return {
+        _gsql_hash(render_retriever_body(
             body,
             domain_vts=domain_vts,
             domain_edges=domain_edges,
             include_entity=include_entity,
             chunk_context=chunk_context,
-        )
-    return _gsql_hash(body)
+        ))
+        for include_entity in (True, False)
+    }
 
 
 # The queries the migration assistant checks for a GraphRAG graph come from the
@@ -1378,7 +1388,7 @@ def migration_status(
     schema_compatible, schema_check_failed, missing_pairs = _schema_compatibility(conn, graphname)
 
     # Read live domain schema once for templated-retriever rendering.
-    domain_vts, domain_edges, include_entity, chunk_context = _get_domain_schema_for_render(conn, graphname)
+    domain_vts, domain_edges, _, chunk_context = _get_domain_schema_for_render(conn, graphname)
 
     outdated: list[str] = []
     up_to_date: list[str] = []
@@ -1395,10 +1405,10 @@ def migration_status(
             missing_files.append(q_path)
             continue
         q_name = os.path.splitext(os.path.basename(q_path))[0]
-        local_hash = _local_query_hash(
-            q_path, q_name, domain_vts, domain_edges, include_entity, chunk_context
+        local_hashes = _local_query_hashes(
+            q_path, q_name, domain_vts, domain_edges, chunk_context
         )
-        if local_hash is None:
+        if local_hashes is None:
             missing_files.append(q_path)
             continue
         if q_name not in installed_names:
@@ -1414,7 +1424,7 @@ def migration_status(
             # Installed endpoint but no readable body — treat as needing repair.
             not_installed.append(q_name)
             continue
-        if _gsql_hash(installed_body) != local_hash:
+        if _gsql_hash(installed_body) not in local_hashes:
             outdated.append(q_name)
         else:
             up_to_date.append(q_name)
@@ -1724,10 +1734,7 @@ def keyword_index_status_endpoint(
 ):
     """Whether keyword search is on for the graph, and its index size."""
     from supportai.keyword_index import keyword_index_status
-    return keyword_index_status(
-        graphname,
-        connect=lambda: get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password),
-    )
+    return keyword_index_status(graphname, load_saved=True)
 
 
 @router.post(route_prefix + "/{graphname}/keyword_index")
@@ -2081,10 +2088,10 @@ def _migration_apply_inner(
             if not os.path.exists(q_path):
                 continue
             q_name = os.path.splitext(os.path.basename(q_path))[0]
-            local_hash = _local_query_hash(
-                q_path, q_name, domain_vts, domain_edges, include_entity, chunk_context
+            local_hashes = _local_query_hashes(
+                q_path, q_name, domain_vts, domain_edges, chunk_context
             )
-            if local_hash is None:
+            if local_hashes is None:
                 continue
             if q_name not in installed_names:
                 paths_to_create.append((q_path, False))
@@ -2094,7 +2101,7 @@ def _migration_apply_inner(
             except Exception as e:
                 errors.append({"query": q_name, "phase": "detect", "error": str(e)})
                 continue
-            if not installed_body or _gsql_hash(installed_body) != local_hash:
+            if not installed_body or _gsql_hash(installed_body) not in local_hashes:
                 paths_to_create.append((q_path, True))
 
     # Pass 1: re-create each drifted/missing query body (CREATE OR REPLACE).
@@ -2254,8 +2261,8 @@ def _query_tool_conn(creds, graphname: str):
     return conn
 
 
-def _query_name_or_400(name) -> str:
-    from tools.gsql_query_tools import valid_query_name
+def _query_name_or_400(name, new_tool: bool = True) -> str:
+    from tools.gsql_query_tools import MAX_QUERY_NAME, graphrag_query_names, valid_query_name
 
     name = str(name or "").strip()
     if not valid_query_name(name):
@@ -2264,7 +2271,119 @@ def _query_name_or_400(name) -> str:
             detail=f"Invalid query name '{name}'. Use letters, digits and underscores; "
             "start with a letter or underscore.",
         )
+    if not new_tool:
+        return name
+    if len(name) > MAX_QUERY_NAME:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query name '{name}' is too long. Use at most {MAX_QUERY_NAME} characters.",
+        )
+    if name in graphrag_query_names():
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{name}' is a query that GraphRAG installs itself; it cannot be a tool.",
+        )
     return name
+
+
+# Queries installing in the background from the Query Tools card:
+# (graph, query) -> state. TigerGraph also reports a query that is installing,
+# so the state survives a restart of this service; this record adds the
+# outcome of a failed install.
+_query_installs: dict[tuple[str, str], dict] = {}
+_query_installs_lock = threading.Lock()
+
+
+# How long a save waits for a new query to be created before it answers
+# ``status: creating``. TigerGraph creates a query only after any install in
+# progress ends, also one on another graph, which can take minutes.
+CREATE_WAIT_SECONDS = 20
+
+
+def _start_install(conn, graphname: str, name: str, status: str = "installing") -> None:
+    """Mark the query as creating or installing, or raise 409 when it already is."""
+    key = (graphname, name)
+    with _query_installs_lock:
+        current = _query_installs.get(key, {}).get("status")
+        if current == "installing":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being installed.")
+        if current == "creating":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being created.")
+        _query_installs[key] = {"status": status, "error": None, "started": time.time()}
+
+
+def _install_in_background(conn, graphname: str, name: str) -> None:
+    # Installing can take minutes, longer than a request may wait.
+    threading.Thread(
+        target=_install_query, args=(conn, graphname, name),
+        name=f"install-{graphname}-{name}", daemon=True,
+    ).start()
+
+
+def _create_query(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                  param_descriptions: dict, install: bool,
+                  created: threading.Event | None = None) -> None:
+    """Create a new query with its description, then install it when asked;
+    record the outcome. Runs in a thread, so a save does not wait for
+    another install to end. ``created`` is set once the query and its
+    description are saved, or the attempt failed."""
+    try:
+        _create_and_describe(conn, graphname, name, gsql_text, fields, param_descriptions, install)
+    finally:
+        if created is not None:
+            created.set()
+    with _query_installs_lock:
+        installing = _query_installs.get((graphname, name), {}).get("status") == "installing"
+    if installing:
+        _install_query(conn, graphname, name)
+
+
+def _create_and_describe(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                         param_descriptions: dict, install: bool) -> None:
+    from tools import gsql_query_tools as qt
+
+    key = (graphname, name)
+    try:
+        _create_user_query(conn, graphname, name, gsql_text)
+    except Exception as exc:
+        error = exc.detail if isinstance(exc, HTTPException) else f"Failed to create query '{name}': {exc}"
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    try:
+        # TigerGraph keeps a created query's descriptions through its
+        # install, so the description is saved before the install starts
+        # and survives a restart of this service during the install.
+        qt.write_description(conn, graphname, name, fields, param_descriptions)
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, ValueError) else (
+            f"Created the query, but its description was not saved: {exc}")
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    with _query_installs_lock:
+        if not install:
+            _query_installs.pop(key, None)
+            return
+        _query_installs[key] = {**_query_installs.get(key, {}), "status": "installing"}
+
+
+def _install_query(conn, graphname: str, name: str) -> None:
+    """Install a query whose description is already saved; record the
+    outcome."""
+    from common.db.query_install import install_query_set
+
+    try:
+        install_query_set(conn, [name])
+        state = {"status": "done", "error": None}
+        from tools.gsql_query_tools import _run_mode
+        _run_mode.pop((graphname, name), None)
+    except Exception as exc:
+        logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+        state = {"status": "failed", "error": f"The query was not installed: {concise_gsql_error(exc)}"}
+    with _query_installs_lock:
+        key = (graphname, name)
+        _query_installs[key] = {**_query_installs.get(key, {}), **state, "finished": time.time()}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions")
@@ -2272,15 +2391,16 @@ def ui_list_installed_queries(
     graphname: ValidGraphName,
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
 ):
-    """Stage 1: the names of the installed queries, to pick one to describe."""
-    from common.db.migrate import get_installed_query_names
+    """Stage 1: the names of the graph's queries, installed or not, to pick
+    one to describe."""
+    from tools.gsql_query_tools import query_states, user_query_names
 
     _require_query_tool_admin(creds[1], graphname)
     try:
-        names = get_installed_query_names(_query_tool_conn(creds, graphname), graphname)
+        states = query_states(_query_tool_conn(creds, graphname), graphname)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not list queries: {exc}") from exc
-    return {"queries": sorted(names)}
+    return {"queries": user_query_names(states)}
 
 
 @router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}")
@@ -2310,6 +2430,7 @@ def ui_get_query_description(
     fields, other, problem = qt.parse_tool_block(row.get("description"))
     return {
         "name": name,
+        "install": _install_state(conn, graphname, name),
         "fields": fields,
         "problem": problem if qt.BLOCK_START in (row.get("description") or "") else None,
         "other_text": other,
@@ -2324,9 +2445,10 @@ def ui_save_query_description(
     payload: Annotated[dict | None, Body()] = None,
 ):
     """Stage 1: write a query's tool block and parameter descriptions. With
-    ``gsql``, create and install the query first. Does not register a tool."""
-    from common.db.migrate import get_installed_query_names
-    from common.db.query_install import install_query_set
+    ``gsql``, create the query first; with ``install`` also, install it in the
+    background (``status: installing``; see the install route). A create that
+    is still waiting after ``CREATE_WAIT_SECONDS`` goes on in the background
+    (``status: creating``). Does not register a tool."""
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
@@ -2340,36 +2462,114 @@ def ui_save_query_description(
     if not isinstance(param_descriptions, dict):
         raise HTTPException(status_code=400, detail="param_descriptions must be an object.")
     gsql = str(body.get("gsql") or "").strip()
+    install = bool(body.get("install"))
     conn = _query_tool_conn(creds, graphname)
-    created = False
-    if gsql and name in get_installed_query_names(conn, graphname):
+    created = qt.query_states(conn, graphname)
+    if gsql and name in created:
         raise HTTPException(
             status_code=400,
             detail=f"Query '{name}' already exists on graph '{graphname}'. GSQL is only for "
             "a new query; change an existing query in TigerGraph.",
         )
     if gsql:
-        _create_user_query(conn, graphname, name, _user_query_gsql(name, gsql, graphname))
-        try:
-            install_query_set(conn, [name])
-        except Exception as exc:
-            logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
-            raise HTTPException(
-                status_code=400,
-                detail=f"Created but failed to install: {concise_gsql_error(exc)}",
-            ) from exc
-        created = True
-    if name not in get_installed_query_names(conn, graphname):
+        key = (graphname, name)
+        gsql_text = _user_query_gsql(name, gsql, graphname)
+        # Marked before the query is created, so a second save of the same
+        # new query is refused.
+        _start_install(conn, graphname, name, status="creating")
+        created = threading.Event()
+        threading.Thread(
+            target=_create_query,
+            args=(conn, graphname, name, gsql_text, fields, param_descriptions, install, created),
+            name=f"create-{graphname}-{name}", daemon=True,
+        ).start()
+        created.wait(CREATE_WAIT_SECONDS)
+        with _query_installs_lock:
+            record = dict(_query_installs.get(key) or {})
+            if record.get("status") == "create_failed":
+                _query_installs.pop(key, None)
+        status = record.get("status")
+        if status == "create_failed":
+            raise HTTPException(status_code=400, detail=record.get("error"))
+        if status == "creating":
+            return {"name": name, "created": False, "status": "creating", "registered": False}
+        if install:
+            return {"name": name, "created": True, "status": "installing", "registered": False}
+        return {"name": name, "created": True, "status": "not_installed", "registered": False}
+    if name not in created:
         raise HTTPException(
             status_code=400,
-            detail=f"Query '{name}' is not installed on graph '{graphname}'. "
-            "Paste its GSQL to create and install it, or install it first.",
+            detail=f"Query '{name}' does not exist on graph '{graphname}'. "
+            "Paste its GSQL to create it.",
         )
     try:
         qt.write_description(conn, graphname, name, fields, param_descriptions)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"name": name, "created": created, "registered": name in qt.load_registered(graphname)}
+    return {"name": name, "created": False, "status": "done",
+            "registered": name in qt.load_registered(graphname)}
+
+
+def _install_state(conn, graphname: str, name: str) -> dict:
+    """``{"status", "error"}``: ``creating`` (a save is waiting for
+    TigerGraph to create it), ``create_failed`` (that save failed; reported
+    once), ``done`` (installed), ``installing``, ``failed`` (the last install
+    from this card failed), ``not_installed``, or ``missing`` (no such
+    query)."""
+    from tools.gsql_query_tools import query_states
+
+    state = query_states(conn, graphname).get(name)
+    with _query_installs_lock:
+        record = dict(_query_installs.get((graphname, name)) or {})
+        if record.get("status") == "create_failed":
+            # Reported once; a later save starts again.
+            _query_installs.pop((graphname, name), None)
+    if record.get("status") == "creating":
+        return {"status": "creating", "error": None}
+    if record.get("status") == "create_failed":
+        return {"status": "create_failed", "error": record.get("error")}
+    if state is None:
+        return {"status": "missing", "error": None}
+    if state["installed"]:
+        return {"status": "done", "error": None}
+    if state["installing"] or record.get("status") == "installing":
+        return {"status": "installing", "error": None}
+    if record.get("status") == "failed":
+        return {"status": "failed", "error": record.get("error")}
+    return {"status": "not_installed", "error": None}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_query_install_status(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: a query's install state (see ``_install_state``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    return {"name": name, **_install_state(_query_tool_conn(creds, graphname), graphname, name)}
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_install_query(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: install a query that is created but not installed, in the
+    background (``status: installing``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    conn = _query_tool_conn(creds, graphname)
+    state = _install_state(conn, graphname, name)
+    if state["status"] == "missing":
+        raise HTTPException(status_code=404, detail=f"Query '{name}' is not on graph '{graphname}'.")
+    if state["status"] in ("done", "installing"):
+        return {"name": name, **state}
+    _start_install(conn, graphname, name)
+    _install_in_background(conn, graphname, name)
+    return {"name": name, "status": "installing", "error": None}
 
 
 @router.post(route_prefix + "/{graphname}/query_descriptions/remove")
@@ -2420,11 +2620,11 @@ def ui_discover_query_tools(
         raise HTTPException(status_code=400, detail=f"Discover failed: {exc}") from exc
 
 
-def _names_from(payload) -> list[str]:
+def _names_from(payload, new_tools: bool = True) -> list[str]:
     names = (payload or {}).get("names") or []
     if isinstance(names, str):
         names = [names]
-    names = [_query_name_or_400(n) for n in names]
+    names = [_query_name_or_400(n, new_tools) for n in names]
     if not names:
         raise HTTPException(status_code=400, detail="Select at least one query.")
     return names
@@ -2459,7 +2659,7 @@ def ui_unregister_query_tools(
     from tools import gsql_query_tools as qt
 
     _require_query_tool_admin(creds[1], graphname)
-    return {"unregistered": qt.unregister(graphname, _names_from(payload))}
+    return {"unregistered": qt.unregister(graphname, _names_from(payload, new_tools=False))}
 
 
 @router.post(route_prefix + "/{graphname}/initialize_graph")
@@ -3176,8 +3376,8 @@ async def forceupdate(
                         if not is_running and status in ["completed", "failed", "idle"]:
                             LogWriter.info(f"ECC rebuild finished for {graphname} with status: {status} after {elapsed}s")
                             _last_ecc_status_cache.pop(graphname, None)
-                            from supportai.keyword_index import invalidate_keyword_index
-                            invalidate_keyword_index(graphname)
+                            from supportai.keyword_index import recheck_keyword_index
+                            recheck_keyword_index(graphname)
                             break
                     else:
                         LogWriter.warning(f"ECC status check returned {status_response.status_code} for {graphname}")
@@ -4245,7 +4445,8 @@ async def list_uploaded_files(
 def _id_conflict_message(id_conflicts: dict) -> str:
     parts = [f"{name} (same as {', '.join(others)})" for name, others in id_conflicts.items()]
     return (
-        "These files have the same name as stored files when letter case is ignored: "
+        "These files clash with other files: they have the same name when letter case "
+        "is ignored, or one is the other's name with .jsonl added: "
         + "; ".join(parts)
         + ". Rename them, or delete the stored files first."
     )
@@ -4637,6 +4838,21 @@ def ingest_documents(
     return {**result, "usage": usage.summary()}
 
 
+def _delete_document_chunks(conn, doc_id: str) -> int:
+    """Delete the chunks of a document (each DocumentChunk and its Content;
+    their edges go with them) and return how many there were."""
+    edges = conn.getEdges("Document", quote(str(doc_id), safe=""), edgeType="HAS_CHILD",
+                          targetVertexType="DocumentChunk") or []
+    ids = sorted({str(e.get("to_id")) for e in edges if e.get("to_id")})
+    for i in range(0, len(ids), 500):
+        batch = ids[i:i + 500]
+        conn.delVerticesById("DocumentChunk", batch)
+        conn.delVerticesById("Content", batch)
+    if ids:
+        LogWriter.info(f"Deleted {len(ids)} chunk(s) of document {doc_id} before it is processed again")
+    return len(ids)
+
+
 def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
     """Load selected kept files into the graph.
 
@@ -4742,19 +4958,29 @@ def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
                                    "error": r.get("error") or "The file could not be loaded."})
 
         # 4. Mark overridden documents for processing again, and record
-        #    superseded older versions.
+        #    superseded older versions. The chunks of the replaced text are
+        #    deleted first: processing writes "<doc>_chunk_<i>" for the new
+        #    text only, so a shorter new version would leave the old tail,
+        #    and a superseded older version would still be searched.
         now = int(time.time())
+        removed_chunks = 0
         for f in loaded:
             if f.state in (graph_docs.CHANGED, graph_docs.NOT_VERIFIED):
                 for did in f.doc_ids:
+                    removed_chunks += _delete_document_chunks(conn, did)
                     conn.upsertVertex("Document", did, {"epoch_processing": 0, "epoch_processed": 0})
             elif f.state == graph_docs.OLDER_VERSION and f.legacy_id:
                 new_id = graph_docs.doc_id(f.name)
+                removed_chunks += _delete_document_chunks(conn, f.legacy_id)
                 conn.upsertVertex("Document", f.legacy_id, {graph_docs.OUTDATED_ATTR: True})
                 conn.upsertEdge(
                     "Document", f.legacy_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
                     {"epoch_added": now},
                 )
+
+        if removed_chunks:
+            from supportai.keyword_index import invalidate_keyword_index
+            invalidate_keyword_index(graphname)
 
         return {
             "graphname": graphname,

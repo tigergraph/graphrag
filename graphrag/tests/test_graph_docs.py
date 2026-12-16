@@ -276,6 +276,18 @@ class TestStates(unittest.TestCase):
             self.assertNotIn("new.md", conflicts)
 
 
+class TestConvertedNameClash(unittest.TestCase):
+    def test_a_file_and_its_jsonl_name_clash(self):
+        with _InTempDir():
+            _keep("uploads", "x.txt", "a")
+            conflicts = gd.upload_id_conflicts(G, ["x.txt.jsonl", "y.md", "y.md.jsonl", "z.md"])
+            self.assertEqual(conflicts["x.txt.jsonl"], ["x.txt"])      # with a kept file
+            self.assertEqual(conflicts["y.md"], ["y.md.jsonl"])        # within one upload
+            self.assertEqual(conflicts["y.md.jsonl"], ["y.md"])
+            self.assertNotIn("z.md", conflicts)
+            self.assertNotIn("x.txt", gd.upload_id_conflicts(G, ["x.txt"]))  # replaces itself
+
+
 class TestRename(unittest.TestCase):
     """Rename of a kept file in conflict."""
 
@@ -646,6 +658,26 @@ class TestDocumentRoutes(unittest.TestCase):
             args = conn.upsertEdge.call_args[0]
             self.assertEqual(args[:5], ("Document", "plain", "SUPERSEDED_BY", "Document", "plain.html"))
 
+    def test_override_deletes_the_chunks_of_the_replaced_text(self):
+        with _InTempDir():
+            self._keep_all()
+            conn = self._conn(self._graph())
+            chunks = {"edited.md": ["edited.md_chunk_0", "edited.md_chunk_1", "edited.md_chunk_2"],
+                      "plain": ["plain_chunk_0"]}
+            conn.getEdges.side_effect = lambda src_type, src_id, edgeType="", targetVertexType="", **kw: [
+                {"to_id": c} for c in chunks.get(src_id, [])]
+            with patch("supportai.keyword_index.invalidate_keyword_index") as invalidate:
+                self._ingest(conn, override=True)
+            deleted = {(c.args[0], tuple(c.args[1])) for c in conn.delVerticesById.call_args_list}
+            self.assertEqual(deleted, {
+                ("DocumentChunk", tuple(chunks["edited.md"])), ("Content", tuple(chunks["edited.md"])),
+                ("DocumentChunk", ("plain_chunk_0",)), ("Content", ("plain_chunk_0",)),
+            })
+            # new.md had no chunks; same.md was skipped.
+            asked = sorted(c.args[1] for c in conn.getEdges.call_args_list)
+            self.assertEqual(asked, ["edited.md", "plain"])
+            invalidate.assert_called_once_with(G)
+
     def test_older_version_needs_the_schema_to_be_replaced(self):
         with _InTempDir():
             _keep("uploads", "plain.html", "plain")
@@ -683,6 +715,17 @@ class TestDocumentRoutes(unittest.TestCase):
             )
             self.assertEqual(resp.status_code, 409, resp.text)
             self.assertIn("Report.pdf (same as report.pdf)", resp.json()["detail"])
+
+    def test_upload_refuses_a_file_whose_jsonl_name_is_taken(self):
+        import io
+        with _InTempDir():
+            _keep("uploads", "x.txt", "a")
+            resp = self._call(
+                "post", f"/ui/{G}/uploads", (["superuser"], {}, "u"),
+                files=[("files", ("x.txt.jsonl", io.BytesIO(b"{}"), "application/json"))],
+            )
+            self.assertEqual(resp.status_code, 409, resp.text)
+            self.assertIn("x.txt.jsonl (same as x.txt)", resp.json()["detail"])
 
 
 if __name__ == "__main__":

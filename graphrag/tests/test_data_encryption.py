@@ -193,6 +193,21 @@ class TestManagedKey(_Env):
         self.assertEqual([a["keys_deleted"] for a in self.audit if a["action"] == "delete_memory"],
                          [False, True])
 
+    def test_folder_that_is_a_live_graph_in_another_case_is_not_removed(self):
+        os.makedirs(os.path.dirname(self.memory_path("Live")), exist_ok=True)
+        sqlite3.connect(self.memory_path("Live")).close()
+        self.m.keys("Live")
+        # A file system that ignores case: "LIVE" reaches the same folders.
+        for base in ("graph_configs", "graph_data"):
+            os.symlink("Live", os.path.join(self.root, base, "LIVE"))
+        targets = [t["target"] for t in self.m.status(None, ["Live"])["targets"]]
+        self.assertIn("Live", targets)
+        self.assertNotIn("LIVE", targets)
+        with self.assertRaises(Rejected):
+            self.m.delete_memory("LIVE", ["Live"], actor="admin")
+        self.assertTrue(os.path.exists(self.memory_path("Live")))
+        self.assertTrue(os.path.exists(self.cfg("Live", "data_key.json")))
+
     def test_delete_memory_of_locked_graph_starts_fresh(self):
         self.m.keys("G")
         dk = self.dk("G")
@@ -440,6 +455,62 @@ class TestChatHistory(_Env):
         new = self.m.keys(CHAT_TARGET).active
         for m in self.fake.messages.values():
             self.assertEqual(value_key_id(text_blob(m["content"])), new)
+
+    def test_text_that_looks_encrypted_is_still_encrypted(self):
+        msg = {"message_id": "m", "content": "enc:v1:hello", "comment": "enc:v2:x"}
+        enc = chat_crypto.encrypt_message(self.m, msg)
+        self.assertNotIn("hello", enc["content"])
+        back = chat_crypto.decrypt_messages(self.m, [enc])[0]
+        self.assertEqual((back["content"], back["comment"]), ("enc:v1:hello", "enc:v2:x"))
+
+    def test_value_copied_into_another_message_does_not_decrypt(self):
+        enc = chat_crypto.encrypt_message(self.m, {"message_id": "victim", "content": "secret"})
+        copied = {"message_id": "attacker", "content": enc["content"]}
+        self.assertEqual(chat_crypto.decrypt_messages(self.m, [copied])[0]["content"],
+                         chat_crypto.UNREADABLE)
+        field = {"message_id": "victim", "comment": enc["content"]}      # other field
+        self.assertEqual(chat_crypto.decrypt_messages(self.m, [field])[0]["comment"],
+                         chat_crypto.UNREADABLE)
+
+    def test_one_unreadable_field_does_not_fail_the_rest(self):
+        good = chat_crypto.encrypt_message(self.m, {"message_id": "g", "content": "fine"})
+        rows = [{"message_id": "b", "content": "enc:v1:hello"}, good,
+                {"message_id": "c", "content": "enc:v2:AAAA"}]
+        out = chat_crypto.decrypt_messages(self.m, rows)
+        self.assertEqual([r["content"] for r in out],
+                         [chat_crypto.UNREADABLE, "fine", chat_crypto.UNREADABLE])
+
+    def test_sweep_binds_old_values_and_skips_unreadable_ones(self):
+        from data_encryption.keys import TEXT_PREFIX, TEXT_PREFIX_V1, _b64
+        self.m.keys(CHAT_TARGET)
+        keys = self.m.keys(CHAT_TARGET)
+        self.fake.messages[3] = {"message_id": "m3", "comment": "",
+                                 "content": TEXT_PREFIX_V1 + _b64(keys.encrypt(b"old build"))}
+        self.fake.messages[4] = {"message_id": "m4", "content": "enc:v1:hello", "comment": ""}
+        self.m.run_sweep(CHAT_TARGET)
+        self.assertNotEqual(self.m._jobs[CHAT_TARGET].state, "failed")
+        self.assertTrue(self.fake.messages[3]["content"].startswith(TEXT_PREFIX))
+        self.assertEqual(self.fake.messages[4]["content"], "enc:v1:hello")     # left as it is
+        rows = chat_crypto.decrypt_messages(self.m, [dict(self.fake.messages[3])])
+        self.assertEqual(rows[0]["content"], "old build")
+
+    def test_lost_chat_key_locks_instead_of_making_a_new_one(self):
+        self.m.keys(CHAT_TARGET)                     # messages are encrypted now
+        os.unlink(self.cfg("chat_history.data_key.json"))
+        m = self.fresh()
+        self.assertEqual(m.locked(CHAT_TARGET).reason, "data_key_missing")
+        self.assertFalse(os.path.exists(self.cfg("chat_history.data_key.json")))
+        m.reset(CHAT_TARGET)                         # the admin can start over
+        self.assertEqual(self.fake.messages, {})
+        self.assertIsNone(m.locked(CHAT_TARGET))
+
+    def test_chat_history_that_cannot_be_asked_is_not_given_a_new_key(self):
+        self.m.keys(CHAT_TARGET)
+        os.unlink(self.cfg("chat_history.data_key.json"))
+        m = self.fresh()
+        with mock.patch.object(chat_crypto, "_service", side_effect=RuntimeError("down")):
+            self.assertIsNotNone(m.locked(CHAT_TARGET))
+        self.assertFalse(os.path.exists(self.cfg("chat_history.data_key.json")))
 
     def test_reset_deletes_only_encrypted_messages(self):
         self.m.keys(CHAT_TARGET)

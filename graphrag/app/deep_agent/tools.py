@@ -40,6 +40,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import quote
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
@@ -414,17 +415,68 @@ def query_is_runnable(name: str, allowlist: List[str]) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in (allowlist or []))
 
 
+def _endpoint_reads_only(info) -> bool:
+    """Whether TigerGraph reports an installed query's endpoint as read-only:
+    ``graphUpdate`` false and nothing to create, update or delete. Missing
+    information counts as a write, since a query's name says nothing about
+    what it does."""
+    if not isinstance(info, dict) or info.get("graphUpdate") is not False:
+        return False
+    return not any(info.get(k) for k in ("createDataList", "updateDataList", "deleteDataList"))
+
+
 def _installed_queries(conn) -> List[str]:
-    """Names of the installed queries of the connection's graph, from its
-    dynamic REST endpoints (``/query/<graph>/<name>``, in any key format)."""
+    """Names of the read-only installed queries of the connection's graph,
+    from its dynamic REST endpoints (``/query/<graph>/<name>``, in any key
+    format). A query with any endpoint that may change data is left out."""
     endpoints = conn.getEndpoints(dynamic=True) or {}
     pattern = re.compile(r"/query/" + re.escape(str(conn.graphname)) + r"/([A-Za-z0-9_]+)")
-    names = set()
-    for ep in endpoints:
+    reads, writes = set(), set()
+    for ep, info in (endpoints.items() if isinstance(endpoints, dict) else []):
         m = pattern.search(str(ep))
         if m:
-            names.add(m.group(1))
-    return sorted(names)
+            (reads if _endpoint_reads_only(info) else writes).add(m.group(1))
+    return sorted(reads - writes)
+
+
+# pyTigerGraph joins type names, ids and parameters into the REST URL as they
+# are, so a value from the model must not be able to change the URL's path or
+# add parameters: "../../query/<graph>/<name>" as a vertex type would run any
+# installed query.
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_FIELD_LIST = re.compile(r"-?[A-Za-z_][A-Za-z0-9_.]*(\s*,\s*-?[A-Za-z_][A-Za-z0-9_.]*)*")
+
+
+def _type_arg(value: Optional[str], what: str, *, wildcard: bool = False,
+              optional: bool = False) -> str:
+    """A vertex or edge type name, checked; "*" when ``wildcard`` allows it."""
+    v = (value or "").strip()
+    if not v:
+        if wildcard:
+            return "*"
+        if optional:
+            return ""
+        raise ValueError(f"{what} is required")
+    if (wildcard and v == "*") or _TYPE_NAME.fullmatch(v):
+        return v
+    raise ValueError(f"{what} must be a type name from the schema, not {v!r}")
+
+
+def _fields_arg(value: Optional[str], what: str) -> str:
+    """A comma-separated attribute list for ``select`` or ``sort``."""
+    v = (value or "").strip()
+    if v and not _FIELD_LIST.fullmatch(v):
+        raise ValueError(f"{what} must be a comma-separated list of attribute names")
+    return v
+
+
+def _filter_arg(value: Optional[str]) -> str:
+    """A ``where`` filter: it becomes one URL parameter, so it may not hold
+    characters that start or separate parameters."""
+    v = (value or "").strip()
+    if any(ch in v for ch in "?&#"):
+        raise ValueError("where may not contain '?', '&' or '#'")
+    return v
 
 
 def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
@@ -432,7 +484,8 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
 
     def get_vertex_count(vertex_type: str = "*", where: str = "") -> str:
         def body():
-            res = conn.getVertexCount(vertex_type or "*", where=where or "")
+            res = conn.getVertexCount(_type_arg(vertex_type, "vertex_type", wildcard=True),
+                                      where=_filter_arg(where))
             return {"ok": True, "summary": "vertex count", "result": res}
         return _run_tool(env, "get_vertex_count", "Counting vertices",
                          {"vertex_type": vertex_type, "where": where}, body)
@@ -440,8 +493,10 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
     def get_edge_count(edge_type: str = "*", source_vertex_type: str = "",
                        target_vertex_type: str = "") -> str:
         def body():
-            res = conn.getEdgeCount(edge_type or "*", sourceVertexType=source_vertex_type or "",
-                                    targetVertexType=target_vertex_type or "")
+            res = conn.getEdgeCount(
+                _type_arg(edge_type, "edge_type", wildcard=True),
+                sourceVertexType=_type_arg(source_vertex_type, "source_vertex_type", optional=True),
+                targetVertexType=_type_arg(target_vertex_type, "target_vertex_type", optional=True))
             return {"ok": True, "summary": "edge count", "result": res}
         return _run_tool(env, "get_edge_count", "Counting edges",
                          {"edge_type": edge_type, "source_vertex_type": source_vertex_type,
@@ -450,8 +505,10 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
     def get_vertices(vertex_type: str, where: str = "", select: str = "", sort: str = "",
                      limit: int = DEFAULT_ROWS) -> str:
         def body():
-            rows = conn.getVertices(vertex_type, select=select or "", where=where or "",
-                                    limit=_limit(limit), sort=sort or "")
+            rows = conn.getVertices(_type_arg(vertex_type, "vertex_type"),
+                                    select=_fields_arg(select, "select"),
+                                    where=_filter_arg(where), limit=_limit(limit),
+                                    sort=_fields_arg(sort, "sort"))
             return {"ok": bool(rows), "summary": f"{len(rows or [])} vertex(es)", "result": rows}
         return _run_tool(env, "get_vertices", "Looking up vertices",
                          {"vertex_type": vertex_type, "where": where, "select": select,
@@ -459,7 +516,8 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
 
     def get_vertices_by_id(vertex_type: str, vertex_ids: List[str]) -> str:
         def body():
-            rows = conn.getVerticesById(vertex_type, list(vertex_ids or [])[:MAX_ROWS])
+            rows = conn.getVerticesById(_type_arg(vertex_type, "vertex_type"),
+                                        list(vertex_ids or [])[:MAX_ROWS])
             return {"ok": bool(rows), "summary": f"{len(rows or [])} vertex(es)", "result": rows}
         return _run_tool(env, "get_vertices_by_id", "Looking up vertices",
                          {"vertex_type": vertex_type, "vertex_ids": vertex_ids}, body)
@@ -467,9 +525,13 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
     def get_edges(source_vertex_type: str, source_vertex_id: str, edge_type: str = "",
                   target_vertex_type: str = "", where: str = "", limit: int = DEFAULT_ROWS) -> str:
         def body():
-            rows = conn.getEdges(source_vertex_type, source_vertex_id, edgeType=edge_type or "",
-                                 targetVertexType=target_vertex_type or "", where=where or "",
-                                 limit=_limit(limit))
+            # getEdges puts the id into the path without escaping it.
+            rows = conn.getEdges(_type_arg(source_vertex_type, "source_vertex_type"),
+                                 quote(str(source_vertex_id), safe=""),
+                                 edgeType=_type_arg(edge_type, "edge_type", optional=True),
+                                 targetVertexType=_type_arg(target_vertex_type, "target_vertex_type",
+                                                            optional=True),
+                                 where=_filter_arg(where), limit=_limit(limit))
             return {"ok": bool(rows), "summary": f"{len(rows or [])} edge(s)", "result": rows}
         return _run_tool(env, "get_edges", "Following relationships",
                          {"source_vertex_type": source_vertex_type,
@@ -523,7 +585,8 @@ def _tigergraph_tools(env: ToolEnv) -> List[BaseTool]:
 
         def run_installed_query(query_name: str, params: Optional[Dict[str, Any]] = None) -> str:
             def body():
-                if not query_is_runnable(query_name, env.installed_query_allowlist):
+                if (not query_is_runnable(query_name, env.installed_query_allowlist)
+                        or query_name not in _installed_queries(conn)):
                     return {"ok": False, "summary": f"query {query_name!r} is not available to the agent"}
                 res = conn.runInstalledQuery(query_name, params=params or {})
                 return {"ok": True, "summary": f"ran {query_name}", "result": res,

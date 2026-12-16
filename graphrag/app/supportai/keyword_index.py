@@ -31,11 +31,11 @@ capitals ("MLK") also searches the names with those initials, with a lower
 weight.
 
 An index is built by ``build_keyword_index`` or on first use, and checked
-again at most every ``_RECHECK_SECONDS``: when the graph's chunk count
-changed, it is built again. A saved index is used only when its
-tokenizer, chunk count and, when the graph sets ``keyword_language``,
-language match.
-``invalidate_keyword_index`` drops the index and its file after a rebuild.
+again at most every ``_RECHECK_SECONDS`` with one small query: chunks added
+since the last check are added to the index; a deleted or rewritten chunk
+builds the index again. A saved index is used when its tokenizer and, when
+the graph sets ``keyword_language``, language match; the check then brings
+it up to date. ``invalidate_keyword_index`` drops the index and its file.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ import os
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import regex
 
@@ -68,6 +68,12 @@ from common.utils.keyword_tokens import (
 logger = logging.getLogger(__name__)
 
 _RECHECK_SECONDS = 60
+# A chunk's epoch_added is taken when ingest creates it, and the chunk is
+# written later in a batch, so it can arrive with an epoch older than one a
+# check already saw. A check that finds changes also reads chunks this many
+# seconds older; a chunk later than that makes the counts differ, and the
+# index is built again.
+_EPOCH_SLACK_SECONDS = 120
 _INDEX_FILE = "keyword_index.json.gz"
 # What a saved index holds besides the tokenizer; change it when _load
 # indexes other text, so saved indexes are built again.
@@ -95,20 +101,65 @@ class BM25Index:
     initials: dict[str, list[list[str]]] = field(default_factory=dict)
     # The analyzer version the index was built with.
     version: str = ""
+    # epoch_added of each chunk, in the order of ``ids``.
+    epochs: list[int] = field(default_factory=list)
+    # How often the text defines each pair; ``abbreviations`` and
+    # ``initials`` keep the most frequent ones.
+    pair_counts: dict[str, Counter] = field(default_factory=dict)
+    name_counts: dict[str, Counter] = field(default_factory=dict)
     _long_forms: dict | None = field(default=None, repr=False, compare=False)
     _vocab: dict | None = field(default=None, repr=False, compare=False)
+    _positions: dict | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def build(cls, docs: list[tuple[str, list[str]]]) -> "BM25Index":
+    def build(cls, docs: list[tuple[str, list[str]]],
+              epochs: list[int] | None = None) -> "BM25Index":
         index = cls()
-        for chunk_id, tokens in docs:
-            pos = len(index.ids)
-            index.ids.append(chunk_id)
-            index.lengths.append(len(tokens))
-            for term, tf in Counter(tokens).items():
-                index.postings.setdefault(term, []).append((pos, tf))
-        index.avg_length = (sum(index.lengths) / len(index.lengths)) if index.lengths else 0.0
+        index._append(docs, epochs)
         return index
+
+    def _append(self, docs: list[tuple[str, list[str]]], epochs: list[int] | None) -> None:
+        for chunk_id, tokens in docs:
+            pos = len(self.ids)
+            self.ids.append(chunk_id)
+            self.lengths.append(len(tokens))
+            for term, tf in Counter(tokens).items():
+                self.postings.setdefault(term, []).append((pos, tf))
+        self.epochs.extend(epochs if epochs is not None else [0] * len(docs))
+        self.avg_length = (sum(self.lengths) / len(self.lengths)) if self.lengths else 0.0
+
+    def with_docs(self, docs: list[tuple[str, list[str]]], epochs: list[int],
+                  pairs: dict[str, Counter], names: dict[str, Counter]) -> "BM25Index":
+        """A new index with ``docs`` added. Searches read the current index
+        without a lock, so it is left as it is: only the posting lists that
+        change are copied."""
+        index = BM25Index(
+            ids=list(self.ids), lengths=list(self.lengths), postings=dict(self.postings),
+            version=self.version, epochs=list(self.epochs),
+            pair_counts=_merged_counts(self.pair_counts, pairs),
+            name_counts=_merged_counts(self.name_counts, names),
+        )
+        for term in {t for _, tokens in docs for t in tokens}:
+            if term in index.postings:
+                index.postings[term] = list(index.postings[term])
+        index._append(docs, epochs)
+        index._set_pairs()
+        return index
+
+    def _set_pairs(self) -> None:
+        self.abbreviations = {
+            abbr: [list(form) for form, _ in forms.most_common(_MAX_LONG_FORMS)]
+            for abbr, forms in self.pair_counts.items()
+        }
+        self.initials = {
+            abbr: [list(name) for name, _ in found.most_common(_MAX_NAMES)]
+            for abbr, found in self.name_counts.items()
+        }
+
+    def position(self, chunk_id: str) -> int | None:
+        if self._positions is None:
+            self._positions = {cid: pos for pos, cid in enumerate(self.ids)}
+        return self._positions.get(chunk_id)
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -164,8 +215,7 @@ class BM25Index:
             return out
         weight = {t: self._idf(t) for t in terms}
         total = sum(weight.values()) or 1.0
-        positions = {cid: pos for pos, cid in enumerate(self.ids)}
-        found = {cid: {t for t in terms if positions[cid] in holders[t]} for cid, _ in chunks}
+        found = {cid: {t for t in terms if self.position(cid) in holders[t]} for cid, _ in chunks}
         best = found[chunks[0][0]]
         union = set().union(*found.values())
         out.coverage = sum(weight[t] for t in best) / total
@@ -292,10 +342,33 @@ class _Entry:
     checked_at: float
     built_at: float
     build_seconds: float
+    # The largest chunk epoch_added the index has seen.
+    max_epoch: int = 0
+    # Chunks found without text yet: {chunk id: epoch_added}. A later check
+    # reads them again.
+    pending: dict[str, int] = field(default_factory=dict)
+    updated_at: float = 0.0
 
 
 _indexes: dict[str, _Entry] = {}
 _lock = threading.Lock()
+# Saved indexes of another format are built again.
+_FORMAT = 2
+
+
+def _merged_counts(base: dict[str, Counter], more: dict[str, Counter]) -> dict[str, Counter]:
+    out = dict(base)
+    for key, counts in more.items():
+        out[key] = out[key] + counts if key in out else Counter(counts)
+    return out
+
+
+def _counts_to_json(counts: dict[str, Counter]) -> dict:
+    return {k: [[list(form), n] for form, n in c.items()] for k, c in counts.items()}
+
+
+def _counts_from_json(data: dict) -> dict[str, Counter]:
+    return {k: Counter({tuple(form): n for form, n in rows}) for k, rows in data.items()}
 
 
 def _index_path(graphname: str) -> str:
@@ -305,16 +378,21 @@ def _index_path(graphname: str) -> str:
 def _save(graphname: str, entry: _Entry) -> None:
     path = _index_path(graphname)
     data = {
+        "format": _FORMAT,
         "tokenizer": entry.index.version,
         "content": _INDEX_CONTENT,
         "chunk_count": entry.chunk_count,
+        "max_epoch": entry.max_epoch,
         "built_at": entry.built_at,
         "build_seconds": entry.build_seconds,
+        "updated_at": entry.updated_at,
+        "pending": entry.pending,
         "ids": entry.index.ids,
+        "epochs": entry.index.epochs,
         "lengths": entry.index.lengths,
         "postings": entry.index.postings,
-        "abbreviations": entry.index.abbreviations,
-        "initials": entry.index.initials,
+        "pair_counts": _counts_to_json(entry.index.pair_counts),
+        "name_counts": _counts_to_json(entry.index.name_counts),
     }
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -326,8 +404,9 @@ def _save(graphname: str, entry: _Entry) -> None:
         logger.warning(f"keyword index for {graphname} not saved: {e}")
 
 
-def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
-    """The saved index, if it matches the analyzer and the chunk count."""
+def _load_saved(graphname: str, now: float) -> _Entry | None:
+    """The saved index, if it matches the analyzer. It may miss chunks
+    added since it was saved; the next check adds them."""
     path = _index_path(graphname)
     if not os.path.exists(path):
         return None
@@ -337,8 +416,9 @@ def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
     except (OSError, ValueError) as e:
         logger.warning(f"saved keyword index for {graphname} unreadable: {e}")
         return None
-    if (not _version_fits(str(data.get("tokenizer") or ""), graphname)
-            or data.get("content") != _INDEX_CONTENT or data.get("chunk_count") != chunk_count):
+    if (data.get("format") != _FORMAT
+            or not _version_fits(str(data.get("tokenizer") or ""), graphname)
+            or data.get("content") != _INDEX_CONTENT):
         return None
     ids, lengths = data["ids"], data["lengths"]
     index = BM25Index(
@@ -346,12 +426,16 @@ def _load_saved(graphname: str, chunk_count: int, now: float) -> _Entry | None:
         lengths=lengths,
         postings={t: [tuple(p) for p in ps] for t, ps in data["postings"].items()},
         avg_length=(sum(lengths) / len(lengths)) if lengths else 0.0,
-        abbreviations=data.get("abbreviations") or {},
-        initials=data.get("initials") or {},
         version=data["tokenizer"],
+        epochs=data["epochs"],
+        pair_counts=_counts_from_json(data.get("pair_counts") or {}),
+        name_counts=_counts_from_json(data.get("name_counts") or {}),
     )
+    index._set_pairs()
     logger.info(f"keyword index for {graphname}: loaded {len(index)} chunks from {path}")
-    return _Entry(index, chunk_count, now, data.get("built_at", now), data.get("build_seconds", 0.0))
+    return _Entry(index, data["chunk_count"], now, data.get("built_at", now),
+                  data.get("build_seconds", 0.0), int(data.get("max_epoch") or 0),
+                  pending=data.get("pending") or {}, updated_at=data.get("updated_at") or 0.0)
 
 
 def _remove_saved(graphname: str) -> None:
@@ -404,40 +488,43 @@ def index_analyzer(index: BM25Index) -> Analyzer:
     return _analyzer(index.version.partition("/")[2] or DEFAULT_LANGUAGE)
 
 
-def _chunk_paths(conn) -> dict[str, str]:
-    """``{chunk id: section path}``. A graph whose chunks have no
-    ``heading_path`` attribute keeps the path at the start of the chunk text,
-    so its paths are empty here."""
+def _chunk_rows(conn) -> dict[str, tuple[str, int]]:
+    """``{chunk id: (section path, epoch_added)}``. A graph whose chunks
+    have no ``heading_path`` attribute keeps the path at the start of the
+    chunk text, so its paths are empty here."""
     try:
-        rows = conn.getVertices("DocumentChunk", select=HEADING_PATH_ATTR)
+        rows = conn.getVertices("DocumentChunk", select=f"{HEADING_PATH_ATTR},epoch_added")
     except Exception:
-        rows = conn.getVertices("DocumentChunk", select="idx")
-    return {r["v_id"]: (r.get("attributes") or {}).get(HEADING_PATH_ATTR) or "" for r in rows}
+        rows = conn.getVertices("DocumentChunk", select="epoch_added")
+    out = {}
+    for r in rows:
+        attrs = r.get("attributes") or {}
+        out[r["v_id"]] = (attrs.get(HEADING_PATH_ATTR) or "", int(attrs.get("epoch_added") or 0))
+    return out
 
 
-def _load(conn) -> BM25Index:
+def _read_texts(conn, chunk_ids: list[str]) -> dict[str, str]:
+    """Text of each chunk, read in batches that fit the database's response
+    size limit; one response with every chunk's text passes it on a large
+    graph."""
+    texts: dict[str, str] = {}
+    for i in range(0, len(chunk_ids), _LOAD_BATCH):
+        texts.update(_texts_within_limit(conn, chunk_ids[i:i + _LOAD_BATCH]))
+    return texts
+
+
+def _analyze(analyzer: Analyzer, chunks: list[tuple[str, str, str]]):
+    """Index terms of each ``(chunk id, section path, text)``, and the
+    abbreviation pairs and name initials the texts define."""
     # Each chunk is indexed as its section path and its text: the path holds
     # the document's own headings, which keyword search should find. The
     # model-written summary is left out, so a match is always on words the
-    # document contains. A chunk's Content vertex has the chunk's id; other
-    # Content vertices hold whole documents.
-    # Text is read in batches that fit the database's response size limit;
-    # one response with every chunk's text passes it on a large graph.
-    paths = _chunk_paths(conn)
-    ids = list(paths)
-    texts: dict[str, str] = {}
-    for i in range(0, len(ids), _LOAD_BATCH):
-        texts.update(_texts_within_limit(conn, ids[i:i + _LOAD_BATCH]))
-    language = language_setting(conn.graphname) or detect_language(texts.values())
-    analyzer = _analyzer(language)
+    # document contains.
     docs = []
     pairs: dict[str, Counter] = {}
     names: dict[str, Counter] = {}
-    for c in ids:
-        if c not in texts:
-            continue
-        text = texts[c]
-        docs.append((c, analyzer.terms(paths[c]) + analyzer.terms(text)))
+    for c, path, text in chunks:
+        docs.append((c, analyzer.terms(path) + analyzer.terms(text)))
         for abbr, long_form in find_abbreviations(text):
             abbr_terms, form_terms = analyzer.terms(abbr), analyzer.terms(long_form)
             if len(abbr_terms) == 1 and form_terms and form_terms != abbr_terms:
@@ -447,17 +534,7 @@ def _load(conn) -> BM25Index:
             name_terms = [t for t in analyzer.terms(name) if len(t) > 1]
             if len(abbr_terms) == 1 and len(name_terms) >= 2:
                 names.setdefault(abbr_terms[0], Counter())[tuple(name_terms)] += 1
-    index = BM25Index.build(docs)
-    index.version = analyzer.version
-    index.abbreviations = {
-        abbr: [list(form) for form, _ in forms.most_common(_MAX_LONG_FORMS)]
-        for abbr, forms in pairs.items()
-    }
-    index.initials = {
-        abbr: [list(name) for name, _ in found.most_common(_MAX_NAMES)]
-        for abbr, found in names.items()
-    }
-    return index
+    return docs, pairs, names
 
 
 # 200 chunks at the default chunk size stay well under TigerGraph's default
@@ -487,17 +564,113 @@ def _texts_within_limit(conn, chunk_ids: list[str]) -> dict[str, str]:
     return _chunk_texts_one_by_one(conn, chunk_ids)
 
 
-def _build(conn, chunk_count: int, now: float) -> _Entry:
+def _build(conn, now: float) -> _Entry:
+    """Build the graph's index from all its chunks. A chunk's Content vertex
+    has the chunk's id; other Content vertices hold whole documents."""
     started = time.perf_counter()
-    index = _load(conn)
+    rows = _chunk_rows(conn)
+    ids = list(rows)
+    texts = _read_texts(conn, ids)
+    language = language_setting(conn.graphname) or detect_language(texts.values())
+    analyzer = _analyzer(language)
+    indexed = [c for c in ids if c in texts]
+    docs, pairs, names = _analyze(analyzer, [(c, rows[c][0], texts[c]) for c in indexed])
+    index = BM25Index.build(docs, [rows[c][1] for c in indexed])
+    index.version = analyzer.version
+    index.pair_counts, index.name_counts = pairs, names
+    index._set_pairs()
     seconds = time.perf_counter() - started
     logger.info(
         f"keyword index for {conn.graphname}: {len(index)} chunks, "
         f"{len(index.postings)} terms, {len(index.abbreviations)} abbreviations "
         f"in {seconds:.2f}s ({index.version})"
     )
-    entry = _Entry(index, chunk_count, now, now, seconds)
+    entry = _Entry(index, len(ids), now, now, seconds,
+                   max_epoch=max((e for _, e in rows.values()), default=0),
+                   pending={c: rows[c][1] for c in ids if c not in texts}, updated_at=now)
     _save(conn.graphname, entry)
+    return entry
+
+
+# Interpreted queries, so the graph needs no installed query. _SUMMARY is
+# all a check reads when nothing changed: the chunk count and the sum of the
+# chunks' epoch_added. An added, deleted or rewritten chunk changes the sum,
+# also when the count stays the same. _RECENT reads the chunks added since
+# ``since`` with their section paths; graphs created before chunk section
+# paths have no heading_path attribute and use its second form.
+_SUMMARY = """INTERPRET QUERY () FOR GRAPH @graphname@ {
+  SumAccum<INT> @@total;
+  S = {DocumentChunk.*};
+  S = SELECT s FROM S:s ACCUM @@total += s.epoch_added;
+  PRINT S.size() AS chunks, @@total AS total;
+}"""
+_RECENT = """INTERPRET QUERY (UINT since) FOR GRAPH @graphname@ {
+  MapAccum<STRING, UINT> @@recent; MapAccum<STRING, STRING> @@paths;
+  S = {DocumentChunk.*};
+  S = SELECT s FROM S:s WHERE s.epoch_added > since
+      ACCUM @@recent += (s.id -> s.epoch_added), @@paths += (s.id -> %s);
+  PRINT @@recent AS recent, @@paths AS paths;
+}"""
+_no_heading_path: set[str] = set()
+
+
+def _recent(conn, since: int) -> dict:
+    graph = conn.graphname
+    if graph not in _no_heading_path:
+        try:
+            return conn.runInterpretedQuery(_RECENT % f"s.{HEADING_PATH_ATTR}", {"since": since})[0]
+        except Exception as e:
+            if HEADING_PATH_ATTR not in str(e):
+                raise
+            _no_heading_path.add(graph)
+    return conn.runInterpretedQuery(_RECENT % '""', {"since": since})[0]
+
+
+def _sync(conn, entry: _Entry, now: float) -> _Entry:
+    """``entry`` brought up to date with the graph: chunks added since the
+    last check are added; when a chunk was deleted or written again, the
+    index is built again."""
+    graph = conn.graphname
+    summary = conn.runInterpretedQuery(_SUMMARY)[0]
+    count, total = int(summary["chunks"]), int(summary["total"])
+    index = entry.index
+    if (not entry.pending and count == len(index)
+            and total == sum(index.epochs)):
+        entry.checked_at = now
+        return entry
+    found = _recent(conn, max(0, entry.max_epoch - _EPOCH_SLACK_SECONDS))
+    recent, paths = found.get("recent") or {}, found.get("paths") or {}
+    new = dict(entry.pending)
+    for c, epoch in recent.items():
+        pos = index.position(c)
+        if pos is None:
+            new[c] = int(epoch)
+        elif index.epochs[pos] != int(epoch):
+            logger.info(f"keyword index for {graph}: chunk {c} was written again; building it again")
+            return _build(conn, now)
+    if count != len(index) + len(new) or total != sum(index.epochs) + sum(new.values()):
+        # A chunk was deleted, or added longer ago than the window reads.
+        logger.info(f"keyword index for {graph}: {count} chunks in the graph, "
+                    f"{len(index) + len(new)} known; building it again")
+        return _build(conn, now)
+    entry = replace(entry, checked_at=now, chunk_count=count,
+                    max_epoch=max([entry.max_epoch, *new.values()]))
+    if not new:
+        return entry
+    started = time.perf_counter()
+    ids = list(new)
+    texts = _read_texts(conn, ids)
+    added = [c for c in ids if c in texts]
+    if added:
+        docs, pairs, names = _analyze(index_analyzer(index),
+                                      [(c, paths.get(c) or "", texts[c]) for c in added])
+        entry.index = index.with_docs(docs, [new[c] for c in added], pairs, names)
+        entry.updated_at = now
+    entry.pending = {c: new[c] for c in ids if c not in texts}
+    if added:
+        logger.info(f"keyword index for {graph}: added {len(added)} chunks "
+                    f"in {time.perf_counter() - started:.2f}s")
+        _save(graph, entry)
     return entry
 
 
@@ -505,7 +678,7 @@ def build_keyword_index(conn) -> _Entry:
     """Build the graph's index now, replacing any cached one."""
     now = time.time()
     with _lock:
-        entry = _build(conn, int(conn.getVertexCount("DocumentChunk")), now)
+        entry = _build(conn, now)
         _indexes[conn.graphname] = entry
     return entry
 
@@ -525,13 +698,9 @@ def get_keyword_index(conn) -> BM25Index | None:
         if entry and now - entry.checked_at < _RECHECK_SECONDS and _current(entry, graph):
             return entry.index if len(entry.index) else None
         try:
-            chunk_count = int(conn.getVertexCount("DocumentChunk"))
-            if entry is None or not _current(entry, graph):
-                entry = _load_saved(graph, chunk_count, now)
-            if entry is None or entry.chunk_count != chunk_count:
-                entry = _build(conn, chunk_count, now)
-            else:
-                entry.checked_at = now
+            if entry is None or entry.chunk_count < 0 or not _current(entry, graph):
+                entry = _load_saved(graph, now)
+            entry = _build(conn, now) if entry is None else _sync(conn, entry, now)
         except Exception as e:
             logger.warning(f"keyword index unavailable for {graph}: {e}")
             entry = _Entry(BM25Index(), -1, now, 0.0, 0.0)
@@ -547,37 +716,41 @@ def _current(entry: _Entry, graphname: str) -> bool:
 
 
 def invalidate_keyword_index(graphname: str) -> None:
-    """Drop the graph's index and its saved file; the next use builds it."""
+    """Drop the graph's index and its saved file; the next use builds it.
+    For changes the check cannot see, such as chunk text rewritten in place."""
     with _lock:
         _indexes.pop(graphname, None)
         _remove_saved(graphname)
 
 
-def _load_saved_into_cache(graphname: str, connect) -> None:
+def recheck_keyword_index(graphname: str) -> None:
+    """Check the graph for changed chunks on the next use, without waiting
+    for ``_RECHECK_SECONDS``."""
+    entry = _indexes.get(graphname)
+    if entry is not None:
+        entry.checked_at = 0.0
+
+
+def _load_saved_into_cache(graphname: str) -> None:
     """Keep the saved index in memory when none is there yet, as the next
-    search would; ``connect`` returns a database connection."""
+    search would."""
     if graphname in _indexes:
         return
     now = time.time()
     with _lock:
         if graphname in _indexes:
             return
-        try:
-            chunk_count = int(connect().getVertexCount("DocumentChunk"))
-            entry = _load_saved(graphname, chunk_count, now)
-        except Exception as e:
-            logger.warning(f"saved keyword index for {graphname} not checked: {e}")
-            return
+        entry = _load_saved(graphname, now)
         if entry is not None:
             _indexes[graphname] = entry
 
 
-def keyword_index_status(graphname: str, connect=None) -> dict:
+def keyword_index_status(graphname: str, load_saved: bool = False) -> dict:
     """What the setup page shows for the graph's keyword index. With
-    ``connect``, a saved index that the next search would use counts as
+    ``load_saved``, a saved index that the next search would use counts as
     built, also before the first search after a restart."""
-    if connect is not None and keyword_search_enabled(graphname):
-        _load_saved_into_cache(graphname, connect)
+    if load_saved and keyword_search_enabled(graphname):
+        _load_saved_into_cache(graphname)
     entry = _indexes.get(graphname)
     built = entry is not None and entry.built_at > 0
     return {

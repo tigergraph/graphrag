@@ -454,17 +454,30 @@ def upload_id_conflicts(graphname: str, names: Iterable[str]) -> dict:
     uploads folder. A kept upload with the same path is not a conflict: the
     upload replaces it."""
     kept = list_kept_files(graphname)
-    out: dict = {}
+    planned = []
     for name in names:
         try:
-            rel = safe_rel_path(name)
+            planned.append(safe_rel_path(name))
         except ValueError:
             continue
+    out: dict = {}
+    for rel in planned:
         did = doc_id(rel)
+        # Two files whose converted files have the same path ("x.txt" and
+        # "x.txt.jsonl") would overwrite each other's converted file, and one
+        # of them would never reach the graph.
+        conv = converted_name(rel).lower()
         others = [
             f.name for f in kept
-            if did in f.doc_ids and not (f.source == UPLOADS and f.name == rel)
+            if not (f.source == UPLOADS and f.name == rel)
+            and (did in f.doc_ids
+                 or (f.source == UPLOADS and converted_name(f.name).lower() == conv))
         ]
+        # Within the upload, only the ".jsonl" clash; names that differ in
+        # letter case only are the document-id check's.
+        others += [o for o in planned
+                   if o.lower() != rel.lower() and converted_name(o).lower() == conv
+                   and o not in others]
         if others:
             out[rel] = others
     return out

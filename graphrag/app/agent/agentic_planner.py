@@ -278,10 +278,10 @@ def plan_question(llm, question, conversation=None, schema_rep="", prior_results
         if hasattr(llm, "prompt_for")
         else llm.agentic_planner_prompt
     )
-    messages = [
-        ("system", system_prompt),
-        ("user", "\n\n".join(user_parts)),
-    ]
+    from tools.gsql_query_tools import has_registered_tools, with_planner_rules
+    if has_registered_tools(ctx):
+        system_prompt = with_planner_rules(system_prompt)
+    messages = [("system", system_prompt), ("user", "\n\n".join(user_parts))]
     try:
         # Plan steps carry free-form ``args`` maps. Where a provider's default
         # structured output is strict JSON schema (the OpenAI family), it

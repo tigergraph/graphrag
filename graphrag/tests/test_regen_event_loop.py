@@ -51,5 +51,44 @@ class TestRegenerateRunsOnTheServiceLoop(unittest.TestCase):
         self.assertEqual(loops, [loop, loop])
 
 
+class TestRegenerateRunsOnce(unittest.TestCase):
+    def test_second_request_while_the_first_connects_is_refused(self):
+        started = []
+
+        async def action(graphname, conn):
+            started.append(graphname)
+            return {"regenerated": 0}
+
+        def slow_conn(graphname, credentials):
+            import time
+            time.sleep(0.2)
+            return object()
+
+        async def both():
+            with mock.patch.object(ecc_main, "_regen_build_conn", side_effect=slow_conn):
+                return await asyncio.gather(
+                    ecc_main._run_regen("G", None, "regen_x", action),
+                    ecc_main._run_regen("G", None, "regen_x", action),
+                    return_exceptions=True)
+
+        results = asyncio.run(both())
+        refused = [r for r in results if isinstance(r, ecc_main.HTTPException)]
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(refused[0].status_code, 409)
+        self.assertEqual(started, ["G"])
+        self.assertNotIn("G:regen_x", ecc_main.running_tasks)
+
+    def test_failed_connection_does_not_leave_the_task_running(self):
+        async def action(graphname, conn):
+            return {}
+
+        async def run():
+            with mock.patch.object(ecc_main, "_regen_build_conn", side_effect=RuntimeError("down")):
+                with self.assertRaises(RuntimeError):
+                    await ecc_main._run_regen("G", None, "regen_y", action)
+        asyncio.run(run())
+        self.assertNotIn("G:regen_y", ecc_main.running_tasks)
+
+
 if __name__ == "__main__":
     unittest.main()

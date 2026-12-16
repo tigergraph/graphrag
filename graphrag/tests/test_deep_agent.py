@@ -68,8 +68,21 @@ class FakeConn:
         return {"Person": 3} if vertex_type == "*" else 3
 
     def getEndpoints(self, dynamic=True):
-        return {"GET /query/TestGraph/top_customers": {}, "POST /query/TestGraph/graphrag_delete_all_communities": {},
-                "GET /query/Other/foreign": {}}
+        read = {"graphUpdate": False, "createDataList": {}, "updateDataList": {}, "deleteDataList": {}}
+        write = {"graphUpdate": True, "updateDataList": {"Customer": ["status"]}}
+        return {"GET /query/TestGraph/top_customers": read,
+                "POST /query/TestGraph/graphrag_delete_all_communities": write,
+                "GET /query/TestGraph/setStatus": write,
+                "GET /query/TestGraph/no_metadata": {},
+                "GET /query/Other/foreign": read}
+
+    def getVertices(self, vertex_type, select="", where="", limit=None, sort=""):
+        self.calls.append(("getVertices", vertex_type, select, where, sort))
+        return [{"v_id": "a"}]
+
+    def getEdges(self, source_type, source_id, edgeType="", targetVertexType="", where="", limit=None):
+        self.calls.append(("getEdges", source_type, source_id, edgeType, targetVertexType, where))
+        return [{"to_id": "b"}]
 
     def getQueryDescription(self, names):
         return [{"queryName": n, "description": "d", "parameters": []} for n in names]
@@ -348,7 +361,7 @@ class TestConnectorGuidance(_Base):
         self.assertIn("## Jira answer guidance", rules)
         main = prompts.main_prompt("g", "2026-01-01", False, connector_guidance=rules)
         self.assertLess(main.index("## Connector guidance"), main.index("## Answer\n"))
-        self.assertIn("## Jira guidance", prompts.graph_analyst_prompt("g", False, rules))
+        self.assertIn("## Jira guidance", prompts.graph_analyst_prompt("g", False, connector_guidance=rules))
         self.assertNotIn("Connector guidance", prompts.main_prompt("g", "2026-01-01", False))
 
     def test_a_general_question_gets_no_connector_rules(self):
@@ -490,6 +503,44 @@ class TestTools(_Base):
         self.assertFalse(out["ok"])
         self.assertEqual(conn.calls, [])
 
+    def test_installed_queries_that_write_are_not_listed_or_run(self):
+        conn = FakeConn()
+        tools = {t.name: t for t in build_tools(ToolEnv(graph_ctx=SimpleNamespace(conn=conn)))["tigergraph"]}
+        listed = json.loads(tools["list_installed_queries"].invoke({}))
+        self.assertEqual([q["name"] for q in listed["queries"]], ["top_customers"])
+        # A name that does not look like a write, run by name anyway; and a
+        # query TigerGraph says nothing about.
+        for name in ("setStatus", "no_metadata"):
+            out = json.loads(tools["run_installed_query"].invoke({"query_name": name, "params": {}}))
+            self.assertFalse(out["ok"], name)
+        self.assertEqual(conn.calls, [])
+        out = json.loads(tools["run_installed_query"].invoke({"query_name": "top_customers", "params": {}}))
+        self.assertTrue(out["ok"])
+
+    def test_tool_arguments_cannot_change_the_rest_url(self):
+        conn = FakeConn()
+        tools = {t.name: t for t in build_tools(ToolEnv(graph_ctx=SimpleNamespace(conn=conn)))["tigergraph"]}
+        bad = [
+            ("get_vertices", {"vertex_type": "../../../query/TestGraph/setStatus?#"}),
+            ("get_vertices", {"vertex_type": "Person", "where": "age>1&limit=999999"}),
+            ("get_vertices", {"vertex_type": "Person", "select": "name?x=1"}),
+            ("get_vertex_count", {"vertex_type": "Person/../x"}),
+            ("get_edge_count", {"edge_type": "KNOWS", "source_vertex_type": "../query"}),
+            ("get_edges", {"source_vertex_type": "Person", "source_vertex_id": "a",
+                           "edge_type": "../../query/TestGraph/setStatus"}),
+        ]
+        for name, args in bad:
+            out = json.loads(tools[name].invoke(args))
+            self.assertFalse(out["ok"], (name, args))
+        self.assertEqual(conn.calls, [])
+        json.loads(tools["get_vertices"].invoke({"vertex_type": "Person", "where": "age > 30",
+                                                 "select": "name,age", "sort": "-age"}))
+        json.loads(tools["get_edges"].invoke({"source_vertex_type": "Person",
+                                              "source_vertex_id": "../../query/x?y#", "edge_type": "KNOWS"}))
+        self.assertEqual(conn.calls[0], ("getVertices", "Person", "name,age", "age > 30", "-age"))
+        # The id is escaped, so it stays one path segment.
+        self.assertEqual(conn.calls[1][2], "..%2F..%2Fquery%2Fx%3Fy%23")
+
     def test_mcp_tools_are_wrapped(self):
         seen = {}
 
@@ -531,6 +582,11 @@ class TestTools(_Base):
         self.assertIn("graphrag__gsql__", prompts.main_prompt(
             "g", "2026-01-01", False, registered_queries=True))
         self.assertNotIn("Registered queries (tools named", prompts.main_prompt("g", "2026-01-01", False))
+        self.assertIn("graphrag__gsql__", prompts.graph_analyst_prompt("g", False, True))
+        analyst = prompts.graph_analyst_prompt("g", False)
+        self.assertNotIn("graphrag__gsql__", analyst)
+        self.assertIn("query_graph", analyst)
+        self.assertNotIn("{", analyst)
 
     def test_tool_output_is_capped(self):
         env = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn()), max_output_chars=2000)
@@ -566,6 +622,21 @@ class TestMemoryStore(_Base):
 
     def test_thread_ids_cannot_collide_across_users(self):
         self.assertNotEqual(mem.thread_id("G", "a:b", "c"), mem.thread_id("G", "a", "b:c"))
+        names = ["Jörg", "Jürg", "王伟", "李娜", "a b", "a_b", "a.b", "a~2Eb", ""]
+        ids = {mem.thread_prefix("G", n) for n in names}
+        self.assertEqual(len(ids), len(names))
+        self.assertEqual(len({mem.memory_namespace("G", n) for n in names}), len(names))
+        self.assertEqual(mem.memory_namespace("G", "plain_user-1"), ("deep_agent", "G", "plain_user-1", "memories"))
+
+    def test_user_names_with_a_dot_can_use_memory(self):
+        from langgraph.store.memory import InMemoryStore
+        ns = mem.memory_namespace("G", "maria.schmidt@example.com")
+        self.assertFalse(any("." in label for label in ns))
+        store = InMemoryStore()
+        store.put(ns, "/AGENTS.md", {"content": "x"})
+        self.assertEqual(store.get(ns, "/AGENTS.md").value, {"content": "x"})
+        p = mem.write_memory("G", "maria.schmidt@example.com", "prefs.md", "y")
+        self.assertEqual(mem.read_memory("G", "maria.schmidt@example.com", p), "y")
         self.assertTrue(mem.thread_id("G", "u", "c").startswith(mem.thread_prefix("G", "u")))
 
     def _threads_of_two_users(self, checkpointer):
