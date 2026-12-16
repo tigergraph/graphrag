@@ -667,7 +667,7 @@ On the **Upload** tab, **Add Files or Folders** adds files or a whole folder to 
 
 Select files one by one or by state, then:
 
-- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph and is marked as outdated. Ingested and Conflict files are not loaded.
+- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph, marked as outdated. The text that a file replaces is no longer searched. Ingested and Conflict files are not loaded.
 - **Delete selected** deletes the stored files. The documents in the graph do not change.
 
 To resolve a conflict, click **Rename** under a file in conflict and enter a new name; the extension stays the same. The file then gets its own state. Deleting one of the files also resolves the conflict.
@@ -775,7 +775,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | ↳ `long_term_memory` | bool | `true` | Keep each user's lasting preferences across conversations. |
 | ↳ `subagents` | bool | `true` | Let the agent hand focused research to its helper agents. |
 | ↳ `recursion_limit` | int | `80` | Most steps the agent may take for one question. |
-| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's installed queries with its generic installed-query tool. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
+| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's read-only installed queries with its generic installed-query tool. Queries that change data are not available to it. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
 | ↳ `installed_query_allowlist` | list | `["*"]` | Name patterns of the installed queries the agent may run. |
 | ↳ `max_tool_output_chars` | int | `60000` | Most characters of one tool result the agent reads. |
 | `agent_style` | string | `"planned"` | Planned / Reactive agent only. Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |
