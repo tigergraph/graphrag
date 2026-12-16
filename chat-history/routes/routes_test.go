@@ -585,7 +585,7 @@ func TestGetFeedback(t *testing.T) {
 
 		// Record the response
 		rr := httptest.NewRecorder()
-		handler := http.HandlerFunc(GetFeedback(cfg.TgDbConfig.Hostname, cfg.TgDbConfig.GsPort, cfg.ChatDbConfig.ConversationAccessRoles))
+		handler := http.HandlerFunc(GetFeedback(cfg.ChatDbConfig.ConversationAccessRoles))
 
 		// Serve the request
 		handler.ServeHTTP(rr, req)

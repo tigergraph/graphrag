@@ -44,6 +44,16 @@ from tools.tool_registry import ToolSpec
 
 logger = logging.getLogger(__name__)
 
+
+def _with_limit(conn):
+    """``conn``, or a copy of it whose runs stop at ``db_config``'s
+    ``default_timeout``."""
+    from common.config import db_config
+    from tools.query_loop import _with_timeout
+    limit_ms = int(db_config.get("default_timeout") or 300) * 1000
+    return _with_timeout(conn, limit_ms) or conn
+
+
 TOOL_PREFIX = "graphrag__gsql__"
 # Model providers accept tool names of at most 64 characters.
 MAX_QUERY_NAME = 64 - len(TOOL_PREFIX)
@@ -618,9 +628,12 @@ def _make_runner(graphname: str, tool: dict):
         try:
             # An installed query runs installed. A query that is not
             # installed, or is still installing, runs in interpreted mode.
+            # Every run has the configured query time limit, also on a
+            # connection that does not send one itself.
+            runner = _with_limit(ctx.conn)
             if _installed_mode(ctx.conn, graphname, name):
                 try:
-                    result = ctx.conn.runInstalledQuery(name, params=args)
+                    result = runner.runInstalledQuery(name, params=args)
                 except Exception:
                     _run_mode.pop((graphname, name), None)
                     if _installed_mode(ctx.conn, graphname, name):
@@ -629,7 +642,7 @@ def _make_runner(graphname: str, tool: dict):
             else:
                 result = None
             if result is None and not _installed_mode(ctx.conn, graphname, name):
-                result = ctx.conn.runInterpretedQuery(
+                result = runner.runInterpretedQuery(
                     interpreted_text(ctx.conn, graphname, name), params=args)
         except Exception as exc:
             text = str(exc)

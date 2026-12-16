@@ -15,6 +15,9 @@ type ChatDbConfig struct {
 	DbLogPath               string   `json:"dbLogPath"`
 	LogPath                 string   `json:"logPath"`
 	ConversationAccessRoles []string `json:"conversationAccessRoles"`
+	// How long a caller that TigerGraph verified is remembered, in seconds.
+	// Absent: 60. 0: every request is verified.
+	AuthCacheSeconds *int `json:"authCacheSeconds"`
 }
 
 type TgDbConfig struct {

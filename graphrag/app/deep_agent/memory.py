@@ -81,6 +81,17 @@ def _safe(part: str) -> str:
     return part or "~"
 
 
+_ESCAPED = re.compile(r"(?:~[0-9A-F]{2})+")
+
+
+def _unsafe(part: str) -> str:
+    """The text that ``_safe`` escaped, as it was."""
+    if part == "~":
+        return ""
+    return _ESCAPED.sub(
+        lambda m: bytes.fromhex(m.group(0).replace("~", "")).decode("utf-8", "replace"), part)
+
+
 def thread_id(graphname: str, user: str, conversation_id: str) -> str:
     """Checkpointer thread id for one conversation of one user on one graph."""
     return f"{_safe(graphname)}:{_safe(user)}:{_safe(conversation_id)}"
@@ -319,7 +330,7 @@ def list_threads(graphname: str, user: str, limit: int = 100) -> list:
     prefix = thread_prefix(graphname, user)
     return [{
         "thread_id": tid,
-        "conversation_id": tid[len(prefix):],
+        "conversation_id": _unsafe(tid[len(prefix):]),
         "updated_at": (cp or {}).get("ts"),
     } for tid, cp in _latest_checkpoints(get_backends(graphname).checkpointer, prefix, limit)]
 

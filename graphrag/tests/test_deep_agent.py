@@ -560,6 +560,18 @@ class TestMemoryStore(_Base):
         self.assertEqual(mem.read_memory("G", "maria.schmidt@example.com", p), "y")
         self.assertTrue(mem.thread_id("G", "u", "c").startswith(mem.thread_prefix("G", "u")))
 
+    def test_listed_conversation_ids_open_the_same_thread(self):
+        from langgraph.checkpoint.base import empty_checkpoint
+        checkpointer = mem.get_backends("G").checkpointer
+        conversations = ["conv.1", "a b", "x:y", "Jörg~7E", "plain-uuid-1"]
+        for cid in conversations:
+            cfg = {"configurable": {"thread_id": mem.thread_id("G", "maria.s", cid), "checkpoint_ns": ""}}
+            checkpointer.put(cfg, empty_checkpoint(), {}, {})
+        listed = mem.list_threads("G", "maria.s")
+        self.assertEqual(sorted(t["conversation_id"] for t in listed), sorted(conversations))
+        for t in listed:
+            self.assertEqual(mem.thread_id("G", "maria.s", t["conversation_id"]), t["thread_id"])
+
     def _threads_of_two_users(self, checkpointer):
         from langgraph.checkpoint.base import empty_checkpoint
         # Two checkpoints per thread; users "u", "u_1" (a LIKE wildcard) and
