@@ -26,6 +26,7 @@ and ``llm_model`` (model id), matching the shapes produced by
 """
 
 import logging
+import re
 import threading
 
 logger = logging.getLogger(__name__)
@@ -97,14 +98,65 @@ def _openai_thinking(model: str) -> bool:
 GEMINI_3_TEMPERATURE = 1.0
 
 
-def gemini_loops_below_default_temperature(model: str) -> bool:
-    """Gemini 3 models, which Google says can loop below temperature 1.0
-    ("Gemini 3 developer guide"). Case-insensitive; accepts a ``models/``
-    prefix."""
+def _gemini_name(model: str) -> str:
     m = (model or "").strip().lower()
-    if m.startswith("models/"):
-        m = m[len("models/"):]
-    return m.startswith("gemini-3")
+    return m[len("models/"):] if m.startswith("models/") else m
+
+
+def _gemini_version(model: str):
+    """``(major, minor)`` of a Gemini model id such as ``gemini-3.8-flash``
+    or ``gemini-4-argon``; ``None`` for an alias without a version."""
+    match = re.match(r"gemini-(\d+)(?:\.(\d+))?(?!\d)", _gemini_name(model))
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def gemini_ignores_sampling(model: str) -> bool:
+    """Gemini 3.5 Flash-Lite, Gemini 3.6 and later models, which ignore
+    ``temperature``, ``top_p`` and ``top_k``. Google says later model
+    generations will reject them, so callers omit them for these models."""
+    version = _gemini_version(model)
+    if version is None:
+        return False
+    return version >= (3, 6) or (version == (3, 5) and "flash-lite" in _gemini_name(model))
+
+
+def gemini_loops_below_default_temperature(model: str) -> bool:
+    """Gemini 3 models that use the temperature they are given. Google says
+    they can loop below temperature 1.0 ("Get started with Gemini 3").
+    Case-insensitive; accepts a ``models/`` prefix."""
+    return _gemini_name(model).startswith("gemini-3") and not gemini_ignores_sampling(model)
+
+
+# Models already logged as getting temperature 1.0.
+_gemini_temperature_logged = set()
+
+
+def gemini_temperature(model: str, configured):
+    """The temperature to send to a Gemini model: ``None`` (send nothing) for
+    models that ignore it, at least 1.0 for Gemini 3 models that loop below
+    it, and the configured value for other models."""
+    if gemini_ignores_sampling(model):
+        return None
+    if (gemini_loops_below_default_temperature(model) and configured is not None
+            and configured < GEMINI_3_TEMPERATURE):
+        if model not in _gemini_temperature_logged:
+            _gemini_temperature_logged.add(model)
+            logger.info(f"{model}: uses temperature {GEMINI_3_TEMPERATURE} instead of "
+                        f"{configured} (Gemini 3 can loop below it)")
+        return GEMINI_3_TEMPERATURE
+    return configured
+
+
+def gemini_minimal_thinking(model: str) -> bool:
+    """Gemini 3 Flash models up to 3.6, which accept thinking level
+    ``minimal``. Pro models, Gemini 3.7 and later, and Gemini 4 reject it."""
+    version = _gemini_version(model)
+    return (
+        version is not None and (3, 0) <= version < (3, 7)
+        and "pro" not in _gemini_name(model)
+    )
 
 
 def openai_rejects_temperature(model: str) -> bool:

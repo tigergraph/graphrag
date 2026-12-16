@@ -18,3 +18,9 @@ __pycache__/
 
 # Release docs
 /RELEASE_NOTES.md
+
+# Per-graph data kept by GraphRAG (keyword indexes, agent memory)
+configs/graph_data/
+
+# Documents kept for each graph (uploads and cloud downloads)
+configs/graph_docs/

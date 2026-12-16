@@ -6,7 +6,7 @@ from typing import Dict, List
 from agent.agent_graph import TigerGraphAgentGraph
 from agent.Q import Q
 from fastapi import WebSocket
-from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+from tools import GenerateCypher, GenerateFunction, GenerateGSQL, MapQuestionToSchema
 
 from common.config import get_embedding_service, get_embedding_store, llm_config, get_completion_config, get_chat_config, get_llm_service
 from common.embeddings.base_embedding_store import EmbeddingStore
@@ -65,9 +65,14 @@ class TigerGraphAgent:
             embedding_store,
         )
 
+        # The query step after the function call: openCypher when use_cypher
+        # is set, GSQL otherwise.
         self.cypher_tool = None
+        self.gsql_tool = None
         if use_cypher:
             self.cypher_tool = GenerateCypher(self.conn, self.llm)
+        else:
+            self.gsql_tool = GenerateGSQL(self.conn, self.llm)
 
         self.q = None
         if ws is not None:
@@ -84,7 +89,8 @@ class TigerGraphAgent:
             self.gen_func,
             cypher_gen_tool=self.cypher_tool,
             q=self.q,
-            supportai_retriever=supportai_retriever
+            supportai_retriever=supportai_retriever,
+            gsql_gen_tool=self.gsql_tool,
         ).create_graph()
 
         logger.debug(f"request_id={req_id_cv.get()} agent initialized")
@@ -154,6 +160,14 @@ class TigerGraphAgent:
                     ctx = state.get("context", {})
                     return _safe({
                         "context": ctx if isinstance(ctx, dict) else str(ctx),
+                        "lookup_source": lookup,
+                    })
+                elif node == "generate_gsql":
+                    ctx = state.get("context", {})
+                    return _safe({
+                        "gsql": ctx.get("gsql", "") if isinstance(ctx, dict) else "",
+                        "reasoning": ctx.get("reasoning", "") if isinstance(ctx, dict) else "",
+                        "result": ctx.get("result", "") if isinstance(ctx, dict) else "",
                         "lookup_source": lookup,
                     })
                 elif node == "generate_cypher":
@@ -277,7 +291,8 @@ class TigerGraphAgent:
             )
 
 
-def make_agent(graphname, conn, use_cypher, ws: WebSocket = None, supportai_retriever="auto", mode=None, agent_style="auto"):
+def make_agent(graphname, conn, use_cypher, ws: WebSocket = None, supportai_retriever="auto", mode=None, agent_style="auto",
+               conversation_id=None, user=None):
     """Build the chat agent for a graph.
 
     ``mode`` selects the engine: ``"agentic"`` (default) returns the
@@ -312,6 +327,20 @@ def make_agent(graphname, conn, use_cypher, ws: WebSocket = None, supportai_retr
     embedding_store = get_embedding_store()
 
     if agentic:
+        # Agent mode runs on the Deep Agent engine unless the graph config
+        # selects the legacy planner/react engine (agent_engine: "legacy").
+        from common.config import get_graphrag_config
+        from deep_agent.settings import use_deep_agent
+        if use_deep_agent(get_graphrag_config(graphname)):
+            from deep_agent import DeepGraphRAGAgent
+            agent = DeepGraphRAGAgent(
+                llm_provider, conn, embedding_service, embedding_store,
+                use_cypher=use_cypher, ws=ws,
+                conversation_id=conversation_id, user=user,
+            )
+            agent.engine_note = None
+            return agent
+
         from agent.agentic_agent import AgenticAgent
         agent = AgenticAgent(
             llm_provider, conn, embedding_service, embedding_store,

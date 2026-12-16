@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 _config_file_lock = threading.Lock()
 from pyTigerGraph import TigerGraphConnection
 
+from common.utils.tg_json import use_jiter_for_tigergraph
+
+use_jiter_for_tigergraph()
+
 from common.embeddings.embedding_services import (
     AWS_Bedrock_Embedding,
     AzureOpenAI_Ada002,
@@ -338,6 +342,26 @@ def get_agent_mode(graphname=None) -> str:
     """
     mode = get_graphrag_config(graphname).get("agent_mode", "agentic")
     return "classic" if str(mode).lower() == "classic" else "agentic"
+
+
+def get_use_cypher(graphname=None) -> bool:
+    """Return whether generated graph queries are openCypher (``True``) or
+    GSQL (``False``) for the graph. Read from ``graphrag_config.use_cypher``
+    with per-graph override; when the key is absent, the ``USE_CYPHER``
+    environment variable decides, and openCypher is the default.
+    """
+    value = get_graphrag_config(graphname).get("use_cypher")
+    if value is None:
+        return use_cypher_default()
+    if isinstance(value, str):
+        return value.strip().lower() != "false"
+    return bool(value)
+
+
+def use_cypher_default() -> bool:
+    """The query language when ``graphrag_config.use_cypher`` is not set."""
+    # TODO(GML-2501): remove the USE_CYPHER fallback in 3.0.
+    return os.getenv("USE_CYPHER", "true").strip().lower() != "false"
 
 
 def get_tool_selection_mode(graphname=None) -> str:

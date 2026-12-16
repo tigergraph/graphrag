@@ -26,6 +26,7 @@ import time
 import traceback
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
 import asyncer
 import httpx
@@ -52,9 +53,10 @@ from pyTigerGraph import TigerGraphConnection
 from pyTigerGraph.common.exception import TigerGraphException
 from tools.validation_utils import MapQuestionToSchemaException
 
-from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services
+from common.config import db_config, graphrag_config, embedding_service, llm_config, service_status, get_chat_config, get_completion_config, get_embedding_config, get_multimodal_config, validate_graphname, get_llm_service, resolve_llm_services, get_use_cypher, use_cypher_default
 from common.db.connections import get_db_connection_pwd_manual
 from common.db import schema_utils as schema_utils_mod
+from common.utils import graph_docs, run_usage
 from common.db import schema_extraction as schema_extraction_mod
 from common.utils.text_extractors import (
     ExtractionError,
@@ -160,7 +162,6 @@ def _save_trace_log(message_id: str, conversation_id: str, user_query: str, resp
 # Validated graph name path parameter — rejects path traversal characters
 ValidGraphName = Annotated[str, Path(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
-use_cypher = os.getenv("USE_CYPHER", "false").lower() == "true"
 route_prefix = "/ui"  # APIRouter's prefix doesn't work with the websocket, so it has to be done here
 router = APIRouter(tags=["UI"])
 llm_config_lock = asyncio.Lock()
@@ -398,6 +399,37 @@ def _resolve_llm_config_access(
             return "chatbot_only"
     raise HTTPException(status_code=403, detail="Insufficient permissions.")
 
+# Roles that manage the documents of every graph.
+_DOCUMENT_ADMIN_GLOBAL_ROLES = {"superuser", "globaldesigner"}
+
+
+def _is_document_admin(global_roles, graph_roles: dict, graphname: str) -> bool:
+    """A superuser or globaldesigner manages the documents of all graphs; a
+    user with the admin role on a graph manages that graph's documents."""
+    if any(r in _DOCUMENT_ADMIN_GLOBAL_ROLES for r in (global_roles or [])):
+        return True
+    return "admin" in [r.lower() for r in (graph_roles or {}).get(graphname, [])]
+
+
+def _require_document_admin(credentials: HTTPBasicCredentials, graphname: str,
+                            action: str = "manage its documents") -> None:
+    """Raise 403 unless the user is an admin of ``graphname``: a superuser, a
+    globaldesigner, or a user with the admin role on the graph."""
+    validate_graphname(graphname)
+    try:
+        global_roles, graph_roles, _ = _get_user_role_details(
+            credentials.username, credentials.password
+        )
+    except Exception as e:
+        logger.error(f"Failed to resolve user roles: {e}")
+        raise HTTPException(status_code=403, detail="Unable to verify user roles.")
+    if not _is_document_admin(global_roles, graph_roles, graphname):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only an admin of graph '{graphname}' can {action}.",
+        )
+
+
 def _ecc_jobs_running(graphs: list[str], auth_header: str) -> bool:
     if not graphs:
         return False
@@ -490,6 +522,27 @@ def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
     username = resolved or creds.username
     encoded = base64.b64encode(f"{username}:{creds.password}".encode()).decode()
     return f"Basic {encoded}"
+
+
+CHAT_HISTORY_LOCKED = "Chat history is locked. An admin must provide the encryption key."
+
+
+def _encrypted_message(message: Message) -> dict:
+    """The message as sent to chat-history, with its text encrypted."""
+    import data_encryption
+    from data_encryption.chat_crypto import encrypt_message
+    return encrypt_message(data_encryption.manager(), message.model_dump())
+
+
+def _decrypted(data):
+    """A chat-history response with its message text decrypted (423 if the
+    chat history is locked)."""
+    import data_encryption
+    from data_encryption.chat_crypto import decrypt_messages
+    try:
+        return decrypt_messages(data_encryption.manager(), data)
+    except data_encryption.Locked:
+        raise HTTPException(status_code=423, detail=CHAT_HISTORY_LOCKED)
 
 
 def _ecc_auth_header(creds: HTTPBasicCredentials) -> str:
@@ -796,10 +849,15 @@ def add_feedback(
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
 ):
     creds = creds[1]
+    import data_encryption
+    try:
+        payload = _encrypted_message(message)
+    except data_encryption.Locked:
+        raise HTTPException(status_code=423, detail=CHAT_HISTORY_LOCKED)
     try:
         res = httpx.post(
             f"{graphrag_config['chat_history_api']}/conversation",
-            json=message.model_dump(),
+            json=payload,
             headers={"Authorization": _chat_history_auth_header(creds)},
         )
         res.raise_for_status()
@@ -1220,13 +1278,16 @@ def suggest_type_descriptions(
 def _get_domain_schema_for_render(conn, graphname: str):
     """Snapshot the live domain schema for templated-retriever rendering.
 
-    Returns ``(domain_vts, domain_edges, include_entity)`` sorted for
-    deterministic rendering. Returns empty lists on any failure — the
-    caller falls back to comparing the unrendered template (acceptable
-    for graphs without dynamic schema).
+    Returns ``(domain_vts, domain_edges, include_entity, chunk_context)``
+    sorted for deterministic rendering; ``chunk_context`` is true when
+    DocumentChunk has the heading_path attribute. Returns empty lists on any
+    failure — the caller falls back to comparing the unrendered template
+    (acceptable for graphs without dynamic schema).
     """
     try:
         from common.db.schema_utils import read_existing_schema, is_structural_type
+        from common.utils.chunk_context import schema_has_chunk_context
+        chunk_context = schema_has_chunk_context(conn.getSchema(force=True))
         snapshot = read_existing_schema(conn)
         domain_vts = sorted(
             v for v in snapshot.vertex_types if not is_structural_type(v)
@@ -1235,25 +1296,32 @@ def _get_domain_schema_for_render(conn, graphname: str):
             e for e in snapshot.edge_pairs.keys()
             if not is_structural_type(e) and not e.startswith("reverse_")
         )
-        # Always include Entity in the community-walk start set, matching
-        # what install_retrievers does at init.
-        return domain_vts, domain_edges, True
+        # Repair renders the retrievers the way setup installs them.
+        from common.config import graphrag_config
+        from common.db.retriever_render import resolve_include_entity
+        include_entity = resolve_include_entity(
+            graphrag_config.get, has_domain_schema=bool(domain_vts),
+        )
+        return domain_vts, domain_edges, include_entity, chunk_context
     except Exception as e:
         logger.warning(
             f"_get_domain_schema_for_render({graphname}) failed: {e}; "
             f"templated retrievers will be checked against unrendered template"
         )
-        return [], [], False
+        return [], [], False, False
 
 
-def _local_query_hash(q_path: str, q_name: str,
-                     domain_vts: list, domain_edges: list, include_entity: bool):
-    """Return the normalized hash for the LOCAL query body.
+def _local_query_hashes(q_path: str, q_name: str,
+                        domain_vts: list, domain_edges: list,
+                        chunk_context: bool = False):
+    """Return the normalized hashes an up-to-date installed body may have.
 
     For templated retrievers, render the template with the graph's live
     domain VTs / edges first — otherwise the local template (no domain
     types injected) won't match the installed body (which has them
-    baked in at install time).
+    baked in at install time). A retriever installed with or without the
+    Entity layer is current: setup picks either one from
+    ``retrieval_include_entity`` and the graph's state at install time.
     """
     from common.db.migrate import _gsql_hash, _read_local_query
     from common.db.retriever_render import TEMPLATED_RETRIEVERS, render_retriever_body
@@ -1261,14 +1329,18 @@ def _local_query_hash(q_path: str, q_name: str,
     body = _read_local_query(q_path)
     if body is None:
         return None
-    if q_name in TEMPLATED_RETRIEVERS:
-        body = render_retriever_body(
+    if q_name not in TEMPLATED_RETRIEVERS:
+        return {_gsql_hash(body)}
+    return {
+        _gsql_hash(render_retriever_body(
             body,
             domain_vts=domain_vts,
             domain_edges=domain_edges,
             include_entity=include_entity,
-        )
-    return _gsql_hash(body)
+            chunk_context=chunk_context,
+        ))
+        for include_entity in (True, False)
+    }
 
 
 # The queries the migration assistant checks for a GraphRAG graph come from the
@@ -1313,10 +1385,10 @@ def migration_status(
     cred_obj = creds[1]
     conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
 
-    schema_compatible, schema_check_failed = _schema_compatibility(conn, graphname)
+    schema_compatible, schema_check_failed, missing_pairs = _schema_compatibility(conn, graphname)
 
     # Read live domain schema once for templated-retriever rendering.
-    domain_vts, domain_edges, include_entity = _get_domain_schema_for_render(conn, graphname)
+    domain_vts, domain_edges, _, chunk_context = _get_domain_schema_for_render(conn, graphname)
 
     outdated: list[str] = []
     up_to_date: list[str] = []
@@ -1333,10 +1405,10 @@ def migration_status(
             missing_files.append(q_path)
             continue
         q_name = os.path.splitext(os.path.basename(q_path))[0]
-        local_hash = _local_query_hash(
-            q_path, q_name, domain_vts, domain_edges, include_entity
+        local_hashes = _local_query_hashes(
+            q_path, q_name, domain_vts, domain_edges, chunk_context
         )
-        if local_hash is None:
+        if local_hashes is None:
             missing_files.append(q_path)
             continue
         if q_name not in installed_names:
@@ -1352,7 +1424,7 @@ def migration_status(
             # Installed endpoint but no readable body — treat as needing repair.
             not_installed.append(q_name)
             continue
-        if _gsql_hash(installed_body) != local_hash:
+        if _gsql_hash(installed_body) not in local_hashes:
             outdated.append(q_name)
         else:
             up_to_date.append(q_name)
@@ -1401,11 +1473,13 @@ def migration_status(
     embeddings_by_type: dict = {}
     embeddings_total_missing = 0
     community_summaries: dict = {}
+    chunk_context: dict = {}
     try:
         from common.db.health import (
             embeddable_types,
             embedding_coverage,
             community_summary_health,
+            chunk_context_health,
         )
 
         for vt in embeddable_types(conn):
@@ -1416,6 +1490,9 @@ def migration_status(
         csh = community_summary_health(conn)
         if csh is not None:
             community_summaries = csh
+        cch = chunk_context_health(conn)
+        if cch is not None:
+            chunk_context = cch
     except Exception as e:
         logger.warning(f"migration_status health check failed: {e}")
 
@@ -1430,6 +1507,7 @@ def migration_status(
         "schema": {
             "compatible": schema_compatible,
             "check_failed": schema_check_failed,
+            "missing_pairs": [f"{e}: {f} -> {t}" for e, f, t in missing_pairs],
         },
         "prompts": prompt_issues,
         "embeddings": {
@@ -1441,28 +1519,37 @@ def migration_status(
         "community_summaries_incomplete": bool(
             community_summaries.get("needs_resummarize", 0)
         ),
-        "needs_repair": bool(outdated) or bool(not_installed) or bool(prompt_issues),
+        "document_versions_missing": _document_versions_missing(conn),
+        "chunk_context": chunk_context,
+        "chunk_context_missing": bool(chunk_context) and not chunk_context.get("schema_ready"),
+        "needs_repair": bool(outdated) or bool(not_installed) or bool(prompt_issues) or bool(missing_pairs),
         "repairable": schema_compatible,
     }
 
 
-def _schema_compatibility(conn, graphname) -> tuple[bool, bool]:
-    """``(compatible, check_failed)`` for the graph's schema; differences are
-    logged, not returned, since they are only useful to an administrator
-    reading the server log."""
+def _schema_compatibility(conn, graphname) -> tuple[bool, bool, list]:
+    """``(compatible, check_failed, missing_pairs)`` for the graph's schema.
+    ``missing_pairs`` lists the structural (edge, from, to) pairs that Repair
+    adds. Differences are logged, not returned, since they are only useful to
+    an administrator reading the logs."""
     from common.db.migrate import check_schema_compatibility
 
     try:
         result = check_schema_compatibility(conn)
     except Exception as e:
         logger.warning(f"migration: schema check for {graphname} failed: {e}")
-        return False, True
+        return False, True, []
     if not result.compatible:
         logger.warning(
             f"migration: graph {graphname} does not match the current base schema "
             f"and cannot be repaired in place: {'; '.join(result.differences)}"
         )
-    return result.compatible, False
+    if result.missing_pairs:
+        logger.warning(
+            f"migration: graph {graphname} lacks edge pairs: "
+            + ", ".join(f"{e} {f}->{t}" for e, f, t in result.missing_pairs)
+        )
+    return result.compatible, False, result.missing_pairs
 
 
 async def _proxy_regen(graphname, creds, action):
@@ -1501,6 +1588,226 @@ async def migration_regenerate_summaries(
     """Re-summarize communities with placeholder/empty summaries and re-embed
     (GML-2176). Targeted — not a full rebuild. Returns {resummarized, skipped}."""
     return await _proxy_regen(graphname, creds, "regenerate_summaries")
+
+
+_SCHEMA_CHANGE_WAIT_SECONDS = 1800
+
+
+def _graph_has_chunk_context(conn) -> bool:
+    from common.utils.chunk_context import schema_has_chunk_context
+    return schema_has_chunk_context(conn.getSchema(force=True))
+
+
+def _add_chunk_context_schema(graphname, creds) -> dict:
+    """Add the heading_path and summary attributes to DocumentChunk, then
+    install again the queries that the schema change uninstalled. The
+    templated retrievers are installed in the form that shows the heading
+    path. Returns the reinstall result; empty when the graph had the
+    attributes."""
+    from common.db.migrate import get_installed_query_names
+    from common.db.retriever_render import TEMPLATED_RETRIEVERS
+    from common.utils.chunk_context import SCHEMA_JOB, schema_change_gsql
+
+    if get_rebuilding_graph() == graphname:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is being rebuilt; retry after it completes.",
+        )
+    conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
+    if _graph_has_chunk_context(conn):
+        return {}
+    compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
+    if check_failed:
+        raise HTTPException(status_code=503, detail="The graph's schema could not be checked. Try again shortly.")
+    if not compatible:
+        raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
+    if missing_pairs:
+        raise HTTPException(status_code=409, detail=_MISSING_PAIRS_MESSAGE)
+    if not acquire_graph_lock(graphname, "migration"):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is currently busy with '{current}'. "
+                   f"Wait for it to finish, then try again.",
+        )
+    try:
+        installed = get_installed_query_names(conn, graphname)
+        if SCHEMA_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+            # Left by an earlier attempt that did not finish.
+            conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {SCHEMA_JOB}")
+        try:
+            err = gsql_output_error(conn.gsql(schema_change_gsql(graphname)))
+        except Exception as e:
+            # TigerGraph can close a long schema-change request while the
+            # change goes on; wait for the attributes below.
+            logger.warning(f"chunk context schema change on {graphname}: {e}")
+            err = None
+        if err:
+            logger.error(f"chunk context schema change failed on {graphname}: {err}")
+            raise HTTPException(
+                status_code=500,
+                detail="Could not add the chunk attributes to the graph schema.",
+            )
+        deadline = time.time() + _SCHEMA_CHANGE_WAIT_SECONDS
+        while not _graph_has_chunk_context(conn):
+            if time.time() > deadline:
+                raise HTTPException(
+                    status_code=504,
+                    detail="Adding the chunk attributes did not finish. Check again later.",
+                )
+            time.sleep(15)
+        if SCHEMA_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+            conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {SCHEMA_JOB}")
+
+        managed = {os.path.splitext(os.path.basename(p))[0] for p in _MIGRATION_QUERY_PATHS}
+        now_installed = get_installed_query_names(conn, graphname)
+        missing = installed - now_installed
+        rerender = sorted((installed & set(TEMPLATED_RETRIEVERS) & managed) - missing)
+        result = _migration_apply_inner(
+            graphname, conn,
+            apply_schema=False,
+            queries_outdated=rerender,
+            queries_not_installed=sorted(missing & managed),
+        )
+        others = sorted(missing - managed)
+        if others:
+            logger.info(f"Reinstalling {len(others)} other queries on {graphname} after the schema change")
+            conn.installQueries(others)
+        return result
+    finally:
+        release_graph_lock(graphname, "migration")
+
+
+@router.post(route_prefix + "/{graphname}/migration/chunk_context")
+async def migration_chunk_context(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Add the chunk heading_path and summary attributes (GML-2369), install
+    the queries again, and move existing chunk breadcrumbs from the chunk
+    text to heading_path. Returns {moved, unchanged, not_matched}."""
+    reinstall = await asyncio.to_thread(_add_chunk_context_schema, graphname, creds)
+    result = await _proxy_regen(graphname, creds, "move_heading_paths")
+    # The chunk text changed while the chunk count did not; build the keyword
+    # index again on next use.
+    from supportai.keyword_index import invalidate_keyword_index
+    invalidate_keyword_index(graphname)
+    if reinstall.get("errors"):
+        result["query_errors"] = reinstall["errors"]
+    return result
+
+
+@router.post(route_prefix + "/{graphname}/migration/regenerate_chunk_summaries")
+async def migration_regenerate_chunk_summaries(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Generate summaries for chunks without one and re-embed them
+    (GML-2369). Returns {summarized, skipped}."""
+    return await _proxy_regen(graphname, creds, "regenerate_chunk_summaries")
+
+
+def _set_graph_keyword_search(graphname: str, enabled: bool) -> None:
+    """Set ``keyword_search`` in the graph's own settings, keeping its other
+    overrides."""
+    from common.config import _config_file_lock
+
+    path = os.path.join("configs", "graph_configs", graphname, "server_config.json")
+    with _config_file_lock:
+        graph_server_config = {}
+        if os.path.exists(path):
+            with open(path, "r") as f:
+                graph_server_config = json.load(f)
+        overrides = graph_server_config.setdefault("graphrag_config", {})
+        overrides["keyword_search"] = enabled
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(graph_server_config, f, indent=2)
+        os.replace(tmp, path)
+
+
+@router.get(route_prefix + "/{graphname}/keyword_index")
+def keyword_index_status_endpoint(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Whether keyword search is on for the graph, and its index size."""
+    from supportai.keyword_index import keyword_index_status
+    return keyword_index_status(graphname, load_saved=True)
+
+
+@router.post(route_prefix + "/{graphname}/keyword_index")
+async def keyword_index_update(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict, Body()],
+):
+    """Turn keyword search on or off for the graph (``{"enabled": bool}``).
+    Turning it on builds the index now; a later call with ``enabled: true``
+    builds it again."""
+    from supportai.keyword_index import (
+        build_keyword_index,
+        invalidate_keyword_index,
+        keyword_index_status,
+    )
+
+    _require_roles(creds[1], {"superuser", "globaldesigner"})
+    enabled = bool(payload.get("enabled"))
+    if enabled:
+        if get_rebuilding_graph() == graphname:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Graph '{graphname}' is being rebuilt; retry after it completes.",
+            )
+        conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
+        await asyncio.to_thread(build_keyword_index, conn)
+    else:
+        invalidate_keyword_index(graphname)
+    _set_graph_keyword_search(graphname, enabled)
+    return keyword_index_status(graphname)
+
+
+def _add_edge_pairs(conn, graphname: str, pairs: list) -> list[str]:
+    """Add the structural edge ``pairs`` in one schema change job, wait until
+    the graph has them, and install again the queries outside the shipped
+    set that the schema change uninstalled. Returns those query names; the
+    caller repairs the shipped queries. Runs under the graph lock."""
+    from common.db.migrate import (
+        EDGE_PAIRS_JOB, add_edge_pairs_gsql, check_schema_compatibility, get_installed_query_names,
+    )
+
+    started = time.time()
+    installed = get_installed_query_names(conn, graphname)
+    if EDGE_PAIRS_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+        # Left by an earlier attempt that did not finish.
+        conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {EDGE_PAIRS_JOB}")
+    logger.info(f"migration: adding {len(pairs)} edge pair(s) to {graphname} (job {EDGE_PAIRS_JOB})")
+    try:
+        err = gsql_output_error(conn.gsql(add_edge_pairs_gsql(graphname, pairs)))
+    except Exception as e:
+        # TigerGraph can close a long schema-change request while the change
+        # goes on; wait for the pairs below.
+        logger.warning(f"edge pair schema change on {graphname}: {e}")
+        err = None
+    if err:
+        logger.error(f"edge pair schema change failed on {graphname}: {err}")
+        raise HTTPException(status_code=500, detail="Could not add the missing edge pairs to the graph schema.")
+    deadline = time.time() + _SCHEMA_CHANGE_WAIT_SECONDS
+    while check_schema_compatibility(conn).missing_pairs:
+        if time.time() > deadline:
+            raise HTTPException(status_code=504, detail="Adding the edge pairs did not finish. Check again later.")
+        time.sleep(15)
+    if EDGE_PAIRS_JOB in conn.gsql(f"USE GRAPH {graphname}\nls"):
+        conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {EDGE_PAIRS_JOB}")
+    logger.info(f"migration: edge pairs added to {graphname} in {time.time() - started:.0f}s")
+
+    managed = {os.path.splitext(os.path.basename(p))[0] for p in _MIGRATION_QUERY_PATHS}
+    others = sorted((installed - get_installed_query_names(conn, graphname)) - managed)
+    if others:
+        logger.info(f"Reinstalling {len(others)} other queries on {graphname} after the schema change")
+        conn.installQueries(others)
+    return others
 
 
 @router.post(route_prefix + "/{graphname}/migration/apply")
@@ -1574,7 +1881,7 @@ def migration_apply(
     try:
         cred_obj = creds[1]
         conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
-        compatible, check_failed = _schema_compatibility(conn, graphname)
+        compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
         if check_failed:
             raise HTTPException(
                 status_code=503,
@@ -1582,20 +1889,146 @@ def migration_apply(
             )
         if not compatible:
             raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
-        return _migration_apply_inner(
+        others_reinstalled: list[str] = []
+        if missing_pairs:
+            others_reinstalled = _add_edge_pairs(conn, graphname, missing_pairs)
+            # The schema change uninstalled queries and changes how the
+            # templated retrievers render, so the lists from the status check
+            # are out of date: detect the repair set again.
+            queries_outdated = queries_not_installed = None
+        result = _migration_apply_inner(
             graphname, conn,
             queries_outdated=queries_outdated,
             queries_not_installed=queries_not_installed,
             apply_schema=apply_schema,
         )
+        if missing_pairs:
+            result["edge_pairs_added"] = [f"{e}: {f} -> {t}" for e, f, t in missing_pairs]
+        if others_reinstalled:
+            result["queries_reinstalled"] = list(result.get("queries_reinstalled") or []) + others_reinstalled
+        return result
     finally:
         release_graph_lock(graphname, "migration")
 
+
+_MISSING_PAIRS_MESSAGE = (
+    "The graph's schema is missing connections between some vertex types. "
+    "Run Repair in the Migration Assistant first, then try again."
+)
 
 _INCOMPATIBLE_SCHEMA_MESSAGE = (
     "This graph was created with an older version of GraphRAG and can't be "
     "repaired in place. Create a new graph and ingest its documents again."
 )
+
+
+def _document_versions_missing(conn) -> bool:
+    """True when the graph's Document type lacks the checksum and outdated
+    attributes or the SUPERSEDED_BY edge type. False when it cannot be read."""
+    try:
+        return not supportai.graph_has_document_versions(conn)
+    except Exception as e:
+        logger.warning(f"document version schema check failed: {e}")
+        return False
+
+
+_DOCUMENT_SCHEMA_WAIT_SECONDS = 1800
+
+
+def _add_document_versions_schema(graphname: str, creds) -> dict:
+    """Add the Document checksum and outdated attributes and the
+    SUPERSEDED_BY edge type, install again the queries the schema change
+    uninstalled, and create the loading jobs again in the form that loads
+    the checksum. Returns the query reinstall result; empty when the graph
+    already had the schema."""
+    from common.db.migrate import get_installed_query_names
+    from common.db.schema_utils import gsql_output_error
+
+    if get_rebuilding_graph() == graphname:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is being rebuilt; retry after it completes.",
+        )
+    conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
+    if supportai.graph_has_document_versions(conn):
+        return {}
+    compatible, check_failed, missing_pairs = _schema_compatibility(conn, graphname)
+    if check_failed:
+        raise HTTPException(status_code=503, detail="The graph's schema could not be checked. Try again shortly.")
+    if not compatible:
+        raise HTTPException(status_code=409, detail=_INCOMPATIBLE_SCHEMA_MESSAGE)
+    if missing_pairs:
+        raise HTTPException(status_code=409, detail=_MISSING_PAIRS_MESSAGE)
+    if not acquire_graph_lock(graphname, "migration"):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is currently busy with '{current}'. "
+                   f"Wait for it to finish, then try again.",
+        )
+    try:
+        job = supportai.DOCUMENT_VERSIONS_SCHEMA_JOB
+        installed = get_installed_query_names(conn, graphname)
+        if job in conn.gsql(f"USE GRAPH {graphname}\nls"):
+            # A job left by an earlier attempt that did not finish.
+            conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {job}")
+        try:
+            doc_attrs, has_superseded = supportai.document_schema_state(conn)
+            versions_gsql = supportai.document_versions_schema_gsql(graphname, doc_attrs, has_superseded)
+            err = gsql_output_error(conn.gsql(versions_gsql)) if versions_gsql else None
+        except Exception as e:
+            # A long schema change can outlive the request; the wait below
+            # tells whether it finished.
+            logger.warning(f"document version schema change on {graphname}: {e}")
+            err = None
+        if err:
+            logger.error(f"document version schema change failed on {graphname}: {err}")
+            raise HTTPException(
+                status_code=500,
+                detail="Could not add the document version attributes to the graph schema.",
+            )
+        deadline = time.time() + _DOCUMENT_SCHEMA_WAIT_SECONDS
+        while not supportai.graph_has_document_versions(conn):
+            if time.time() > deadline:
+                raise HTTPException(
+                    status_code=504,
+                    detail="Adding the document version attributes did not finish. Check again later.",
+                )
+            time.sleep(15)
+        if job in conn.gsql(f"USE GRAPH {graphname}\nls"):
+            conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {job}")
+
+        for load_job_id in supportai._LOADING_JOB_GSQL_FILES:
+            supportai._ensure_loading_jobs(conn, graphname, load_job_id)
+
+        managed = {os.path.splitext(os.path.basename(p))[0] for p in _MIGRATION_QUERY_PATHS}
+        missing = installed - get_installed_query_names(conn, graphname)
+        result = _migration_apply_inner(
+            graphname, conn,
+            apply_schema=False,
+            queries_outdated=[],
+            queries_not_installed=sorted(missing & managed),
+        )
+        others = sorted(missing - managed)
+        if others:
+            logger.info(f"Reinstalling {len(others)} other queries on {graphname} after the schema change")
+            conn.installQueries(others)
+        return result
+    finally:
+        release_graph_lock(graphname, "migration")
+
+
+@router.post(route_prefix + "/{graphname}/migration/document_versions")
+async def migration_document_versions(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Add the Document checksum and outdated attributes and the
+    SUPERSEDED_BY edge type to an existing graph, then install
+    again the queries and loading jobs. Returns the query reinstall result."""
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
+    result = await asyncio.to_thread(_add_document_versions_schema, graphname, creds)
+    return {"graphname": graphname, "updated": True, "query_errors": result.get("errors", [])}
 
 
 def _migration_apply_inner(
@@ -1613,7 +2046,7 @@ def _migration_apply_inner(
     import os.path
 
     # Read live domain schema for templated-retriever rendering.
-    domain_vts, domain_edges, include_entity = _get_domain_schema_for_render(conn, graphname)
+    domain_vts, domain_edges, include_entity, chunk_context = _get_domain_schema_for_render(conn, graphname)
 
     reinstalled: list[str] = []
     installed_new: list[str] = []
@@ -1655,10 +2088,10 @@ def _migration_apply_inner(
             if not os.path.exists(q_path):
                 continue
             q_name = os.path.splitext(os.path.basename(q_path))[0]
-            local_hash = _local_query_hash(
-                q_path, q_name, domain_vts, domain_edges, include_entity
+            local_hashes = _local_query_hashes(
+                q_path, q_name, domain_vts, domain_edges, chunk_context
             )
-            if local_hash is None:
+            if local_hashes is None:
                 continue
             if q_name not in installed_names:
                 paths_to_create.append((q_path, False))
@@ -1668,7 +2101,7 @@ def _migration_apply_inner(
             except Exception as e:
                 errors.append({"query": q_name, "phase": "detect", "error": str(e)})
                 continue
-            if not installed_body or _gsql_hash(installed_body) != local_hash:
+            if not installed_body or _gsql_hash(installed_body) not in local_hashes:
                 paths_to_create.append((q_path, True))
 
     # Pass 1: re-create each drifted/missing query body (CREATE OR REPLACE).
@@ -1688,6 +2121,7 @@ def _migration_apply_inner(
                     domain_vts=domain_vts,
                     domain_edges=domain_edges,
                     include_entity=include_entity,
+                    chunk_context=chunk_context,
                 )
             # Create/replace the body via the pyTigerGraph query API
             # (createQuery -> POST /gsql/v1/queries). Distinguish a TigerGraph
@@ -1754,6 +2188,478 @@ def _migration_apply_inner(
         "errors": errors,
         "success": not errors,
     }
+
+
+_CREATE_QUERY_NAME_RE = re.compile(
+    r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?QUERY\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _user_query_gsql(header: str, gsql: str, graphname: str) -> str:
+    """Normalize pasted GSQL into a CREATE OR REPLACE QUERY statement."""
+    text = re.sub(r"(?im)^\s*USE\s+GRAPH\s+\S+\s*;?\s*", "", (gsql or "").strip()).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail=f"GSQL is empty for query '{header}'.")
+    m = _CREATE_QUERY_NAME_RE.match(text)
+    if m:
+        qname = m.group(1)
+        if qname != header:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"GSQL query name '{qname}' does not match the name field "
+                    f"'{header}'."
+                ),
+            )
+        if not re.match(r"(?is)^\s*CREATE\s+OR\s+REPLACE\s+QUERY\b", text):
+            text = re.sub(
+                r"(?is)^\s*CREATE\s+QUERY\b",
+                "CREATE OR REPLACE QUERY",
+                text,
+                count=1,
+            )
+        return text
+    return (
+        f"CREATE OR REPLACE QUERY {header}() FOR GRAPH {graphname} {{\n{text}\n}}\n"
+    )
+
+
+def _create_user_query(conn, graphname: str, header: str, query_body: str) -> None:
+    """CREATE OR REPLACE via createQuery REST, with GSQL fallback."""
+    conn.graphname = graphname
+    tg_err = None
+    try:
+        res = conn.createQuery(query_body)
+        tg_err = create_response_error(res)
+    except Exception as create_exc:
+        tg_err = create_response_error(http_error_response_body(create_exc))
+        if not tg_err:
+            logger.info(
+                "Register: createQuery transport error for '%s'; gsql fallback: %s",
+                header,
+                create_exc,
+            )
+            gres = conn.gsql(f"USE GRAPH {graphname}\nBEGIN\n{query_body}\nEND\n")
+            if gsql_output_error(gres):
+                logger.debug("Register: full gsql result for '%s': %s", header, gres)
+                tg_err = concise_gsql_error(gres)
+    if tg_err:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to create query '{header}': {tg_err}",
+        )
+
+
+def _require_query_tool_admin(credentials, graphname: str) -> None:
+    _require_document_admin(credentials, graphname, "manage its query tools")
+
+
+def _query_tool_conn(creds, graphname: str):
+    cred_obj = creds[1]
+    conn = get_db_connection_pwd_manual(graphname, cred_obj.username, cred_obj.password)
+    conn.graphname = graphname
+    return conn
+
+
+def _query_name_or_400(name, new_tool: bool = True) -> str:
+    from tools.gsql_query_tools import MAX_QUERY_NAME, graphrag_query_names, valid_query_name
+
+    name = str(name or "").strip()
+    if not valid_query_name(name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid query name '{name}'. Use letters, digits and underscores; "
+            "start with a letter or underscore.",
+        )
+    if not new_tool:
+        return name
+    if len(name) > MAX_QUERY_NAME:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query name '{name}' is too long. Use at most {MAX_QUERY_NAME} characters.",
+        )
+    if name in graphrag_query_names():
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{name}' is a query that GraphRAG installs itself; it cannot be a tool.",
+        )
+    return name
+
+
+# Queries installing in the background from the Query Tools card:
+# (graph, query) -> state. TigerGraph also reports a query that is installing,
+# so the state survives a restart of this service; this record adds the
+# outcome of a failed install.
+_query_installs: dict[tuple[str, str], dict] = {}
+_query_installs_lock = threading.Lock()
+
+
+# How long a save waits for a new query to be created before it answers
+# ``status: creating``. TigerGraph creates a query only after any install in
+# progress ends, also one on another graph, which can take minutes.
+CREATE_WAIT_SECONDS = 20
+
+
+def _start_install(conn, graphname: str, name: str, status: str = "installing") -> None:
+    """Mark the query as creating or installing, or raise 409 when it already is."""
+    key = (graphname, name)
+    with _query_installs_lock:
+        current = _query_installs.get(key, {}).get("status")
+        if current == "installing":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being installed.")
+        if current == "creating":
+            raise HTTPException(status_code=409, detail=f"Query '{name}' is already being created.")
+        _query_installs[key] = {"status": status, "error": None, "started": time.time()}
+
+
+def _install_in_background(conn, graphname: str, name: str) -> None:
+    # Installing can take minutes, longer than a request may wait.
+    threading.Thread(
+        target=_install_query, args=(conn, graphname, name),
+        name=f"install-{graphname}-{name}", daemon=True,
+    ).start()
+
+
+def _create_query(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                  param_descriptions: dict, install: bool,
+                  created: threading.Event | None = None) -> None:
+    """Create a new query with its description, then install it when asked;
+    record the outcome. Runs in a thread, so a save does not wait for
+    another install to end. ``created`` is set once the query and its
+    description are saved, or the attempt failed."""
+    try:
+        _create_and_describe(conn, graphname, name, gsql_text, fields, param_descriptions, install)
+    finally:
+        if created is not None:
+            created.set()
+    with _query_installs_lock:
+        installing = _query_installs.get((graphname, name), {}).get("status") == "installing"
+    if installing:
+        _install_query(conn, graphname, name)
+
+
+def _create_and_describe(conn, graphname: str, name: str, gsql_text: str, fields: dict,
+                         param_descriptions: dict, install: bool) -> None:
+    from tools import gsql_query_tools as qt
+
+    key = (graphname, name)
+    try:
+        _create_user_query(conn, graphname, name, gsql_text)
+    except Exception as exc:
+        error = exc.detail if isinstance(exc, HTTPException) else f"Failed to create query '{name}': {exc}"
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    try:
+        # TigerGraph keeps a created query's descriptions through its
+        # install, so the description is saved before the install starts
+        # and survives a restart of this service during the install.
+        qt.write_description(conn, graphname, name, fields, param_descriptions)
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, ValueError) else (
+            f"Created the query, but its description was not saved: {exc}")
+        with _query_installs_lock:
+            _query_installs[key] = {"status": "create_failed", "error": error, "finished": time.time()}
+        return
+    with _query_installs_lock:
+        if not install:
+            _query_installs.pop(key, None)
+            return
+        _query_installs[key] = {**_query_installs.get(key, {}), "status": "installing"}
+
+
+def _install_query(conn, graphname: str, name: str) -> None:
+    """Install a query whose description is already saved; record the
+    outcome."""
+    from common.db.query_install import install_query_set
+
+    try:
+        install_query_set(conn, [name])
+        state = {"status": "done", "error": None}
+        from tools.gsql_query_tools import _run_mode
+        _run_mode.pop((graphname, name), None)
+    except Exception as exc:
+        logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
+        state = {"status": "failed", "error": f"The query was not installed: {concise_gsql_error(exc)}"}
+    with _query_installs_lock:
+        key = (graphname, name)
+        _query_installs[key] = {**_query_installs.get(key, {}), **state, "finished": time.time()}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions")
+def ui_list_installed_queries(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: the names of the graph's queries, installed or not, to pick
+    one to describe."""
+    from tools.gsql_query_tools import query_states, user_query_names
+
+    _require_query_tool_admin(creds[1], graphname)
+    try:
+        states = query_states(_query_tool_conn(creds, graphname), graphname)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not list queries: {exc}") from exc
+    return {"queries": user_query_names(states)}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}")
+def ui_get_query_description(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: a query's tool block, the other description text, and its
+    parameters with their types, descriptions and defaults."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    conn = _query_tool_conn(creds, graphname)
+    try:
+        row = qt.read_descriptions(conn, graphname, [name]).get(name)
+        typed = qt.read_param_types(conn, name) if row is not None else []
+    except Exception as exc:
+        # TigerGraph raises "does not exist" for an unknown query name.
+        if "does not exist" in str(exc).lower():
+            row = None
+        else:
+            raise HTTPException(status_code=400, detail=f"Could not read query '{name}': {exc}") from exc
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Query '{name}' is not on graph '{graphname}'.")
+    fields, other, problem = qt.parse_tool_block(row.get("description"))
+    return {
+        "name": name,
+        "install": _install_state(conn, graphname, name),
+        "fields": fields,
+        "problem": problem if qt.BLOCK_START in (row.get("description") or "") else None,
+        "other_text": other,
+        "params": qt.build_params(row.get("parameters"), typed),
+    }
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions")
+def ui_save_query_description(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 1: write a query's tool block and parameter descriptions. With
+    ``gsql``, create the query first; with ``install`` also, install it in the
+    background (``status: installing``; see the install route). A create that
+    is still waiting after ``CREATE_WAIT_SECONDS`` goes on in the background
+    (``status: creating``). Does not register a tool."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    body = payload or {}
+    name = _query_name_or_400(body.get("name"))
+    fields = {key: str(body.get(key) or "").strip() for key, _ in qt.FIELDS}
+    for key, label in qt.FIELDS:
+        if key in qt.REQUIRED_FIELDS and not fields[key]:
+            raise HTTPException(status_code=400, detail=f'"{label}" is required.')
+    param_descriptions = body.get("param_descriptions") or {}
+    if not isinstance(param_descriptions, dict):
+        raise HTTPException(status_code=400, detail="param_descriptions must be an object.")
+    gsql = str(body.get("gsql") or "").strip()
+    install = bool(body.get("install"))
+    conn = _query_tool_conn(creds, graphname)
+    created = qt.query_states(conn, graphname)
+    if gsql and name in created:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query '{name}' already exists on graph '{graphname}'. GSQL is only for "
+            "a new query; change an existing query in TigerGraph.",
+        )
+    if gsql:
+        key = (graphname, name)
+        gsql_text = _user_query_gsql(name, gsql, graphname)
+        # Marked before the query is created, so a second save of the same
+        # new query is refused.
+        _start_install(conn, graphname, name, status="creating")
+        created = threading.Event()
+        threading.Thread(
+            target=_create_query,
+            args=(conn, graphname, name, gsql_text, fields, param_descriptions, install, created),
+            name=f"create-{graphname}-{name}", daemon=True,
+        ).start()
+        created.wait(CREATE_WAIT_SECONDS)
+        with _query_installs_lock:
+            record = dict(_query_installs.get(key) or {})
+            if record.get("status") == "create_failed":
+                _query_installs.pop(key, None)
+        status = record.get("status")
+        if status == "create_failed":
+            raise HTTPException(status_code=400, detail=record.get("error"))
+        if status == "creating":
+            return {"name": name, "created": False, "status": "creating", "registered": False}
+        if install:
+            return {"name": name, "created": True, "status": "installing", "registered": False}
+        return {"name": name, "created": True, "status": "not_installed", "registered": False}
+    if name not in created:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query '{name}' does not exist on graph '{graphname}'. "
+            "Paste its GSQL to create it.",
+        )
+    try:
+        qt.write_description(conn, graphname, name, fields, param_descriptions)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name, "created": False, "status": "done",
+            "registered": name in qt.load_registered(graphname)}
+
+
+def _install_state(conn, graphname: str, name: str) -> dict:
+    """``{"status", "error"}``: ``creating`` (a save is waiting for
+    TigerGraph to create it), ``create_failed`` (that save failed; reported
+    once), ``done`` (installed), ``installing``, ``failed`` (the last install
+    from this card failed), ``not_installed``, or ``missing`` (no such
+    query)."""
+    from tools.gsql_query_tools import query_states
+
+    state = query_states(conn, graphname).get(name)
+    with _query_installs_lock:
+        record = dict(_query_installs.get((graphname, name)) or {})
+        if record.get("status") == "create_failed":
+            # Reported once; a later save starts again.
+            _query_installs.pop((graphname, name), None)
+    if record.get("status") == "creating":
+        return {"status": "creating", "error": None}
+    if record.get("status") == "create_failed":
+        return {"status": "create_failed", "error": record.get("error")}
+    if state is None:
+        return {"status": "missing", "error": None}
+    if state["installed"]:
+        return {"status": "done", "error": None}
+    if state["installing"] or record.get("status") == "installing":
+        return {"status": "installing", "error": None}
+    if record.get("status") == "failed":
+        return {"status": "failed", "error": record.get("error")}
+    return {"status": "not_installed", "error": None}
+
+
+@router.get(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_query_install_status(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: a query's install state (see ``_install_state``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    return {"name": name, **_install_state(_query_tool_conn(creds, graphname), graphname, name)}
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions/{query_name}/install")
+def ui_install_query(
+    graphname: ValidGraphName,
+    query_name: str,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 1: install a query that is created but not installed, in the
+    background (``status: installing``)."""
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400(query_name)
+    conn = _query_tool_conn(creds, graphname)
+    state = _install_state(conn, graphname, name)
+    if state["status"] == "missing":
+        raise HTTPException(status_code=404, detail=f"Query '{name}' is not on graph '{graphname}'.")
+    if state["status"] in ("done", "installing"):
+        return {"name": name, **state}
+    _start_install(conn, graphname, name)
+    _install_in_background(conn, graphname, name)
+    return {"name": name, "status": "installing", "error": None}
+
+
+@router.post(route_prefix + "/{graphname}/query_descriptions/remove")
+def ui_remove_query_description(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 1: remove only the tool block of a query description."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    name = _query_name_or_400((payload or {}).get("name"))
+    try:
+        qt.remove_description_block(_query_tool_conn(creds, graphname), graphname, name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name}
+
+
+@router.get(route_prefix + "/{graphname}/query_tools")
+def ui_list_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 2: the registered tools of the graph, from the stored list."""
+    from tools import gsql_query_tools as qt
+
+    tools = qt.load_registered(graphname)
+    return {"tools": [tools[k] for k in sorted(tools)]}
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/discover")
+def ui_discover_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """Stage 2: read the installed queries once; list those with a valid tool
+    block and the others with the reason they were skipped."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    try:
+        return qt.discover(_query_tool_conn(creds, graphname), graphname,
+                           qt.load_registered(graphname))
+    except Exception as exc:
+        logger.warning("Query tool discovery failed on %s: %s", graphname, exc)
+        raise HTTPException(status_code=400, detail=f"Discover failed: {exc}") from exc
+
+
+def _names_from(payload, new_tools: bool = True) -> list[str]:
+    names = (payload or {}).get("names") or []
+    if isinstance(names, str):
+        names = [names]
+    names = [_query_name_or_400(n, new_tools) for n in names]
+    if not names:
+        raise HTTPException(status_code=400, detail="Select at least one query.")
+    return names
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/register")
+def ui_register_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 2: register the selected queries as tools and save them."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    names = _names_from(payload)
+    try:
+        return qt.register(_query_tool_conn(creds, graphname), graphname, names, creds[1].username)
+    except Exception as exc:
+        logger.warning("Query tool registration failed on %s: %s", graphname, exc)
+        raise HTTPException(status_code=400, detail=f"Register failed: {exc}") from exc
+
+
+@router.post(route_prefix + "/{graphname}/query_tools/unregister")
+def ui_unregister_query_tools(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict | None, Body()] = None,
+):
+    """Stage 2: remove tools from the stored list. The query and its
+    description in TigerGraph are not changed."""
+    from tools import gsql_query_tools as qt
+
+    _require_query_tool_admin(creds[1], graphname)
+    return {"unregistered": qt.unregister(graphname, _names_from(payload, new_tools=False))}
 
 
 @router.post(route_prefix + "/{graphname}/initialize_graph")
@@ -1877,27 +2783,43 @@ def init_graph(
         )
 
     def _run_init():
+        setup_started = time.time()
         try:
+            # Check a pasted schema before the graph changes, so a bad
+            # schema fails the setup with the graph untouched.
+            proposal = None
+            if isinstance(schema_gsql, str) and schema_gsql.strip():
+                proposal = schema_utils_mod.parse_gsql_schema(schema_gsql)
+                problems = schema_utils_mod.check_pasted_schema(schema_gsql, proposal)
+                if problems:
+                    LogWriter.error(f"Pasted schema for {graphname} rejected: {'; '.join(problems)}")
+                    _set_init_state(
+                        graphname, state="error",
+                        message="The pasted schema has errors",
+                        error=" ".join(problems),
+                        completed_at=time.time(),
+                    )
+                    return
+                proposal.drop_dangling_pairs()
+            # With a domain schema, the queries are created and installed
+            # once, after the final schema (GraphRAG schema, domain types and
+            # edge pairs) exists.
+            defer_queries = proposal is not None or bool(use_existing_schema)
+
             _set_init_state(
                 graphname, state="running",
                 message="Initializing structural schema",
             )
             _, conn = ws_basic_auth(auth_header, graphname)
             LogWriter.info(f"Initializing graph: {graphname}")
-            resp = supportai.init_supportai(conn, graphname)
+            resp = supportai.init_supportai(conn, graphname, install_queries=not defer_queries)
             schema_res, index_res, query_res = resp[0], resp[1], resp[2]
 
-            domain_schema_status: dict | None = None
-            proposal = None
-            if isinstance(schema_gsql, str) and schema_gsql.strip():
-                proposal = schema_utils_mod.parse_gsql_schema(schema_gsql)
-                proposal.drop_dangling_pairs()
-            elif use_existing_schema:
+            if proposal is None and use_existing_schema:
                 # Build a proposal from the live user-defined types so
-                # apply_proposal registers them as the domain schema and
-                # installs retrievers. The diff is a no-op because the
-                # types already exist; this run only writes type
-                # metadata (descriptions) and re-creates retriever queries.
+                # apply_proposal registers them as the domain schema. The
+                # diff is a no-op because the types already exist; this run
+                # only writes type metadata (descriptions).
                 proposal = _build_proposal_from_live_schema(
                     conn,
                     vertex_descriptions=existing_vertex_descs,
@@ -1909,41 +2831,63 @@ def init_graph(
                     f"{len(proposal.edges)} edge types"
                 )
 
+            domain_schema_status: dict | None = None
+            domain_failed = False
             if proposal is not None:
                 _set_init_state(graphname, message="Applying domain schema")
                 LogWriter.info(
                     f"Applying domain schema proposal for graph: {graphname}"
                 )
-                # Surface apply_proposal's sub-phases (schema-change,
-                # metadata, retriever installs) in the init-dialog
-                # poll instead of a static "Applying domain schema".
                 domain_schema_status = schema_utils_mod.apply_proposal(
                     conn, graphname, proposal,
                     progress=lambda msg: _set_init_state(
                         graphname, message=msg
                     ),
+                    install_retrievers=False,
                 )
                 LogWriter.info(
                     f"Domain schema status for {graphname}: "
                     f"{domain_schema_status['status']} "
                     f"({len(domain_schema_status['statements'])} stmts)"
                 )
-                if domain_schema_status.get("status") == "error":
+                domain_failed = domain_schema_status.get("status") == "error"
+                if domain_failed:
                     LogWriter.error(
                         f"Domain schema apply failed for {graphname}: "
                         f"{domain_schema_status.get('error')}"
                     )
-                    _set_init_state(
-                        graphname,
-                        state="error",
-                        message="Domain schema apply failed",
-                        error=domain_schema_status.get("error"),
-                        completed_at=time.time(),
-                        result={"domain_schema_status": domain_schema_status},
-                    )
-                    return
 
-            LogWriter.info(f"Graph initialization completed for: {graphname}")
+            query_errors: list = []
+            if defer_queries:
+                _set_init_state(graphname, message="Installing queries")
+                render = {"domain_vts": [], "domain_edges": [], "include_entity": True}
+                if not domain_failed:
+                    render = schema_utils_mod.retriever_render_args(conn, graphname, proposal)
+                # After a failed domain apply, the GraphRAG queries are still
+                # installed for the GraphRAG schema, so the graph is usable.
+                qres = supportai.install_graph_queries(
+                    conn, graphname, render["domain_vts"], render["domain_edges"],
+                    render["include_entity"],
+                )
+                query_errors = qres["errors"]
+                query_res = (f"created {len(qres['created'])}, installed {len(qres['installed'])}"
+                             + (f", errors: {query_errors}" if query_errors else ""))
+
+            if domain_failed:
+                _set_init_state(
+                    graphname,
+                    state="error",
+                    message="Domain schema apply failed",
+                    error=domain_schema_status.get("error"),
+                    completed_at=time.time(),
+                    result={"domain_schema_status": domain_schema_status},
+                )
+                return
+
+            LogWriter.info(
+                f"Graph initialization completed for: {graphname} "
+                f"in {time.time() - setup_started:.1f}s"
+            )
 
             result = {
                 "status": "success",
@@ -1954,6 +2898,8 @@ def init_graph(
                 "index_creation_status": json.dumps(index_res),
                 "query_creation_status": json.dumps(query_res),
             }
+            if query_errors:
+                result["query_errors"] = query_errors
             if domain_schema_status is not None:
                 result["domain_schema_status"] = domain_schema_status
 
@@ -2006,8 +2952,8 @@ def _sweep_legacy_schema_subdirs(graphname: str) -> None:
     sample-upload request.
     """
     for parent in (
-        os.path.join("uploads", graphname),
-        os.path.join("uploads", "ingestion_temp", graphname),
+        graph_docs.source_dir(graphname, graph_docs.UPLOADS),
+        graph_docs.converted_dir(graphname, graph_docs.UPLOADS),
     ):
         if not os.path.isdir(parent):
             continue
@@ -2034,8 +2980,8 @@ async def convert_sample_files(
     """
     Step 1/2 of the sample-doc schema extraction flow:
 
-    Save uploaded sample files to ``uploads/<graphname>/`` and convert
-    each to JSONL under ``uploads/ingestion_temp/<graphname>/``. Files
+    Save uploaded sample files to the graph's kept uploads folder and
+    convert each to JSONL in its converted folder. Files
     are persisted so the Ingest Document dialog can reuse them, and
     the JSONL cache means a subsequent Ingest run won't re-convert.
 
@@ -2095,9 +3041,9 @@ async def convert_sample_files(
     try:
         _sweep_legacy_schema_subdirs(graphname)
 
-        upload_dir = os.path.join("uploads", graphname)
+        upload_dir = graph_docs.source_dir(graphname, graph_docs.UPLOADS)
         os.makedirs(upload_dir, exist_ok=True)
-        temp_folder = os.path.join("uploads", "ingestion_temp", graphname)
+        temp_folder = graph_docs.converted_dir(graphname, graph_docs.UPLOADS)
         os.makedirs(temp_folder, exist_ok=True)
 
         if not overwrite:
@@ -2143,8 +3089,7 @@ async def convert_sample_files(
             # are re-converted instead of silently reusing the stale
             # extract.
             if overwrite:
-                stem = os.path.splitext(safe_name)[0]
-                cached_jsonl = os.path.join(temp_folder, f"{stem}.jsonl")
+                cached_jsonl = os.path.join(temp_folder, graph_docs.converted_name(safe_name))
                 if os.path.exists(cached_jsonl):
                     try:
                         os.remove(cached_jsonl)
@@ -2217,8 +3162,7 @@ def extract_schema_from_jsonl(
 
     Body:
         ``{"filenames": ["report1.pdf", "report2.docx"]}``
-    The endpoint reads ``uploads/ingestion_temp/<graphname>/<stem>.jsonl``
-    for each listed name. ``filenames`` is required and must be a
+    The endpoint reads the converted JSONL of each listed name. ``filenames`` is required and must be a
     non-empty list — every sample file the caller wants fed to the
     schema-extraction LLM must be named explicitly.
 
@@ -2249,7 +3193,7 @@ def extract_schema_from_jsonl(
         )
 
     try:
-        temp_folder = os.path.join("uploads", "ingestion_temp", graphname)
+        temp_folder = graph_docs.converted_dir(graphname, graph_docs.UPLOADS)
         if not os.path.isdir(temp_folder):
             raise HTTPException(
                 status_code=400,
@@ -2262,8 +3206,7 @@ def extract_schema_from_jsonl(
         jsonl_paths = []
         missing_jsonls = []
         for name in requested:
-            stem = os.path.splitext(os.path.basename(name))[0]
-            p = os.path.join(temp_folder, f"{stem}.jsonl")
+            p = os.path.join(temp_folder, graph_docs.converted_name(os.path.basename(name)))
             if os.path.exists(p):
                 jsonl_paths.append(p)
             else:
@@ -2433,6 +3376,8 @@ async def forceupdate(
                         if not is_running and status in ["completed", "failed", "idle"]:
                             LogWriter.info(f"ECC rebuild finished for {graphname} with status: {status} after {elapsed}s")
                             _last_ecc_status_cache.pop(graphname, None)
+                            from supportai.keyword_index import recheck_keyword_index
+                            recheck_keyword_index(graphname)
                             break
                     else:
                         LogWriter.warning(f"ECC status check returned {status_response.status_code} for {graphname}")
@@ -2521,6 +3466,48 @@ def get_rebuild_status(
         }
 
 
+def _check_ui_server_source(graphname: str, cfg: CreateIngestConfig) -> None:
+    """Allow a ``server`` source only for the graph's own kept files.
+
+    A ``data_path`` that is one of the graph's kept-file folders is turned
+    into its ``source``; any other path is refused.
+    """
+    if (cfg.data_source or "").lower() != "server":
+        return
+    conf = dict(cfg.data_source_config or {})
+    source = conf.get("source")
+    path = conf.pop("data_path", None)
+    if source is None and path:
+        source = next(
+            (s for s in graph_docs.all_sources()
+             if os.path.realpath(path) == os.path.realpath(graph_docs.source_dir(graphname, s))),
+            None,
+        )
+    if source not in graph_docs.all_sources():
+        raise HTTPException(
+            status_code=400,
+            detail="Choose the stored files of this graph.",
+        )
+    conf["source"] = source
+    cfg.data_source_config = conf
+
+
+def _check_ui_server_load(graphname: str, loader_info: LoadingInfo) -> None:
+    """Allow a ``server`` load only from the graph's own converted files."""
+    ds = loader_info.data_source_id
+    if not isinstance(ds, dict) or ds.get("data_source") != "server":
+        return
+    path = ds.get("data_path") or ""
+    if not any(
+        os.path.realpath(path) == os.path.realpath(graph_docs.converted_dir(graphname, s))
+        for s in graph_docs.all_sources()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Only the converted files of this graph can be ingested.",
+        )
+
+
 @router.post(route_prefix + "/{graphname}/create_ingest")
 def create_ingest(
     graphname: ValidGraphName,
@@ -2531,7 +3518,13 @@ def create_ingest(
     Create an ingest configuration for a GraphRAG knowledge graph.
     This sets up the data source and load job configuration for document ingestion.
     Uses HTTP Basic Authentication to get credentials and create a connection.
+
+    A ``server`` source names the graph's own kept files: ``source`` is
+    ``uploads`` or ``downloads``, with optional ``filenames``. No other
+    server folder is accepted.
     """
+    _require_document_admin(creds[1], graphname)
+    _check_ui_server_source(graphname, cfg)
     # Check if this graph is currently being rebuilt
     currently_rebuilding = get_rebuilding_graph()
     if currently_rebuilding == graphname:
@@ -2555,11 +3548,13 @@ def create_ingest(
         ).decode()
         _, conn = ws_basic_auth(auth, graphname)
 
-        # Create the ingest configuration
+        # Create the ingest configuration. Converting the files is where the
+        # model describes images, so the conversion is tracked as a run.
         LogWriter.info(f"Creating ingest configuration for graph: {graphname}")
-        result = supportai.create_ingest(graphname, cfg, conn)
+        with run_usage.track_run(run_usage.CONVERSION, graphname) as usage:
+            result = supportai.create_ingest(graphname, cfg, conn)
 
-        return result
+        return {**result, "usage": usage.summary()} if isinstance(result, dict) else result
 
     except HTTPException:
         raise
@@ -2587,6 +3582,8 @@ def ingest(
     This processes documents from the configured data source and loads them into the graph.
     Uses HTTP Basic Authentication to get credentials and create a connection.
     """
+    _require_document_admin(creds[1], graphname)
+    _check_ui_server_load(graphname, loader_info)
     # Check if this graph is currently being rebuilt
     currently_rebuilding = get_rebuilding_graph()
     if currently_rebuilding == graphname:
@@ -2744,7 +3741,7 @@ async def get_conversation_contents(
         )
         raise e
 
-    return res.json()
+    return _decrypted(res.json())
 
 @router.get(route_prefix + "/get_feedback")
 async def get_conversation_feedback(
@@ -2768,7 +3765,7 @@ async def get_conversation_feedback(
         )
         raise HTTPException(status_code=500, detail="Internal server error")
 
-    return res.json()
+    return _decrypted(res.json())
 
 
 @router.delete(route_prefix + "/conversation/{conversation_id}")
@@ -2847,6 +3844,10 @@ def _trace_error_text(e: BaseException) -> str:
 
 def _agent_error_text(e: Exception, is_superadmin: bool = False) -> str:
     e = _root_error(e)
+    from data_encryption import Locked
+    if isinstance(e, Locked):
+        return ("The agent memory of this graph is locked. "
+                "An admin must provide the encryption key.")
     error_msg = str(e)
     if "does not exist" in error_msg or "not found" in error_msg.lower():
         return f"Error: {error_msg}. Please check the knowledge graph name and try again."
@@ -2888,11 +3889,9 @@ async def run_agent(
                 # TODO: make num mesages in history configureable
                 a_question_for_agent(data, conversation_history[-4:])
             )
-            # sample Q and emit events
+            # sample Q and emit events (only a WebSocket caller gets progress)
             if ws:
                 tg.create_task(emit_progress(agent, ws))
-            else:
-                emit_progress(agent, ws)
         pmetrics.llm_success_response_total.labels(embedding_service.model_name).inc()
         resp = a_resp.result()
         if ws:
@@ -2957,7 +3956,7 @@ async def load_conversation_history(
                 headers=headers,
             )
             res.raise_for_status()
-            conversation_data = res.json()
+            conversation_data = _decrypted(res.json())
             # Convert conversation messages to the format expected by the agent
             history = []
             for msg in conversation_data:
@@ -2989,11 +3988,18 @@ async def write_message_to_history(
 ):
     ch = graphrag_config.get("chat_history_api")
     if ch is not None:
+        import data_encryption
+        try:
+            payload = _encrypted_message(message)
+        except data_encryption.Locked:
+            LogWriter.warning("chat history is locked (encryption key missing); "
+                              "the message is not saved")
+            return
         headers = {"Authorization": _chat_history_auth_header(usr_creds)}
         try:
             async with httpx.AsyncClient() as client:
                 res = await client.post(
-                    f"{ch}/conversation", headers=headers, json=message.model_dump()
+                    f"{ch}/conversation", headers=headers, json=payload
                 )
                 res.raise_for_status()
         except Exception:  # catch all exceptions to log them, but don't raise
@@ -3009,7 +4015,7 @@ async def write_message_to_history(
 _AGENT_STYLES = {"auto", "planned", "reactive", "react"}
 
 
-def _chat_agent(graphname, conn, use_cypher, mode, value, ws=None):
+def _chat_agent(graphname, conn, use_cypher, mode, value, ws=None, conversation_id=None, user=None):
     """Build the chat agent from one menu selection.
 
     ``mode`` (``"agentic"`` | ``"classic"`` | ``None`` → graph config) picks the
@@ -3044,9 +4050,16 @@ def _chat_agent(graphname, conn, use_cypher, mode, value, ws=None):
         # Only a real agent style reaches the orchestrator; else fall back.
         retriever, style = "auto", (value if vlow in _AGENT_STYLES else "auto")
 
+    # Login sentinels (API token, GSQL secret) are shared by every token
+    # user; they never identify whose agent memory to use.
+    # "" tells the agent there is no known user (None would make it derive
+    # one from the connection, which for a token is not the caller).
+    if not user or user == _UI_TOKEN_SENTINEL or user.startswith("__GSQL__"):
+        user = ""
     return make_agent(
         graphname, conn, use_cypher, ws=ws, mode=resolved_mode,
         supportai_retriever=retriever, agent_style=style,
+        conversation_id=conversation_id, user=user,
     )
 
 
@@ -3096,7 +4109,15 @@ async def graph_query(
             LogWriter.info(f"Continuing conversation with ID: {convo_id}")
 
         # create agent from the menu selection (engine + style/retriever)
-        agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern)
+        # Agent memory is per user: resolve token/secret logins to the real
+        # TigerGraph identity (as the chat WebSocket does). If that fails,
+        # the agent gets no user and keeps no memory.
+        try:
+            _, _, agent_user = _get_user_role_details(creds.username, creds.password)
+        except Exception:
+            agent_user = None
+        agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern,
+                            conversation_id=convo_id, user=agent_user)
 
         prev_id = None
         data = q
@@ -3256,7 +4277,8 @@ async def chat(
     await websocket.send_text(json.dumps({"conversation_id": convo_id}))
 
     # create agent from the menu selection (engine + style/retriever)
-    agent = _chat_agent(graphname, conn, use_cypher, mode, rag_pattern, ws=websocket)
+    agent = _chat_agent(graphname, conn, get_use_cypher(graphname), mode, rag_pattern, ws=websocket,
+                        conversation_id=convo_id, user=ws_username)
     # If Agent mode was requested but the model can't tool-call, make_agent
     # downgraded to the Classic engine — tell the user once.
     if getattr(agent, "engine_note", None):
@@ -3349,6 +4371,7 @@ async def get_upload_status(
                        "schema_extraction" | "rebuild" | null
         }
     """
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     op = get_current_operation(graphname)
     # The rebuild lock is a separate (global) lock — surface it under the
     # same flag so the UI doesn't need a second endpoint.
@@ -3370,8 +4393,9 @@ async def list_uploaded_files(
     List all files currently uploaded for a specific graphname.
     Returns file names, sizes, and upload dates.
     """
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     try:
-        upload_dir = os.path.join("uploads", graphname)
+        upload_dir = graph_docs.source_dir(graphname, graph_docs.UPLOADS)
         
         if not os.path.exists(upload_dir):
             return {"graphname": graphname, "files": [], "total_files": 0, "total_size": 0}
@@ -3379,8 +4403,9 @@ async def list_uploaded_files(
         files_info = []
         total_size = 0
         
-        for filename in os.listdir(upload_dir):
-            file_path = os.path.join(upload_dir, filename)
+        # Subfolders come from folder uploads; each file is named by its path.
+        for filename in graph_docs.walk_files(upload_dir):
+            file_path = graph_docs.kept_file_path(graphname, graph_docs.UPLOADS, filename)
             if os.path.isfile(file_path):
                 file_stat = os.stat(file_path)
                 files_info.append({
@@ -3402,6 +4427,16 @@ async def list_uploaded_files(
         raise HTTPException(status_code=500, detail=f"Error listing files: {str(e)}")
 
 
+def _id_conflict_message(id_conflicts: dict) -> str:
+    parts = [f"{name} (same as {', '.join(others)})" for name, others in id_conflicts.items()]
+    return (
+        "These files clash with other files: they have the same name when letter case "
+        "is ignored, or one is the other's name with .jsonl added: "
+        + "; ".join(parts)
+        + ". Rename them, or delete the stored files first."
+    )
+
+
 @router.post(route_prefix + "/{graphname}/uploads/check")
 async def check_upload_conflicts(
     graphname: ValidGraphName,
@@ -3418,26 +4453,36 @@ async def check_upload_conflicts(
     Body:
         ``{"filenames": ["report.pdf", "transactions.csv", ...]}``
     Response:
-        ``{"conflicts": ["report.pdf"]}``
+        ``{"conflicts": ["report.pdf"], "id_conflicts": {"notes.md": ["downloads/Notes.md"]}}``
+
+    ``id_conflicts`` lists planned files whose document id is the id of a
+    different kept file; the upload refuses them.
     """
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     requested = payload.get("filenames") or []
     if not isinstance(requested, list):
         raise HTTPException(
             status_code=400, detail="'filenames' must be a list of strings.",
         )
 
-    upload_dir = os.path.join("uploads", graphname)
+    upload_dir = graph_docs.source_dir(graphname, graph_docs.UPLOADS)
+    id_conflicts = graph_docs.upload_id_conflicts(
+        graphname, [n for n in requested if isinstance(n, str) and n]
+    )
     if not os.path.isdir(upload_dir):
-        return {"graphname": graphname, "conflicts": []}
+        return {"graphname": graphname, "conflicts": [], "id_conflicts": id_conflicts}
 
     conflicts = []
     for name in requested:
         if not isinstance(name, str) or not name:
             continue
-        safe_name = os.path.basename(name)
-        if os.path.exists(os.path.join(upload_dir, safe_name)):
-            conflicts.append(safe_name)
-    return {"graphname": graphname, "conflicts": conflicts}
+        try:
+            rel = graph_docs.safe_rel_path(name)
+        except ValueError:
+            continue
+        if os.path.exists(graph_docs.kept_file_path(graphname, graph_docs.UPLOADS, rel)):
+            conflicts.append(rel)
+    return {"graphname": graphname, "conflicts": conflicts, "id_conflicts": id_conflicts}
 
 
 @router.post(route_prefix + "/{graphname}/uploads")
@@ -3450,7 +4495,7 @@ async def upload_files(
 ):
     """
     Upload one or multiple files for a specific graphname.
-    Files are stored in uploads/{graphname}/ directory.
+    Files are kept in the graph's uploads folder under configs/graph_docs.
 
     Parameters:
     - graphname: The graph name to associate files with
@@ -3467,6 +4512,7 @@ async def upload_files(
     Pre-flight via ``POST /uploads/check`` to avoid re-uploading bytes
     when a collision is hit.
     """
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     # Acquire graph lock
     acquired = await asyncio.to_thread(acquire_graph_lock, graphname, "upload_files")
     if not acquired:
@@ -3476,29 +4522,39 @@ async def upload_files(
         )
 
     try:
-        upload_dir = os.path.join("uploads", graphname)
+        upload_dir = graph_docs.source_dir(graphname, graph_docs.UPLOADS)
         os.makedirs(upload_dir, exist_ok=True)
-        temp_folder = os.path.join("uploads", "ingestion_temp", graphname)
+        temp_folder = graph_docs.converted_dir(graphname, graph_docs.UPLOADS)
+
+        # A file's name may be a path (a folder upload keeps its
+        # subfolders); it must stay inside the graph's uploads folder.
+        def rel_name(name: str) -> str:
+            try:
+                return graph_docs.safe_rel_path(name)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Invalid file name: {name}")
 
         skip_set: set[str] = set()
         if skip:
-            skip_set = {
-                os.path.basename(s.strip()) for s in skip.split(",") if s.strip()
-            }
-        accepted = [
-            f for f in files
-            if os.path.basename(f.filename or "") not in skip_set
-        ]
+            skip_set = {rel_name(s.strip()) for s in skip.split(",") if s.strip()}
+        accepted = [f for f in files if rel_name(f.filename or "") not in skip_set]
+
+        id_conflicts = graph_docs.upload_id_conflicts(
+            graphname, [rel_name(f.filename or "") for f in accepted]
+        )
+        if id_conflicts:
+            raise HTTPException(
+                status_code=409,
+                detail=_id_conflict_message(id_conflicts),
+            )
 
         # Check for existing files if overwrite is False
         if not overwrite:
             existing_files = []
             for file in accepted:
-                file_path = os.path.join(
-                    upload_dir, os.path.basename(file.filename or "")
-                )
-                if os.path.exists(file_path):
-                    existing_files.append(os.path.basename(file.filename or ""))
+                rel = rel_name(file.filename or "")
+                if os.path.exists(graph_docs.kept_file_path(graphname, graph_docs.UPLOADS, rel)):
+                    existing_files.append(rel)
 
             if existing_files:
                 return {
@@ -3516,15 +4572,15 @@ async def upload_files(
         total_size = 0
 
         for file in accepted:
-            safe_name = os.path.basename(file.filename or "")
-            file_path = os.path.join(upload_dir, safe_name)
+            safe_name = rel_name(file.filename or "")
+            file_path = graph_docs.kept_file_path(graphname, graph_docs.UPLOADS, safe_name)
+            os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
             # On overwrite, drop the cached JSONL so the next ingest
             # re-converts the new bytes instead of silently reusing the
             # stale extract.
             if overwrite and os.path.isdir(temp_folder):
-                stem = os.path.splitext(safe_name)[0]
-                cached_jsonl = os.path.join(temp_folder, f"{stem}.jsonl")
+                cached_jsonl = graph_docs.converted_path(graphname, graph_docs.UPLOADS, safe_name)
                 if os.path.exists(cached_jsonl):
                     try:
                         os.remove(cached_jsonl)
@@ -3581,8 +4637,9 @@ async def clear_uploaded_files(
     - graphname: The graph name whose files to clear
     - filename: If provided, only delete this specific file. Otherwise, delete all files.
     """
+    await asyncio.to_thread(_require_document_admin, creds[1], graphname)
     try:
-        upload_dir = os.path.join("uploads", graphname)
+        upload_dir = graph_docs.source_dir(graphname, graph_docs.UPLOADS)
         
         if not os.path.exists(upload_dir):
             return {
@@ -3595,43 +4652,40 @@ async def clear_uploaded_files(
         
         if filename:
             # Delete corresponding JSONL file from temp folder FIRST
-            temp_folder = os.path.join("uploads", "ingestion_temp", graphname)
+            temp_folder = graph_docs.converted_dir(graphname, graph_docs.UPLOADS)
+            try:
+                # The name may be a path in a subfolder; it must stay inside
+                # the graph's folder.
+                file_path = graph_docs.kept_file_path(graphname, graph_docs.UPLOADS, filename)
+                jsonl_file = graph_docs.converted_path(graphname, graph_docs.UPLOADS, filename)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Invalid file name: {filename}")
             if os.path.exists(temp_folder):
-                from pathlib import Path
-                file_stem = Path(filename).stem
-                jsonl_file = os.path.join(temp_folder, f"{file_stem}.jsonl")
-                
+
                 if os.path.exists(jsonl_file):
-                    os.remove(jsonl_file)
-                    logger.info(f"Deleted corresponding JSONL file: {file_stem}.jsonl")
+                    graph_docs.remove_file(jsonl_file, temp_folder)
+                    logger.info(f"Deleted corresponding JSONL file: {os.path.basename(jsonl_file)}")
                     
                     # If temp folder is now empty, remove it
                     if not os.listdir(temp_folder):
                         os.rmdir(temp_folder)
                         logger.info(f"Removed empty temp folder for graph {graphname}")
             
-            # Then delete the raw file
-            file_path = os.path.join(upload_dir, filename)
+            # Then delete the raw file, and the subfolders it leaves empty
             if os.path.exists(file_path) and os.path.isfile(file_path):
-                os.remove(file_path)
+                graph_docs.remove_file(file_path, graph_docs.source_dir(graphname, graph_docs.UPLOADS))
                 deleted_files.append(filename)
                 logger.info(f"Deleted file {filename} for graph {graphname}")
             else:
                 raise HTTPException(status_code=404, detail=f"File {filename} not found")
         else:
-            # Delete all files in the directory
-            for filename in os.listdir(upload_dir):
-                file_path = os.path.join(upload_dir, filename)
-                if os.path.isfile(file_path):
-                    os.remove(file_path)
-                    deleted_files.append(filename)
-            
-            # Remove the directory if it's empty
-            if not os.listdir(upload_dir):
-                os.rmdir(upload_dir)
+            # Delete all files in the directory, subfolders included
+            import shutil
+            deleted_files = graph_docs.walk_files(upload_dir)
+            shutil.rmtree(upload_dir, ignore_errors=True)
             
             # Also delete the entire temp folder for this graph
-            temp_folder = os.path.join("uploads", "ingestion_temp", graphname)
+            temp_folder = graph_docs.converted_dir(graphname, graph_docs.UPLOADS)
             if os.path.exists(temp_folder):
                 import shutil
                 shutil.rmtree(temp_folder)
@@ -3657,6 +4711,339 @@ async def clear_uploaded_files(
 
 # Cloud Storage Download Endpoints
 
+# Stored Files: the kept files of a graph and their state in the graph
+
+_INGEST_JOB = "load_documents_content_json_with_images"
+_SKIP_REASONS = {
+    graph_docs.INGESTED: "The graph has the same content.",
+    graph_docs.CHANGED: "The graph has other content for this file. Select Override to load it.",
+    graph_docs.NOT_VERIFIED: "The graph has this file, but its content cannot be compared. Select Override to load it again.",
+    graph_docs.OLDER_VERSION: "The graph has this file under its earlier name. Select Override to replace it.",
+}
+
+
+def _skip_reason(f) -> str:
+    if f.state == graph_docs.CONFLICT:
+        return (f"Same name as {', '.join(f.conflict_with)} when letter case is ignored. "
+                "Rename or delete one of them.")
+    return _SKIP_REASONS.get(f.state, "Not loaded.")
+
+
+def _graph_document_rows(conn, has_versions: bool) -> dict:
+    """``{doc_id: {"source_checksum": str, "outdated": bool}}`` for all
+    Documents of the graph, outdated ones included."""
+    select = (
+        f"{graph_docs.CHECKSUM_ATTR},{graph_docs.OUTDATED_ATTR}" if has_versions else "epoch_added"
+    )
+    rows = conn.getVertices("Document", select=select) or []
+    out = {}
+    for row in rows:
+        attrs = row.get("attributes") or {}
+        out[str(row.get("v_id", "")).lower()] = {
+            graph_docs.CHECKSUM_ATTR: attrs.get(graph_docs.CHECKSUM_ATTR) or "",
+            graph_docs.OUTDATED_ATTR: bool(attrs.get(graph_docs.OUTDATED_ATTR)),
+        }
+    return out
+
+
+def _kept_files_with_states(graphname: str, conn):
+    has_versions = supportai.graph_has_document_versions(conn)
+    files = graph_docs.list_kept_files(graphname)
+    graph_docs.assign_states(files, _graph_document_rows(conn, has_versions), has_versions)
+    return files, has_versions
+
+
+def _selected_files(graphname: str, payload: dict) -> list[tuple[str, str]]:
+    """``[(source, name)]`` from ``{"files": [{"source", "name"}]}``; each
+    must be a kept file of the graph."""
+    items = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="Select at least one file.")
+    out = []
+    for item in items:
+        source = (item or {}).get("source")
+        name = (item or {}).get("name")
+        try:
+            path = graph_docs.kept_file_path(graphname, source, name)
+            rel = graph_docs.safe_rel_path(name)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Unknown file: {name}")
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail=f"File not found: {name}")
+        key = (source, rel)
+        if key not in out:
+            out.append(key)
+    return out
+
+
+@router.get(route_prefix + "/{graphname}/documents")
+def list_documents(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """The kept files of the graph (uploads and downloads), each with its
+    document ids and its state against the graph: not_ingested, ingested,
+    changed, not_verified, older_version or conflict. ``counts`` has the
+    number of files in each state; ``versions_ready`` says whether the graph
+    has the document checksum schema."""
+    _require_document_admin(creds[1], graphname)
+    conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
+    files, has_versions = _kept_files_with_states(graphname, conn)
+    return {
+        "graphname": graphname,
+        "files": [f.to_dict() for f in files],
+        "counts": graph_docs.state_counts(files),
+        "total": len(files),
+        "versions_ready": has_versions,
+    }
+
+
+@router.get(route_prefix + "/{graphname}/run_usage")
+def get_run_usage(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+):
+    """The last run of each kind on the graph (ingest, conversion, rebuild,
+    summaries): its time, model calls, tokens and cost."""
+    _require_document_admin(creds[1], graphname)
+    return {"graphname": graphname, "runs": run_usage.load_summaries(graphname)}
+
+
+@router.post(route_prefix + "/{graphname}/documents/ingest")
+def ingest_documents(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict, Body(...)],
+):
+    """Load selected kept files into the graph (see ``_ingest_documents``).
+    The response also has ``usage``: the time, model calls, tokens and cost
+    of this ingest."""
+    with run_usage.track_run(run_usage.INGEST, graphname) as usage:
+        result = _ingest_documents(graphname, creds, payload)
+    return {**result, "usage": usage.summary()}
+
+
+def _delete_document_chunks(conn, doc_id: str) -> int:
+    """Delete the chunks of a document (each DocumentChunk and its Content;
+    their edges go with them) and return how many there were."""
+    edges = conn.getEdges("Document", quote(str(doc_id), safe=""), edgeType="HAS_CHILD",
+                          targetVertexType="DocumentChunk") or []
+    ids = sorted({str(e.get("to_id")) for e in edges if e.get("to_id")})
+    for i in range(0, len(ids), 500):
+        batch = ids[i:i + 500]
+        conn.delVerticesById("DocumentChunk", batch)
+        conn.delVerticesById("Content", batch)
+    if ids:
+        LogWriter.info(f"Deleted {len(ids)} chunk(s) of document {doc_id} before it is processed again")
+    return len(ids)
+
+
+def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
+    """Load selected kept files into the graph.
+
+    Body: ``{"files": [{"source": "uploads", "name": "a.pdf"}], "override": false}``
+
+    Files that are not converted yet are converted first. A not_ingested file
+    always loads. With ``override``, a changed or not_verified file loads its
+    content again and its Document is marked for processing again, and an
+    older_version file loads as a new Document that supersedes the old one
+    (the old Document is kept and marked outdated). Ingested and conflict
+    files never load. The document content is loaded only; a rebuild
+    processes it.
+    """
+    _require_document_admin(creds[1], graphname)
+    selected = _selected_files(graphname, payload)
+    override = bool(payload.get("override", False))
+    if get_rebuilding_graph() == graphname:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is being rebuilt. Wait for the rebuild to finish.",
+        )
+    if not acquire_graph_lock(graphname, "ingest"):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is busy with '{current}'. Wait for it to finish, then try again.",
+        )
+    try:
+        conn = get_db_connection_pwd_manual(graphname, creds[1].username, creds[1].password)
+        failed: list[dict] = []
+
+        # 1. Convert the selected files that have no converted file made
+        # from their current bytes. An out-of-date converted file (the file
+        # changed on disk since) is removed first, or conversion would reuse it.
+        for source in graph_docs.all_sources():
+            names = [
+                n for s, n in selected
+                if s == source and not graph_docs.conversion_is_current(graphname, source, n)
+            ]
+            if not names:
+                continue
+            for n in names:
+                graph_docs.remove_file(graph_docs.converted_path(graphname, source, n),
+                                       graph_docs.converted_dir(graphname, source))
+            temp_folder = graph_docs.converted_dir(graphname, source)
+            os.makedirs(temp_folder, exist_ok=True)
+            result = TextExtractor().process_folder(
+                graph_docs.source_dir(graphname, source), graphname, temp_folder, filenames=names,
+            )
+            for name, reason in (failed_extractions(result) or {}).items():
+                failed.append({"source": source, "name": os.path.basename(name), "error": reason})
+
+        # 2. Decide per file from its state.
+        files, has_versions = _kept_files_with_states(graphname, conn)
+        by_key = {(f.source, f.name): f for f in files}
+        failed_keys = {(f["source"], f["name"]) for f in failed}
+        to_load: list = []
+        skipped: list[dict] = []
+        for key in selected:
+            f = by_key.get(key)
+            if f is None or key in failed_keys:
+                continue
+            if not f.converted:
+                failed.append({"source": f.source, "name": f.name, "error": "The file could not be converted."})
+            elif f.state == graph_docs.NOT_INGESTED:
+                to_load.append(f)
+            elif f.state in graph_docs.OVERRIDE_STATES and override:
+                if f.state == graph_docs.OLDER_VERSION and not has_versions:
+                    skipped.append({
+                        "source": f.source, "name": f.name, "state": f.state,
+                        "reason": "Update the graph in the Migration Assistant to replace older versions.",
+                    })
+                else:
+                    to_load.append(f)
+            else:
+                skipped.append({"source": f.source, "name": f.name, "state": f.state,
+                                "reason": _skip_reason(f)})
+
+        # 3. Load, one converted file per kept file.
+        loaded: list[dict] = []
+        for source in graph_docs.all_sources():
+            group = [f for f in to_load if f.source == source]
+            if not group:
+                continue
+            info = LoadingInfo(
+                load_job_id=_INGEST_JOB,
+                file_path="in_temp_storage",
+                data_source_id={
+                    "data_source": "server",
+                    "data_source_id": "DocumentContent",
+                    "data_path": graph_docs.converted_dir(graphname, source),
+                    "files": [graph_docs.converted_name(f.name) for f in group],
+                },
+            )
+            res = supportai.ingest(graphname, info, conn)
+            by_jsonl = {r.get("jsonl_file"): r for r in res.get("ingested_files", [])}
+            for f in group:
+                r = by_jsonl.get(graph_docs.converted_name(f.name)) or {}
+                if r.get("status") == "success":
+                    loaded.append(f)
+                else:
+                    failed.append({"source": f.source, "name": f.name,
+                                   "error": r.get("error") or "The file could not be loaded."})
+
+        # 4. Mark overridden documents for processing again, and record
+        #    superseded older versions. The chunks of the replaced text are
+        #    deleted first: processing writes "<doc>_chunk_<i>" for the new
+        #    text only, so a shorter new version would leave the old tail,
+        #    and a superseded older version would still be searched.
+        now = int(time.time())
+        removed_chunks = 0
+        for f in loaded:
+            if f.state in (graph_docs.CHANGED, graph_docs.NOT_VERIFIED):
+                for did in f.doc_ids:
+                    removed_chunks += _delete_document_chunks(conn, did)
+                    conn.upsertVertex("Document", did, {"epoch_processing": 0, "epoch_processed": 0})
+            elif f.state == graph_docs.OLDER_VERSION and f.legacy_id:
+                new_id = graph_docs.doc_id(f.name)
+                removed_chunks += _delete_document_chunks(conn, f.legacy_id)
+                conn.upsertVertex("Document", f.legacy_id, {graph_docs.OUTDATED_ATTR: True})
+                conn.upsertEdge(
+                    "Document", f.legacy_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
+                    {"epoch_added": now},
+                )
+
+        if removed_chunks:
+            from supportai.keyword_index import invalidate_keyword_index
+            invalidate_keyword_index(graphname)
+
+        return {
+            "graphname": graphname,
+            "loaded": [{"source": f.source, "name": f.name, "state": f.state} for f in loaded],
+            "skipped": skipped,
+            "failed": failed,
+        }
+    finally:
+        release_graph_lock(graphname, "ingest")
+
+
+@router.post(route_prefix + "/{graphname}/documents/delete")
+def delete_documents(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict, Body(...)],
+):
+    """Delete selected kept files and their converted files. The documents
+    in the graph do not change.
+
+    Body: ``{"files": [{"source": "uploads", "name": "a.pdf"}]}``
+    """
+    _require_document_admin(creds[1], graphname)
+    selected = _selected_files(graphname, payload)
+    if not acquire_graph_lock(graphname, "delete_files"):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is busy with '{current}'. Wait for it to finish, then try again.",
+        )
+    try:
+        deleted = []
+        for source, name in selected:
+            graph_docs.remove_file(graph_docs.converted_path(graphname, source, name),
+                                   graph_docs.converted_dir(graphname, source))
+            graph_docs.remove_file(graph_docs.kept_file_path(graphname, source, name),
+                                   graph_docs.source_dir(graphname, source))
+            deleted.append({"source": source, "name": name})
+        return {"graphname": graphname, "deleted": deleted}
+    finally:
+        release_graph_lock(graphname, "delete_files")
+
+
+@router.post(route_prefix + "/{graphname}/documents/rename")
+def rename_document_file(
+    graphname: ValidGraphName,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    payload: Annotated[dict, Body(...)],
+):
+    """Rename a kept file in conflict, so that it gets its own document id.
+
+    Body: ``{"source": "downloads", "name": "Report.pdf", "new_name": "report-2.pdf"}``
+
+    The extension stays the same. The converted file is renamed with it, and
+    its document ids follow the new name.
+    """
+    _require_document_admin(creds[1], graphname)
+    payload = payload if isinstance(payload, dict) else {}
+    source, name = payload.get("source"), payload.get("name")
+    (source, name), = _selected_files(graphname, {"files": [{"source": source, "name": name}]})
+    conflicts = graph_docs.id_conflicts(graph_docs.list_kept_files(graphname))
+    if (source, name) not in conflicts:
+        raise HTTPException(status_code=400, detail="Only a file in conflict can be renamed.")
+    if not acquire_graph_lock(graphname, "rename_file"):
+        current = get_current_operation(graphname) or "another operation"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Graph '{graphname}' is busy with '{current}'. Wait for it to finish, then try again.",
+        )
+    try:
+        new = graph_docs.rename_kept_file(graphname, source, name, payload.get("new_name"))
+    except graph_docs.RenameError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        release_graph_lock(graphname, "rename_file")
+    return {"graphname": graphname, "source": source, "name": new}
+
+
 @router.post(route_prefix + "/{graphname}/cloud/download")
 async def download_from_cloud(
     graphname: ValidGraphName,
@@ -3674,6 +5061,7 @@ async def download_from_cloud(
       - For GCS: project_id, gcs_credentials_json, bucket, prefix
       - For Azure: account_name, account_key, container, prefix
     """
+    await asyncio.to_thread(_require_document_admin, credentials, graphname)
     # Acquire graph lock
     acquired = await asyncio.to_thread(acquire_graph_lock, graphname, "download_from_cloud")
     if not acquired:
@@ -3696,7 +5084,7 @@ async def download_from_cloud(
         account_key = request_body.get("account_key")
         container = request_body.get("container")
         
-        download_dir = os.path.join("downloaded_files_cloud", graphname)
+        download_dir = graph_docs.source_dir(graphname, graph_docs.DOWNLOADS)
         os.makedirs(download_dir, exist_ok=True)
         
         downloaded_files = []
@@ -3741,9 +5129,13 @@ async def download_from_cloud(
                         if key.endswith('/'):
                             continue
                         
-                        # Get filename
-                        filename = os.path.basename(key)
-                        local_path = os.path.join(download_dir, filename)
+                        # Keep the key's path below the prefix's folder.
+                        filename = graph_docs.cloud_rel_path(key, prefix)
+                        if filename is None:
+                            logger.warning(f"Skipped cloud object with an unsafe name: {key}")
+                            continue
+                        local_path = graph_docs.kept_file_path(graphname, graph_docs.DOWNLOADS, filename)
+                        os.makedirs(os.path.dirname(local_path), exist_ok=True)
                         
                         # Download file
                         s3_client.download_file(bucket, key, local_path)
@@ -3788,9 +5180,13 @@ async def download_from_cloud(
                     if blob.name.endswith('/'):
                         continue
                     
-                    # Get filename
-                    filename = os.path.basename(blob.name)
-                    local_path = os.path.join(download_dir, filename)
+                    # Keep the blob's path below the prefix's folder.
+                    filename = graph_docs.cloud_rel_path(blob.name, prefix)
+                    if filename is None:
+                        logger.warning(f"Skipped cloud object with an unsafe name: {blob.name}")
+                        continue
+                    local_path = graph_docs.kept_file_path(graphname, graph_docs.DOWNLOADS, filename)
+                    os.makedirs(os.path.dirname(local_path), exist_ok=True)
                     
                     # Download blob
                     blob.download_to_filename(local_path)
@@ -3833,9 +5229,13 @@ async def download_from_cloud(
                     if blob.name.endswith('/'):
                         continue
                     
-                    # Get filename
-                    filename = os.path.basename(blob.name)
-                    local_path = os.path.join(download_dir, filename)
+                    # Keep the blob's path below the prefix's folder.
+                    filename = graph_docs.cloud_rel_path(blob.name, prefix)
+                    if filename is None:
+                        logger.warning(f"Skipped cloud object with an unsafe name: {blob.name}")
+                        continue
+                    local_path = graph_docs.kept_file_path(graphname, graph_docs.DOWNLOADS, filename)
+                    os.makedirs(os.path.dirname(local_path), exist_ok=True)
                     
                     # Download blob
                     blob_client = container_client.get_blob_client(blob.name)
@@ -3865,6 +5265,12 @@ async def download_from_cloud(
             }
         
         logger.info(f"Downloaded {len(downloaded_files)} file(s) from {provider} for graph {graphname}")
+        kept_conflicts = graph_docs.id_conflicts(graph_docs.list_kept_files(graphname))
+        conflicts = {
+            name: kept_conflicts[(graph_docs.DOWNLOADS, name)]
+            for name in sorted(set(downloaded_files))
+            if (graph_docs.DOWNLOADS, name) in kept_conflicts
+        }
         
         return {
             "status": "success",
@@ -3872,6 +5278,7 @@ async def download_from_cloud(
             "graphname": graphname,
             "provider": provider,
             "downloaded_files": downloaded_files,
+            "conflicts": conflicts,
             "local_path": download_dir,
         }
     
@@ -3897,8 +5304,9 @@ async def list_cloud_downloads(
     Parameters:
     - graphname: The graph name to list downloaded files for
     """
+    await asyncio.to_thread(_require_document_admin, credentials, graphname)
     try:
-        download_dir = os.path.join("downloaded_files_cloud", graphname)
+        download_dir = graph_docs.source_dir(graphname, graph_docs.DOWNLOADS)
         
         if not os.path.exists(download_dir):
             return {
@@ -3909,8 +5317,9 @@ async def list_cloud_downloads(
             }
         
         files = []
-        for filename in os.listdir(download_dir):
-            file_path = os.path.join(download_dir, filename)
+        # Downloads keep the object's path below the prefix, so walk subfolders.
+        for filename in graph_docs.walk_files(download_dir):
+            file_path = graph_docs.kept_file_path(graphname, graph_docs.DOWNLOADS, filename)
             if os.path.isfile(file_path):
                 file_stat = os.stat(file_path)
                 files.append({
@@ -3946,8 +5355,9 @@ async def delete_cloud_downloads(
     - graphname: The graph name whose downloaded files to clear
     - filename: If provided, only delete this specific file. Otherwise, delete all files.
     """
+    await asyncio.to_thread(_require_document_admin, credentials, graphname)
     try:
-        download_dir = os.path.join("downloaded_files_cloud", graphname)
+        download_dir = graph_docs.source_dir(graphname, graph_docs.DOWNLOADS)
         
         if not os.path.exists(download_dir):
             return {
@@ -3960,43 +5370,40 @@ async def delete_cloud_downloads(
         
         if filename:
             # Delete corresponding JSONL file from temp folder FIRST
-            temp_folder = os.path.join("downloaded_files_cloud", "ingestion_temp", graphname)
+            temp_folder = graph_docs.converted_dir(graphname, graph_docs.DOWNLOADS)
+            try:
+                # The name may be a path in a subfolder; it must stay inside
+                # the graph's folder.
+                file_path = graph_docs.kept_file_path(graphname, graph_docs.DOWNLOADS, filename)
+                jsonl_file = graph_docs.converted_path(graphname, graph_docs.DOWNLOADS, filename)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Invalid file name: {filename}")
             if os.path.exists(temp_folder):
-                from pathlib import Path
-                file_stem = Path(filename).stem
-                jsonl_file = os.path.join(temp_folder, f"{file_stem}.jsonl")
-                
+
                 if os.path.exists(jsonl_file):
-                    os.remove(jsonl_file)
-                    logger.info(f"Deleted corresponding JSONL file: {file_stem}.jsonl")
+                    graph_docs.remove_file(jsonl_file, temp_folder)
+                    logger.info(f"Deleted corresponding JSONL file: {os.path.basename(jsonl_file)}")
                     
                     # If temp folder is now empty, remove it
                     if not os.listdir(temp_folder):
                         os.rmdir(temp_folder)
                         logger.info(f"Removed empty temp folder for graph {graphname}")
             
-            # Then delete the raw file
-            file_path = os.path.join(download_dir, filename)
+            # Then delete the raw file, and the subfolders it leaves empty
             if os.path.exists(file_path) and os.path.isfile(file_path):
-                os.remove(file_path)
+                graph_docs.remove_file(file_path, graph_docs.source_dir(graphname, graph_docs.DOWNLOADS))
                 deleted_files.append(filename)
                 logger.info(f"Deleted cloud download {filename} for graph {graphname}")
             else:
                 raise HTTPException(status_code=404, detail=f"File {filename} not found")
         else:
-            # Delete all files in the directory
-            for filename in os.listdir(download_dir):
-                file_path = os.path.join(download_dir, filename)
-                if os.path.isfile(file_path):
-                    os.remove(file_path)
-                    deleted_files.append(filename)
-            
-            # Remove the directory if it's empty
-            if not os.listdir(download_dir):
-                os.rmdir(download_dir)
+            # Delete all files in the directory, subfolders included
+            import shutil
+            deleted_files = graph_docs.walk_files(download_dir)
+            shutil.rmtree(download_dir, ignore_errors=True)
             
             # Also delete the entire temp folder for this graph
-            temp_folder = os.path.join("downloaded_files_cloud", "ingestion_temp", graphname)
+            temp_folder = graph_docs.converted_dir(graphname, graph_docs.DOWNLOADS)
             if os.path.exists(temp_folder):
                 import shutil
                 shutil.rmtree(temp_folder)
@@ -4561,6 +5968,7 @@ async def get_config(
                 "graph_overrides": safe_graph_overrides,
                 "graphrag_config": graphrag_config,
                 "graphrag_overrides": graph_cfg.get("graphrag_config", {}),
+                "use_cypher_default": use_cypher_default(),
                 "llm_config_access": "full",
                 "scope": "graph",
             }
@@ -4575,6 +5983,7 @@ async def get_config(
             "llm_config": safe_llm_config,
             "db_config": safe_db_config,
             "graphrag_config": graphrag_config,
+            "use_cypher_default": use_cypher_default(),
             "llm_config_access": "full",
             "scope": "global",
         }
@@ -4911,6 +6320,9 @@ async def get_prompts(
             # Agentic (react) agent system prompt — runs through the chat service.
             "agentic_agent":
                 (chat_llm, "agentic_agent_prompt"),
+            # Deep Agent additional instructions — split, user portion only.
+            "deep_agent":
+                (chat_llm, None),
             # Agentic planner system prompt — runs through the chat service.
             "agentic_planner":
                 (chat_llm, "agentic_planner_prompt"),
@@ -4930,6 +6342,7 @@ async def get_prompts(
             "community_summarization": "community_summarization.txt",
             "schema_extraction": "schema_extraction.txt",
             "agentic_agent": "agentic_agent.txt",
+            "deep_agent": "deep_agent.txt",
             "agentic_planner": "agentic_planner.txt",
             "agentic_triage": "agentic_triage.txt",
             "route_response": "route_response.txt",
@@ -4995,7 +6408,7 @@ async def save_prompts(
     """
     Save customized prompts.
     Expects: {
-        "prompt_type": "chatbot_response|entity_relationship|community_summarization|query_generation|schema_extraction|query_guidance|route_response|agentic_agent|agentic_planner|agentic_triage",
+        "prompt_type": "chatbot_response|entity_relationship|community_summarization|query_generation|schema_extraction|query_guidance|route_response|agentic_agent|deep_agent|agentic_planner|agentic_triage",
         "editable_content": "...",
         "graphname": "..."  (optional - graph-admin users must supply this)
     }
@@ -5093,6 +6506,7 @@ async def save_prompts(
             "schema_extraction": "schema_extraction.txt",
             "query_guidance": "query_guidance.txt",
             "agentic_agent": "agentic_agent.txt",
+            "deep_agent": "deep_agent.txt",
             "agentic_planner": "agentic_planner.txt",
             "agentic_triage": "agentic_triage.txt",
             "route_response": "route_response.txt",
@@ -5167,6 +6581,7 @@ async def save_prompts(
             "schema_extraction": "Schema extraction prompt saved successfully",
             "query_guidance": "Query guidance saved successfully",
             "agentic_agent": "React agent prompt saved successfully",
+            "deep_agent": "Deep Agent instructions saved successfully",
             "agentic_planner": "Agentic planner prompt saved successfully",
             "agentic_triage": "Agent routing prompt saved successfully",
             "route_response": "Question routing prompt saved successfully",

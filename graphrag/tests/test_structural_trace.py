@@ -82,13 +82,16 @@ class TestStructuralRetrieveQuery(unittest.TestCase):
         self.assertEqual([a.get("query") for a in out["attempts"]], [_FUNC, "BAD"])
         self.assertIn("error", out["attempts"][1])
 
-    def test_cypher_no_rows_is_not_retried(self):
+    def test_cypher_no_rows_goes_back_to_the_model_once(self):
         ctx = _ctx({"function_call": _FUNC, "result": "[]"}, use_cypher=True,
-                   cypher_runs=[(_CYPHER, _gsql([{"VS_XXX": []}])), ("UNUSED", "")])
+                   cypher_runs=[(_CYPHER, _gsql([{"VS_XXX": []}])), ("NO_ROWS_EXPECTED", "")])
         out = gt.structural_retrieve(ctx, "q")
         self.assertFalse(out["ok"])
-        self.assertEqual(ctx.cypher_gen._run.call_count, 1)
-        self.assertEqual(out["attempts"][-1], {"query": _CYPHER, "outcome": "no rows"})
+        self.assertEqual(ctx.cypher_gen._run.call_count, 2)
+        self.assertIn("Returned no rows", ctx.cypher_gen._run.call_args[0][1][-1])
+        self.assertEqual(out["attempts"][-1],
+                         {"query": _CYPHER, "outcome": "no rows, as the model expects"})
+        self.assertEqual(out["budget"], {"checks": 2, "runs": 1})
 
 
 class TestEmptyFunctionRegistry(unittest.TestCase):
@@ -205,12 +208,15 @@ class TestCheckBeforeRun(unittest.TestCase):
         self.assertEqual(attempts[-1]["outcome"], "repeated an earlier query; stopped")
         self.assertEqual(len(attempts), 2)
 
-    def test_attempt_limit(self):
+    def test_failed_checks_use_the_check_budget(self):
         from tools.generate_cypher import generate_and_run_cypher
         conn = self._conn([{"errors": [{"msg": "bad"}]}] * 20)
         gen = self._gen([f"MATCH (n{i}) RETURN n{i}" for i in range(20)])
-        generate_and_run_cypher(gen, conn, "q", 4, [])
-        self.assertEqual(gen._run.call_count, 4)
+        stats = {}
+        generate_and_run_cypher(gen, conn, "q", 4, [], stats)
+        self.assertEqual(gen._run.call_count, 8)  # twice the run limit
+        self.assertEqual(stats, {"checks": 8, "runs": 0})
+        conn.runInterpretedQuery.assert_not_called()
 
     def test_write_queries_are_rejected_without_a_check(self):
         from tools.generate_cypher import check_cypher
@@ -250,14 +256,15 @@ class TestCheckBeforeRun(unittest.TestCase):
         self.assertFalse(any("IS NULL / IS NOT NULL in this query" in h for h in hints))
 
     def test_same_run_error_stops_early(self):
-        from tools.generate_cypher import generate_and_run_cypher, SAME_RUN_ERROR_LIMIT
+        from tools.generate_cypher import generate_and_run_cypher
+        from tools.query_loop import SAME_RUN_ERROR_LIMIT
         err = RuntimeError("cannot be executed in both instruction mode and legacy mode")
         conn = self._conn([{"errors": []}] * 10, [err] * 10)
         gen = self._gen([f"MATCH (n{i}) RETURN n{i}" for i in range(10)])
         attempts = []
         self.assertEqual(generate_and_run_cypher(gen, conn, "q", 10, attempts), (None, None))
         self.assertEqual(gen._run.call_count, SAME_RUN_ERROR_LIMIT)
-        self.assertIn("same run error 3 times in a row", attempts[-1]["outcome"])
+        self.assertIn("same run error 2 times in a row", attempts[-1]["outcome"])
 
     def test_different_run_errors_keep_trying(self):
         from tools.generate_cypher import generate_and_run_cypher
@@ -279,7 +286,7 @@ class TestCheckBeforeRun(unittest.TestCase):
         ctx.conn.checkQuerySemantic.return_value = {"errors": [{"msg": "bad"}]}
         ctx.graphrag_cfg = {"cypher_max_attempts": 3}
         gt.structural_retrieve(ctx, "q")
-        self.assertEqual(ctx.cypher_gen._run.call_count, 3)
+        self.assertEqual(ctx.cypher_gen._run.call_count, 6)  # 3 runs allow 6 checks
 
     def test_prompt_rules(self):
         from common.llm_services.base_llm import LLM_Model

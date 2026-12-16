@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from agent.Q import Q, DONE
 from agent.agentic_graph import run_agentic
 from agent.agentic_react import run_react
-from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+from tools import GenerateCypher, GenerateFunction, GenerateGSQL, MapQuestionToSchema
 from tools.graphrag_tools import GraphRAGToolContext
 
 from common.config import get_graphrag_config
@@ -42,6 +42,7 @@ from common.logs.log import req_id_cv
 from common.logs.logwriter import LogWriter
 from common.metrics.prometheus_metrics import metrics
 from common.py_schemas import GraphRAGResponse
+from common.utils.image_links import resolve_image_links
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +129,11 @@ class AgenticAgent:
             self.conn, self.llm, embedding_model, embedding_store
         )
         # Structural retrieval uses generate_function first and falls back to
-        # cypher on empty results (matches classic capability), so wire cypher
-        # whenever the deployment enables it.
+        # a generated query on empty results (matches classic capability):
+        # openCypher when the deployment enables it, GSQL otherwise.
         self.use_cypher = use_cypher
         self.cypher_gen = GenerateCypher(self.conn, self.llm) if use_cypher else None
+        self.gsql_gen = None if use_cypher else GenerateGSQL(self.conn, self.llm)
 
         self.q = Q() if ws is not None else None
         self._ws = ws
@@ -207,6 +209,20 @@ class AgenticAgent:
             except Exception as exc:
                 logger.warning(f"agentic: mcp_addons discovery skipped: {exc}")
 
+            try:
+                # Registered query tools come from the graph's stored list;
+                # no TigerGraph call is made to find them.
+                from tools.gsql_query_tools import registered_query_tools
+                gsql_tools = registered_query_tools(self.conn.graphname)
+                if gsql_tools:
+                    external_tools.update(gsql_tools)
+                    logger.info(
+                        f"agentic: {len(gsql_tools)} registered query tool(s) for "
+                        f"graph={self.conn.graphname}"
+                    )
+            except Exception as exc:
+                logger.warning(f"agentic: registered query tools skipped: {exc}")
+
             # Logged-in user, when available (used for per-call _meta on MCP tools).
             user = getattr(self.conn, "username", None)
 
@@ -220,6 +236,7 @@ class AgenticAgent:
                 graphrag_cfg=get_graphrag_config(self.conn.graphname),
                 cypher_gen=self.cypher_gen,
                 use_cypher=self.use_cypher,
+                gsql_gen=self.gsql_gen,
                 conversation=convo,
                 progress=self.emit_progress,
                 external_tools=external_tools,
@@ -282,6 +299,9 @@ class AgenticAgent:
                 for s in answer.query_sources.get("steps", [])
             ])
 
+            answer.natural_language_response = resolve_image_links(
+                answer.natural_language_response, self.conn.graphname, self.llm
+            )
             LogWriter.info(f"request_id={req_id_cv.get()} EXIT agentic question_for_agent")
             return answer
         except Exception as e:

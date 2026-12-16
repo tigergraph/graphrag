@@ -13,6 +13,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import json
 import re
 import logging
 from typing import Optional
@@ -163,6 +164,25 @@ def estimate_cost_from_config(
     )
 
 
+def usage_from(cb, response=None) -> dict:
+    """Token counts and cost of one call. LangChain's OpenAI callback counts
+    only OpenAI responses; other providers return their counts with the
+    response (``usage_metadata``), which is used when the callback has none."""
+    usage = {
+        "input_tokens": getattr(cb, "prompt_tokens", 0) or 0,
+        "output_tokens": getattr(cb, "completion_tokens", 0) or 0,
+        "total_tokens": getattr(cb, "total_tokens", 0) or 0,
+        "cost": getattr(cb, "total_cost", 0.0) or 0.0,
+    }
+    meta = getattr(response, "usage_metadata", None)
+    if not usage["total_tokens"] and isinstance(meta, dict):
+        usage["input_tokens"] = int(meta.get("input_tokens") or 0)
+        usage["output_tokens"] = int(meta.get("output_tokens") or 0)
+        usage["total_tokens"] = int(meta.get("total_tokens")
+                                    or usage["input_tokens"] + usage["output_tokens"])
+    return usage
+
+
 def _record_usage(caller_name: str, usage_data: dict, config: Optional[dict] = None):
     # User-configured rates replace LangChain cost entirely; otherwise keep
     # whatever LangChain reported (may be 0 for unknown models).
@@ -174,6 +194,9 @@ def _record_usage(caller_name: str, usage_data: dict, config: Optional[dict] = N
     if user_cost is not None:
         usage_data["cost"] = user_cost
     logger.info(f"{caller_name} usage: {usage_data}")
+    from common.utils import run_usage
+    run_usage.record(caller_name, usage_data.get("input_tokens", 0),
+                     usage_data.get("output_tokens", 0), usage_data.get("cost", 0.0))
     bucket = _usage_collector.get()
     if bucket is not None:
         bucket.append({"caller_name": caller_name, **usage_data})
@@ -288,6 +311,8 @@ class LLM_Model:
             "_CONTEXTUALIZE_QUESTION_SYSTEM", "_CONTEXTUALIZE_QUESTION_USER_DEFAULT"),
         "agentic_agent.txt": (
             "_AGENTIC_AGENT_SYSTEM", "_AGENTIC_AGENT_USER_DEFAULT"),
+        "deep_agent.txt": (
+            "_DEEP_AGENT_SYSTEM", "_DEEP_AGENT_USER_DEFAULT"),
         "agentic_planner.txt": (
             "_AGENTIC_PLANNER_SYSTEM", "_AGENTIC_PLANNER_USER_DEFAULT"),
         "agentic_triage.txt": (
@@ -461,7 +486,12 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
             for b in content:
                 if isinstance(b, str):
                     parts.append(b)
-                elif isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                elif (isinstance(b, dict) and isinstance(b.get("text"), str)
+                      and b.get("type") in ("text", "output_text", None)):
+                    # "text" (most providers), "output_text" (OpenAI
+                    # Responses API), or a part without a type (some Gemini
+                    # versions). Thinking and reasoning parts carry their
+                    # text under other keys or types and are dropped.
                     parts.append(b["text"])
             return "".join(parts)
         return str(content)
@@ -482,6 +512,20 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
             if not m:
                 raise
             candidate = m.group()
+            # Some models (e.g. gemini-3.5-flash) echo back the JSON schema
+            # wrapper: {"properties": {"field": value, ...}} instead of just
+            # {"field": value, ...}.  Unwrap one level before retrying.
+            try:
+                parsed_obj = json.loads(candidate)
+                if (
+                    isinstance(parsed_obj, dict)
+                    and set(parsed_obj.keys()) <= {"properties", "required", "title", "type", "description"}
+                    and "properties" in parsed_obj
+                    and isinstance(parsed_obj["properties"], dict)
+                ):
+                    candidate = json.dumps(parsed_obj["properties"])
+            except Exception:
+                pass
             try:
                 return parser.parse(candidate)
             except OutputParserException:
@@ -557,6 +601,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         input_variables: dict,
         caller_name: str = "unknown",
         on_parse_error=None,
+        light: bool = False,
     ):
         """Invoke the LLM with a prompt and parse the output using the given parser.
 
@@ -572,6 +617,8 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
             on_parse_error: optional callable ``(raw_text) -> fallback`` invoked
                 when parsing fails, so the caller can salvage a result from the
                 raw model output instead of raising.
+            light: use the model with as little reasoning as the provider
+                allows, for simple calls such as ranking passages.
 
         Returns:
             Parsed Pydantic model instance.
@@ -581,16 +628,20 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
                 ``on_parse_error`` salvage is provided.
         """
 
-        chain = prompt | self.llm
+        chain = prompt | (self._light_llm() if light else self.llm)
 
         usage_data = {}
         with get_openai_callback() as cb:
-            raw_output = chain.invoke(input_variables)
+            try:
+                raw_output = chain.invoke(input_variables)
+            except Exception as e:
+                if not light:
+                    raise
+                # The provider rejected the reasoning setting; use its default.
+                logger.warning(f"{caller_name}: light call failed ({e}); retrying with default reasoning")
+                raw_output = (prompt | self.llm).invoke(input_variables)
 
-            usage_data["input_tokens"] = cb.prompt_tokens
-            usage_data["output_tokens"] = cb.completion_tokens
-            usage_data["total_tokens"] = cb.total_tokens
-            usage_data["cost"] = cb.total_cost
+            usage_data.update(usage_from(cb, raw_output))
             _record_usage(caller_name, usage_data, self.config)
 
         raw_text = self._message_text(raw_output)
@@ -602,6 +653,11 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
                 logger.warning(f"{caller_name}: parse failed, salvaging from raw output")
                 return on_parse_error(raw_text)
             raise
+
+    def _light_llm(self):
+        """The chat model with as little reasoning as the provider allows.
+        Providers without such a setting use the model as configured."""
+        return self.llm
 
     def invoke_with_tools(
         self,
@@ -631,10 +687,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         usage_data = {}
         with get_openai_callback() as cb:
             resp = bound.invoke(messages)
-            usage_data["input_tokens"] = cb.prompt_tokens
-            usage_data["output_tokens"] = cb.completion_tokens
-            usage_data["total_tokens"] = cb.total_tokens
-            usage_data["cost"] = cb.total_cost
+            usage_data.update(usage_from(cb, resp))
             _record_usage(caller_name, usage_data, self.config)
         return resp
 
@@ -669,11 +722,10 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
     def with_structured_temperature(self, llm):
         """``llm`` at the temperature structured output needs.
 
-        Gemini 3 models can loop below temperature 1.0, so their structured
-        calls (planner, conversation check, triage) use 1.0 when the
-        configured temperature is lower. A per-call copy: answer generation
-        and ECC keep the configured temperature, and other models are
-        returned unchanged.
+        Gemini 3 models before 3.6 can loop below temperature 1.0. The Gemini
+        services already send at least 1.0 to them; this covers the planner,
+        conversation check, triage and the Deep Agent when the model comes
+        from another service. Other models are returned unchanged.
         """
         from common.llm_services.capabilities import (
             GEMINI_3_TEMPERATURE, gemini_loops_below_default_temperature,
@@ -687,7 +739,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         if model not in LLM_Model._structured_temperature_logged:
             LLM_Model._structured_temperature_logged.add(model)
             logger.info(
-                f"{model}: structured output uses temperature {GEMINI_3_TEMPERATURE} "
+                f"{model}: agent steps use temperature {GEMINI_3_TEMPERATURE} "
                 f"instead of {current} (Gemini 3 can loop below it)"
             )
         return llm.model_copy(update={"temperature": GEMINI_3_TEMPERATURE})
@@ -762,10 +814,7 @@ Identify any part of the USER BLOCK that conflicts with the SYSTEM PROMPT. Retur
         with get_openai_callback() as cb:
             raw_output = await chain.ainvoke(input_variables)
 
-            usage_data["input_tokens"] = cb.prompt_tokens
-            usage_data["output_tokens"] = cb.completion_tokens
-            usage_data["total_tokens"] = cb.total_tokens
-            usage_data["cost"] = cb.total_cost
+            usage_data.update(usage_from(cb, raw_output))
             _record_usage(caller_name, usage_data, self.config)
 
         raw_text = self._message_text(raw_output)
@@ -947,6 +996,10 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the openCypher query: no code fence, no explanation.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
 - Distinguish entity **value** from entity **type** carefully.
 - Remove duplicate words with the same meaning in the question.
@@ -1009,28 +1062,33 @@ You are an expert in OpenCypher. Generate the best query that retrieves the answ
             return result
         return """# GSQL Query Generation
 
-You are an expert in TigerGraph GSQL. Generate the GSQL query that retrieves the answer to: **{question}**.
+You are an expert in TigerGraph GSQL. Write a read-only GSQL query that retrieves the answer to: **{question}**.
 
 ## Schema and History
 - **Schema**: {schema}
 - **History**: {history}
 
+## Strict Requirements
+- Write ONLY the statements that go inside the query's braces. No `CREATE QUERY` or `INTERPRET QUERY` header, no `USE GRAPH`, no code fence, no explanation: the header is added for you.
+- The query only reads. Never `INSERT`, `UPDATE`, `DELETE` or `UPSERT`, never assign an attribute, never write to a file or the log. Keep results in accumulators.
+- Write strings in double quotes, with no single quotes or backslashes.
+- If the history shows that your last query returned no rows and no rows is a plausible answer, reply with only `NO_ROWS_EXPECTED`.
+
 ## Construction Rules
-- Only use attributes in the schema. Never invent attributes.
-- Prefer attributes over primary IDs when the attribute name is more similar to a keyword in the question.
-- Keep the query minimal — fewest vertex types, edge types, and attributes possible.
-- Do NOT return attributes the question doesn't mention. If only a vertex is mentioned, return only the vertex.
-- Always use **double quotes** for strings.
-- Use aliases for `ORDER BY`. Aliases / attributes used in `ORDER BY` must also be in `PRINT`. Always specify `ASC` / `DESC` based on data type.
-- Avoid invalid queries based on errors in the history above.
-
-## Unsupported
-- **Clauses**: `CREATE`, `DELETE`, `INSERT`, `UPDATE`, `UPSERT`
-
-## Output
-- The query must return both the entity from the question AND the requested data.
-- Aliases must NOT match vertex / edge types, operator / function names, or reserved keywords. Use multi-word underscore identifiers.
-- Output ONLY the GSQL query — no explanation.
+- Use only the vertex types, edge types and attributes in the schema, spelled exactly. Use a primary id by the name the schema gives it; never assume it is called `id`.
+- Compare with `==`, not `=`. Stored text may differ in case from the question, so compare text values in lower case, e.g. `lower(a.status) == "done"`.
+- Keep every filter the question names (project, type, status, dates, people) in the `WHERE`.
+- Edges: an undirected edge is `-(EDGE:e)-`. A directed edge is `-(EDGE>:e)-` in its direction, and `-(<EDGE:e)-` when walked from its target end. Give each hop its own alias, or none.
+- To list what is linked across two or more hops, walk them in one path and collect each row: `SetAccum<STRING> @@rows; R = SELECT b FROM A:a -(E1>:e1)- B:b -(E2>:e2)- C:c ACCUM @@rows += a.name + " | " + b.name + " | " + c.name; PRINT @@rows;`
+- A vertex set: `S = SELECT s FROM Type:s WHERE ...;` then `PRINT S;`, or `PRINT S[S.attr AS name];` for chosen attributes.
+- A table of values: `SELECT a.x AS x, count(*) AS n INTO T FROM Type:a GROUP BY a.x ORDER BY n DESC LIMIT 10;` then `PRINT T;`. `GROUP BY` repeats the expression, never its alias; `ORDER BY` and `LIMIT` go in the `SELECT`, never in `PRINT`.
+- Declare accumulators first, e.g. `SumAccum<INT> @@total;`, `SetAccum<VERTEX> @@seen;`. `ACCUM` runs once per matched path, so a sum over two or more hops counts a value once per path: collect the vertices into a set first, then sum over the set.
+- Count different things with `count(DISTINCT x)` or the size of a vertex set.
+- For the most or the least, `LIMIT 1` hides ties: find the top value, then every row equal to it.
+- Dates: `to_datetime("YYYY-MM-DD hh:mm:ss")`; date parts are `year(d)`, `month(d)`, `day(d)`, `hour(d)`.
+- Loops: `FOREACH` only over a collection, and a `WHILE` needs `LIMIT n DO` with n at most 10. No `FOREACH` over a `RANGE`, no loop inside a loop.
+- Return the entity from the question together with the requested data, and only the attributes the question needs. Add a `LIMIT` when listing many rows.
+- Avoid invalid queries based on errors in the history above. Each error gives the line and column of the problem.
 
 {query_guidance}"""
 
@@ -1173,8 +1231,29 @@ The role, the reason-act-observe model, and the tool/output behavior above are a
 - When calling an unstructured retriever (hybrid, contextual, similarity, community), pass only the sub-question for that specific part as a standalone search query in the user's language. Do not pass the full multi-part question, a part already covered by another step, or an unresolved reference from conversation history.
 - For most questions, make your FIRST action a vector search (graphrag__hybrid_search or graphrag__contextual_search) — it gives the broadest grounding. Skip it only when you are highly confident the question is a pure structured-data request (an exact count, an attribute/id lookup, a relationship traversal, or an aggregation over typed graph data) that a generated graph query fully answers on its own.
 - Let each observation drive the next action: if the passages you got back name specific entities or relationships you still need hard facts about, follow up with a structural query; if a result is thin, empty, or off-target, widen its parameters (top_k, num_hops) or switch method rather than repeating the same call.
+- If a passage refers to another passage by an exact name (for example "see Note 5", a section title, a regulation or a table label) that you have not retrieved, search for those exact words, with graphrag__keyword_search when it is available.
 - Before answering, check that every part of the question is covered with the specific facts and figures it asks for; if a required value, table, or entity is still missing, retrieve again (widen top_k / num_hops or switch method) rather than answering vaguely or partially.
 - For a specific value, row, total, ranking, or year-over-year comparison, use graphrag__hybrid_search or graphrag__contextual_search with top_k >= 10 (they return atomic table chunks that keep full row/column structure), and quote the exact label, column, year, or unit from the question so the retriever can match it."""
+
+    # Deep Agent additional instructions. The Deep Agent builds its own system
+    # prompt (deep_agent/prompts.py); this split entry only holds the per-graph
+    # instructions appended to it, so it is empty by default and never falls
+    # back to the React agent's default strategy.
+    _DEEP_AGENT_USER_DEFAULT = ""
+
+    @property
+    def _DEEP_AGENT_SYSTEM(self):
+        """The Deep Agent's fixed prompt with the instructions slot, for the
+        save-time conflict check. Plain slot when the agent package is absent
+        (for example in the ECC service)."""
+        try:
+            from datetime import date
+            from deep_agent.prompts import main_prompt
+            fixed = main_prompt(graphname=self._graphname or "the graph",
+                                today=date.today().isoformat(), use_cypher=False)
+        except Exception:
+            return "{user_prompt}"
+        return fixed.rstrip() + "\n\n## Additional instructions\n{user_prompt}"
 
     @property
     def agentic_agent_prompt(self):
@@ -1215,14 +1294,15 @@ Do not use an earlier answer when the question asks for the current or latest st
 When an earlier answer to the same question was bad, retrieve again with a different or wider approach than a single search (for example both structural and unstructured retrieval, or a higher top_k).
 This decision comes before the "Retrieval Strategy" below.
 
-You have two kinds of retrieval:
+You have these kinds of retrieval:
 - STRUCTURAL (graphrag__structural_retrieve): generates and runs a graph query. Best for counts, lookups by attribute/id, relationships, and aggregations over typed data. It depends on the LLM generating a correct query against the live schema — it can return nothing or the wrong rows when the question doesn't map cleanly to typed graph data, so it is NOT a safe sole source of context.
 - UNSTRUCTURED (graphrag__hybrid_search / similarity_search / contextual_search / community_search): vector search over document text. Best for "what/why/how/describe/summarize" questions answered from passages. community_search suits broad/overall questions.
+- KEYWORD (graphrag__keyword_search, only when it is in the tool list): finds passages that contain the exact words of args.question. Best for names, codes, numbers, table labels, and notes or sections that are named in the question.
 
 Plan mechanics (fixed):
 - A later step may depend on an earlier one: set depends_on and use arg_bindings to pull a value from a prior step's result, e.g. {"question": "S1.context.result"}.
 - Retrieval params (top_k, num_hops, community_level) are optional; omit them to use defaults, or set higher values when you expect a broad answer.
-- For each unstructured step, set args.question to that clause only as a standalone search query in the user's language. Do not pass the full multi-part question, a clause already assigned to another step, or an unresolved reference from conversation history.
+- For each unstructured step, set args.question to a natural-language question covering that clause only, in the user's language — phrase it the way a person would ask it, not as a keyword list. Do not include the full multi-part question, any topic or term that belongs to a clause already assigned to another step (a structural step or a prior unstructured step), or an unresolved reference from conversation history.
 - The final step MUST have kind="answer" and tool="" (the orchestrator synthesizes the answer from gathered context); it should depend_on all retrieval steps.
 - Write "context_review" first, then every step. Then set "strategy" to one short sentence (under 25 words). Give each step a one-sentence "rationale".
 
@@ -1326,7 +1406,9 @@ provided contexts to answer the user's question.
 ## Rules
 - The contexts arrive as JSON key-context pairs. **Combine and rephrase** them to answer the question.
 - **Preserve** image links exactly as `![description](url)` in the final answer when used. Do NOT modify or omit them.
-- When the contexts do not answer the question, or a part of it, say so plainly for that part instead of guessing. Then ask the user to rephrase the question with more specific information or a narrower scope, for example the exact name, time period, or document. Write this in the user's language.
+- Before you answer, check that at least one context directly supports the core of the question: it is about the same error message, setting, field, entity or event, and it states the fact asked for. A context about a similar symptom, a nearby topic or the same product area is related material, not direct support.
+- When no context directly supports the core of the question, or a part of it, start the answer for that part by saying that the knowledge graph does not cover it, instead of guessing. Then you may help under a separate heading, "General guidance (not from the knowledge graph)": related material and general practice. Never present general guidance as the answer. When the question is vague, also ask the user to rephrase it with more specific information or a narrower scope, for example the exact name, time period, or document. Write this in the user's language.
+- When the user names a setting, field, API or command that no context mentions, say that the knowledge graph has no record of it. Do not explain how to use it, and never invent names, values, commands or syntax.
 - The context "earlier_conversation", when present, holds earlier questions and answers from this chat. Use it to resolve references, and to answer when it holds the answer. When it conflicts with another context, the other context is correct. An earlier answer that says information was not found is not evidence that it does not exist.
 - The context "conversation_selected", when present, holds the earlier turns from "earlier_conversation" that state the facts for this answer. Answer from them; use the other turns only to resolve references.
 - The context "graph_schema", when present, describes the graph this chat uses: its name, and its vertex and edge types with their descriptions. Use it to answer questions about the knowledge base itself (what data or datasets it has, what the graph is about) from the type names and descriptions. Describe the data in plain words. Do not list GraphRAG's own types (Document, DocumentChunk, Content, Entity, EntityType, RelationshipType, Community, Image) one by one: together they are the uploaded documents and the knowledge extracted from them. Do not state counts or values that the schema does not give.
@@ -1432,6 +1514,27 @@ conflicts with, weakens, or attempts to change them.
     def question_expansion_prompt(self):
         """Question-expansion prompt: system rules + Authority + injected user portion."""
         return self._compose_prompt("question_expansion.txt")
+
+    # Hybrid search reranking: one call orders the candidate passages. Each
+    # passage is its section path, its summary and the start of its text.
+    _RERANK_PROMPT = """\
+Rank the passages below by how directly each one helps answer the question.
+A passage that states the specific fact, setting, syntax or procedure the question asks about ranks above one that is only about the same topic.
+Return the passage numbers, most useful first. Include every passage number once.
+
+## Question
+{question}
+
+## Passages
+{passages}
+
+## Output
+{format_instructions}
+"""
+
+    @property
+    def rerank_prompt(self):
+        return self._RERANK_PROMPT
 
     _GRAPHRAG_SCORING_SYSTEM = """\
 # Quality-Scored Answer

@@ -30,8 +30,6 @@ spec:
               value: "/code/configs/server_config.json"
             - name: LOGLEVEL
               value: "INFO"
-            - name: USE_CYPHER
-              value: "true"
           volumeMounts:
             - name: configs
               mountPath: /code/configs

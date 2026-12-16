@@ -25,6 +25,9 @@
   - [Upgrade an Existing Graph](#upgrade-an-existing-graph)
 - [Chat Engines and Agents](#chat-engines-and-agents)
   - [Agentic](#agentic)
+  - [Agent memory](#agent-memory)
+  - [Agent API](#agent-api)
+  - [GSQL queries as agent tools](#gsql-queries-as-agent-tools)
   - [Classic](#classic)
 - [Document Ingestion for Knowledge Graph](#document-ingestion-for-knowledge-graph)
   - [Ingest Documents from the UI](#ingest-documents-from-the-ui)
@@ -68,6 +71,7 @@
 ---
 
 ## Releases
+* **12/15/2026**: GraphRAG v2.1.0 released. Agentic answers run on a Deep Agent that remembers conversations and user preferences, graph admins can register GSQL queries as agent tools, GSQL can be chosen as the query language, and added per-graph keyword search, the Docling document parser, a Stored Files tab that ingests selected documents, and encryption of agent memory and chat history. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.1.0) for details.
 * **10/21/2026**: GraphRAG v2.0.4 released. Agentic answers reuse what the conversation and the graph schema already hold and plan from the graph's schema, Trace Logs show the structured queries that ran and the error of a failed answer, external MCP servers load again, and fixed planning and structured-query issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.4) for details.
 * **10/12/2026**: GraphRAG v2.0.3 released. Improved agentic answers to multi-part and follow-up questions, kept answers within the chat model's input limit, added deleting chat conversations individually, in groups, or all at once, made the Migration Assistant check a graph's schema before repairing it, and fixed document retrieval, ingestion, and contextual search issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.3) for details.
 * **8/28/2026**: GraphRAG v2.0.2 released. Added Migration Assistant data-integrity checks with targeted re-embedding of missing embeddings and re-summarization of incomplete community summaries, made agentic chat work with current and future tool-calling models automatically, and fixed rebuild, PDF extraction, and chat issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.2) for details.
@@ -373,8 +377,11 @@ Upgrading GraphRAG does not change graphs that already exist: their installed qu
 
 - **Schema compatibility** — whether the graph's schema supports the current release. Graphs created with GraphRAG 1.4 or later are compatible.
 - **Queries** — installed queries that are outdated or missing. **Repair** reinstalls them in place, without rebuilding the knowledge graph.
+- **Edge connections** — connections the schema lacks between documents, entities, domain vertex types and communities. **Repair** adds them before it repairs the queries, and installs again the queries that the schema change removes. Search on the graph is unavailable until this finishes.
 - **Prompt overrides** — saved custom prompts in a format the current release no longer uses.
 - **Data health** — vertices missing embeddings and communities missing summaries, each with its own regenerate action.
+- **Document versions** — whether the graph records a checksum of each document's source file and which documents a newer one replaces. **Set up** adds this to the graph; [Stored Files](#stored-files) needs it to compare files with the graph and to replace older versions.
+- **Chunk section paths and summaries** — whether chunks store their section path and summary in their own fields. **Store separately** updates a graph created before 2.1.0: it changes the graph schema, installs the graph's queries again (search on the graph is unavailable until this finishes) and moves each chunk's section path out of its text. **Generate summaries** creates summaries for chunks without one, with one model request per chunk.
 
 A graph created with a version earlier than 1.4 can't be repaired in place; the Migration Assistant reports this and does not offer **Repair**. Create a new graph and ingest its documents again.
 
@@ -390,16 +397,224 @@ GraphRAG offers two chat engines, chosen from the chat menu (or set as a per-gra
 
 ### Agentic
 
-The agent decides its **own** retrieval instead of following a fixed pipeline: it picks which methods to use (structural graph queries, vector search, community search), can call external [MCP tools](#mcp-servers-agentic-tools), answers greetings and questions about itself directly, reuses what the conversation already answers and retrieves only what is missing, and cites the chunks and queries it used. It comes in two styles:
+The Agentic engine runs one of two agents, chosen with **Agent** in *General Settings* on the *GraphRAG Configuration* page, or with `agent_engine` in the [GraphRAG configuration](#graphrag-configuration):
+
+| `agent_engine` | Agent |
+|---|---|
+| `"default"` (or not set) | The default agent: the Deep Agent |
+| `"deepagent"` | The Deep Agent |
+| `"legacy"` | The Planned / Reactive agent |
+
+#### Deep Agent (default)
+
+The Deep Agent decides everything itself: whether the question needs tools (greetings are answered directly), which tools to use and in what order, and when it has enough to answer. For questions with several parts it keeps a to-do list, and it can hand focused research to two helper agents, one for structured graph data and one for the ingested documents. Each answer cites the passages and queries it used, and the admin **Trace** shows every tool call, the to-do list and the token usage.
+
+The agent works with these tools, always as the signed-in TigerGraph user:
+
+- **GraphRAG search** — the graph schema, questions answered by a generated graph query, hybrid, similarity, contextual and community search, and keyword search when it is on for the graph.
+- **TigerGraph lookups (read-only)** — vertex and edge counts, vertex and edge lookups, the installed queries of the graph, and read-only openCypher or GSQL, depending on `use_cypher`.
+- **MCP tools** — the [MCP servers](#mcp-servers-agentic-tools) configured for the graph.
+
+The agent cannot change data, ingest documents or install queries. TigerGraph permissions of the signed-in user still apply to every tool. With the Deep Agent, the Planned / Reactive style picker has no effect.
+
+#### Legacy engine (Planned / Reactive)
+
+With `agent_engine: "legacy"`, the Agentic engine runs the Planned / Reactive agent. The agent decides its **own** retrieval instead of following a fixed pipeline: it picks which methods to use (structural graph queries, vector search, keyword search, community search), can call external [MCP tools](#mcp-servers-agentic-tools), answers greetings and questions about itself directly, reuses what the conversation already answers and retrieves only what is missing, and cites the chunks and queries it used. It comes in two styles:
 
 - **Planned** *(default)* — analyzes the question against the graph's schema up front, answers directly when the conversation or the schema already holds the answer (for example "what data do we have?"), and otherwise lays out the whole retrieval plan (which methods, how many, in what order) as a small DAG, executes it, then synthesizes one grounded answer. Predictable and efficient; a strong fit for most questions, including multi-part ones.
 - **Reactive** — reasons and acts one step at a time, deciding each next retrieval from what the previous step returned, and keeps going until it can answer completely and accurately. More adaptive to what it finds, at the cost of more steps (and tokens) on complex questions.
 
 Both styles send trivial/conversational messages straight to a direct answer, and record their retrieval in the admin **Trace** — the plan/steps and reasoning, the structured queries that ran, which chunks were retrieved, which the agent selected for the answer, and the error when an answer fails.
 
-**Selecting an engine.** In the chat UI, use the engine/style picker (Classic, or Agentic → Planned / Reactive). To set a per-graph default, configure `agent_style` (`auto` follows the configured default; `planned` or `reactive` force a style) — see [GraphRAG configuration](#graphrag-configuration). Depth is bounded by `agent_max_iterations` (Reactive) and `agent_max_replans` / `agent_max_total_steps` (Planned).
+**Selecting a style.** In the chat UI, use the engine/style picker (Classic, or Agentic → Planned / Reactive). To set a per-graph default, configure `agent_style` (`auto` follows the configured default; `planned` or `reactive` force a style) — see [GraphRAG configuration](#graphrag-configuration). Depth is bounded by `agent_max_iterations` (Reactive) and `agent_max_replans` / `agent_max_total_steps` (Planned).
 
 **Customizing agent behavior.** Each agentic style's retrieval strategy — and how messages are routed to a direct answer versus retrieval — is editable on the *Customize Prompts* page; see [§5 Prompts](#5-prompts--last-resort-biggest-leverage-when-the-rest-is-right).
+
+### Agent memory
+
+The Deep Agent keeps two kinds of memory, both stored on your own server:
+
+- **Conversation memory** — each chat conversation continues where it left off, including after a restart. Long conversations are condensed automatically.
+- **Long-term memory** — lasting preferences a user states (for example "answer in Japanese") are kept per user and graph and apply to all of that user's later conversations.
+
+Memory is private to each TigerGraph user and needs a username and password login. API calls with a token keep no memory. `POST /{graph}/query` and `/{graph}/query_with_history` stay stateless: they use only the history sent with the request.
+
+Memory is kept per graph. Each graph has its own SQLite file, `configs/graph_data/<graph>/agent_memory.sqlite`. The `configs` folder is already mounted, so memory survives container recreation, and a backup of `configs` includes users' conversations. Use one GraphRAG replica per `configs` folder.
+
+### Memory encryption
+
+The agent memory (conversations and long-term memories) and the chat history that GraphRAG stores on disk are always encrypted. Existing memory is encrypted in the background after an upgrade. Documents, their chunks and the keyword search index are not covered: they are stored in TigerGraph and in `configs/graph_docs/` and `configs/graph_data/`, so protect them with TigerGraph's encryption at rest and disk encryption.
+
+There are three kinds of key:
+
+- **Data key** — encrypts the stored memory. Each graph and the chat history has its own data key.
+- **Global key** — protects the data keys of the chat history and of every graph that has no graph key.
+- **Graph key** — protects the data key of one graph instead of the global key. Optional.
+
+All keys are kept in `configs/graph_configs/`, apart from the data in `configs/graph_data/`:
+
+- `master.key` — the global key. GraphRAG creates it on first start.
+- `<graph>/master.key` — the graph key of a graph that has one.
+- `<graph>/data_key.json`, `chat_history.data_key.json` — the data keys, encrypted with the global key or the graph key.
+
+Back up `configs/graph_configs/` and keep the backup apart from the data. Without the keys, the stored memory cannot be read.
+
+**Mounted global key.** To keep the global key in a secret manager instead, mount it as a file and set `GRAPHRAG_ENCRYPTION_KEY_FILE` to its path. The file holds one 256-bit key in base64, or several, one per line with the current key first, or a key file downloaded from GraphRAG. GraphRAG only reads a mounted global key. In Kubernetes, mount the secret as a folder, not with `subPath`, so a changed secret reaches the container.
+
+**Managing the keys.** The **Memory Encryption** page under Setup → Server Configuration (superuser or globaldesigner; downloading a key needs superuser), for all graphs or for one graph:
+
+- **Rotate global key** / **Rotate graph key** — a GraphRAG-managed global key or graph key gets a new version, generated or your own. For a mounted global key, put the new key into the secret first, then click **Rotate global key**. If GraphRAG restarted after the secret changed, it asks for the previous global key once, and does not store it.
+- **Rotate data keys** — encrypts the stored memory again with new data keys, in the background: for all graphs and the chat history, or for one of them with the rotate icon on its row.
+- **Protected by: Global key / Graph key** (graph scope) — selects which key protects the data key of the graph. A new graph key is generated or your own; going back to the global key deletes the graph key.
+- **Upload global key** / **Upload graph key** — shown when data is locked. If a global key or graph key is missing or does not match, for example after an upgrade without `configs/graph_configs/`, the data it protects is locked: Agent mode reports that the memory is locked, and nothing is read or written until the right key is uploaded. A wrong key is rejected.
+- **Delete** (on a graph) — deletes the stored conversations and memories of the graph for all users, after the admin types the graph name. The graph and its documents do not change. Graphs that no longer exist in TigerGraph are listed apart under **Removed graphs**, where **Delete all** deletes their memory and keys together.
+- **Reset** — deletes chat messages whose keys are lost, and starts the chat history again with a new data key.
+
+The chat history is encrypted with every chat engine. Agent memory exists only on graphs that run Agent mode on the Deep Agent, so the graph key, the data key rotation and the Upload key of a graph are available only for those graphs. Memory left from an earlier use of the Deep Agent stays encrypted and can be deleted.
+
+Every key action, also a refused one, is written to the audit log (`log.AUDIT-GRAPHRAG`) with the user, without the key.
+
+Encryption of the chat history needs the chat-history service of this release.
+
+### Agent API
+
+The Deep Agent has its own REST API. All routes authenticate like the other graph routes and act on the caller's own conversations and memories. They are served on port 8000 and, through the bundled nginx, on port 80.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/{graph}/agent/chat` | Ask a question. Body: `query`, optional `conversation_id` (omit to start a conversation), optional `include_fields` (`["query_sources"]` adds the trace). Returns the answer and the `conversation_id`. |
+| GET | `/{graph}/agent/tools` | The tools available on the graph |
+| GET | `/{graph}/agent/threads` | The caller's conversations |
+| GET / DELETE | `/{graph}/agent/threads/{conversation_id}` | Read or delete one conversation |
+| GET | `/{graph}/agent/memories` | The caller's long-term memory files |
+| GET / PUT / DELETE | `/{graph}/agent/memories/{path}` | Read, write (`{"content": ...}`) or delete one memory file, for example `AGENTS.md` |
+
+The chat and query endpoints also use the Deep Agent when the Agentic engine is selected.
+
+```bash
+curl -s -u USER:PASS -X POST http://<host>/MyGraph/agent/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "How many publications are in the graph?"}'
+
+# follow-up in the same conversation
+curl -s -u USER:PASS -X POST http://<host>/MyGraph/agent/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "Which of them were issued by the FSA?", "conversation_id": "<id from the first answer>"}'
+```
+
+#### Calling the agent from another agent
+
+Another agent can use GraphRAG as a tool. Give it a tool definition and the instructions below.
+
+```json
+{
+  "name": "ask_graphrag",
+  "description": "Ask the TigerGraph GraphRAG agent a question about the knowledge graph and its documents. Returns a cited answer. Pass conversation_id from a previous answer to ask a follow-up.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": {"type": "string", "description": "Self-contained question in natural language."},
+      "conversation_id": {"type": "string", "description": "Id from a previous answer, to continue that conversation."}
+    },
+    "required": ["query"]
+  }
+}
+```
+
+### GSQL queries as agent tools
+
+A GSQL query on the graph can become a tool that the agents call by name, for questions a fixed query answers better than a generated one. This takes two steps: a query gets a tool description, and a graph admin registers it as a tool. A query is never a tool only because of its description.
+
+**Step 1: the tool description.** Write it in TigerGraph, or on the **Describe** tab of **Query Tools** on the Knowledge Graph Setup page. The query description holds a block in this format; text outside the block is kept:
+
+```text
+[GRAPHRAG_TOOL]
+Returns: the number of orders placed in each month
+Use for: questions about order volume over time
+Do not use for: revenue or refund amounts
+Output: month (YYYY-MM), orders (count)
+[/GRAPHRAG_TOOL]
+```
+
+| Line | Required | What to write |
+|---|---|---|
+| `Returns:` | yes | The fact the query answers, not how it is written. |
+| `Use for:` | yes | The questions the agent should use it for. |
+| `Do not use for:` | no | Questions it must not be used for. |
+| `Output:` | no | The output fields and their units or formats. |
+
+A value can continue on the next lines. Describe each parameter in TigerGraph's parameter description: its meaning, its format and an example value, such as `First day of the period, YYYY-MM-DD, such as 2024-01-31`. A parameter without a default needs a description. In GSQL:
+
+```gsql
+UPDATE DESCRIPTION OF QUERY orders_per_month "[GRAPHRAG_TOOL]\nReturns: ...\nUse for: ...\n[/GRAPHRAG_TOOL]"
+UPDATE DESCRIPTION OF QUERY_PARAM orders_per_month.since "First day of the period, YYYY-MM-DD, such as 2024-01-31"
+```
+
+The Describe tab writes the same description, and **Remove tool description** removes only the block. The Describe tab can also create a new query from its GSQL, with its description. With **Install the query** selected, the query is also installed in the background, which could take a few minutes; a query that is not installed can be installed later with **Install**. An installed query runs faster. A query that is not installed runs in interpreted mode. A query name can have at most 48 characters. The queries that GraphRAG installs itself are not listed and cannot become tools.
+
+**Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the graph's queries, installed or not, once and lists those with a valid block, marks the ones that are not installed, and the others with the reason they were skipped. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
+
+A tool's result is cut to its first 30,000 characters of JSON, and the agent is told so. A registered tool stays as it was saved until an admin registers it again. Discover marks a registered tool whose description or parameters changed in TigerGraph, and one whose query no longer exists. A tool whose query was dropped returns an error that says so when it runs. A tool runs its query installed when the query is installed, and in interpreted mode otherwise.
+
+**Roles.** Discover, Register, Unregister and the Describe tab need a superuser, a globaldesigner, or a user with the admin role on the graph. Any user can list the registered tools. A tool runs with the signed-in user's connection, so TigerGraph permissions apply to every call.
+
+**Settings.** Registered tools are their own opt-in: they are available to the Deep Agent, the Planned and Reactive agents and `/{graph}/agent/tools` whenever an admin registered them. `allow_installed_queries` controls only the Deep Agent's generic installed-query tool.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/ui/{graph}/query_descriptions` | The names of the graph's queries, installed or not. Admin. |
+| GET | `/ui/{graph}/query_descriptions/{query}` | A query's install state, tool block, other description text and parameters. Admin. |
+| POST | `/ui/{graph}/query_descriptions` | Write the tool block and parameter descriptions; with `gsql`, create a new query first (refused for a query that already exists), and with `install` also install it in the background. Admin. |
+| GET | `/ui/{graph}/query_descriptions/{query}/install` | A query's install state: `done` (installed), `installing`, `failed`, `not_installed` or `missing`. Admin. |
+| POST | `/ui/{graph}/query_descriptions/{query}/install` | Install a query that is not installed, in the background. Admin. |
+| POST | `/ui/{graph}/query_descriptions/remove` | Remove only the tool block. Admin. |
+| POST | `/ui/{graph}/query_tools/discover` | List the graph's queries with a valid block, with their install state, and the skipped ones. Admin. |
+| GET | `/ui/{graph}/query_tools` | The registered tools. |
+| POST | `/ui/{graph}/query_tools/register` | Register the queries in `names`. Admin. |
+| POST | `/ui/{graph}/query_tools/unregister` | Unregister the queries in `names`. Admin. |
+
+The older `register_docs`, `list_registered_queries`, `upsert_docs`, `delete_docs`, `upsert_from_gsql`, `delete_from_gsql` and `retrieve_docs` endpoints are deprecated and will be removed in a later release.
+
+```markdown
+## TigerGraph GraphRAG agent
+
+You can ask a GraphRAG agent questions about the TigerGraph knowledge graph "<GRAPH>".
+It searches the graph and the documents ingested into it, and answers with citations.
+Use it for any question about that data. Don't answer such questions from your own knowledge.
+
+Endpoint: POST http://<host>/<GRAPH>/agent/chat
+Auth: HTTP Basic with a TigerGraph user. Answers respect that user's TigerGraph permissions.
+Body (JSON):
+  query            (string, required)   the question, in natural language, any language
+  conversation_id  (string, optional)   omit for a new conversation; send the id from the previous
+                                        response to ask a follow-up ("what about them?")
+  include_fields   (list, optional)     ["query_sources"] to also get the trace (tool calls,
+                                        cited passage ids, token usage)
+Response (JSON):
+  conversation_id            reuse it for follow-ups on the same topic
+  natural_language_response  the answer (Markdown)
+  answered_question          false = the knowledge graph did not have the information
+  response_type              "deep_agent"
+  query_sources              only when requested
+
+Rules:
+- Ask one self-contained question per call. For follow-ups, pass the same conversation_id;
+  start a new conversation (omit the id) when the topic changes.
+- If answered_question is false, don't invent an answer: report that the knowledge graph doesn't
+  contain it, or rephrase the question more specifically and ask once more.
+- A call can take 10-120 seconds; use a timeout of at least 180 s.
+- Errors: 401 = bad credentials, 503 = database or vector store unavailable (retry later),
+  422 = malformed body. Agent failures return 200 with answered_question=false and a generic message.
+- The GraphRAG agent remembers stated preferences (e.g. "answer in Japanese") for this user across
+  conversations. Don't send such instructions unless you mean them to persist.
+```
+
+Keep in mind:
+
+- With a token login, `conversation_id` comes back `null` and every call stands alone. Use a username and password for follow-ups.
+- Long-term memory belongs to the TigerGraph user. Agents that share one user also share its stored preferences; give each calling agent its own user if that matters.
+- The API uses plain HTTP. Put TLS in front of it before exposing it outside a trusted network, because requests carry the user's credentials.
+
 
 ### Classic
 
@@ -419,51 +634,57 @@ Documents can be ingested into the knowledge graph either through the UI Admin p
 
 ### Ingest Documents from the UI
 
-You can upload local files, download files from cloud storage, or use **Amazon Bedrock Data Automation (BDA)** as an external pre-processor for document ingestion.
+Open **Knowledge Graph Admin → Ingest Document**. Only an admin can manage the documents of a graph: a superuser or globaldesigner for all graphs, and a user with the admin role on a graph for that graph. The graph list shows only the graphs you can manage.
 
-#### Local File Upload
+Files are added to a graph in three ways, and are then ingested from **Stored Files**:
 
-Local file ingestion follows a two-step process:
+- **Upload** — upload local files, or a folder with its subfolders.
+- **Download from Cloud** — download files from S3, GCS or Azure with the provider's credentials. Each file keeps its path below the prefix, so `eval/2023/q1.pdf` with the prefix `eval/` is stored as `2023/q1.pdf`.
+- **Amazon BDA** — use **Amazon Bedrock Data Automation** as the document pre-processor. BDA reads documents from one S3 bucket and writes the converted output to another, and that output is ingested in one step.
 
-1. **Upload local files to the server**  
-   Files are first uploaded to the GraphRAG server for pre-processing.  
-   - Multimodal files (e.g., PDFs) are converted into text along with extracted images.  
-   - Each image receives a generated description and a reference inside the converted text file.  
-   - Uploaded files may be manually deleted before ingestion if they are no longer needed.
-
-2. **Ingest files into your knowledge graph**  
-   The pre-processed documents are loaded into the graph database as vertices using a dedicated ingestion job.
+Uploaded and downloaded files are pre-processed when they are added: multimodal files such as PDFs are converted to text with extracted images, and each image gets a generated description and a reference in the text. The Upload and Download from Cloud tabs list their files, which can be deleted there. Each file becomes a document named after its file name, including the extension, so `notes.md` and `notes.pdf` are two documents. An upload is refused when another stored file has the same name apart from letter case, such as `Report.pdf` next to `report.pdf`, or a downloaded file with the same name; rename it or delete the other file first.
 
 ![Upload Files](./docs/img/LocalFileUpload.png)
 
-#### Download from Cloud
-
-Cloud ingestion works similarly to local uploads and also follows a two-step process:
-
-1. **Download files from cloud storage**  
-   Instead of selecting local files, you can connect to a cloud provider (S3, GCS, Azure) using the appropriate credentials.  
-   - Files are downloaded to the GraphRAG server for pre-processing.  
-   - Multimodal files (e.g., PDFs) are converted to text with extracted images, each with descriptive references.  
-   - Downloaded files can be manually deleted before ingestion if no longer needed.
-
-2. **Ingest files into your knowledge graph**  
-   After pre-processing, the documents are loaded into the graph database as vertices via a dedicated ingestion job.
-
 ![Download from Cloud](./docs/img/DownloadFromCloud.png)
 
-#### Use Amazon BDA
-
-You may choose **Amazon Bedrock Data Automation (BDA)** as the external document pre-processor instead of the built-in GraphRAG processor.  
-- Amazon BDA processes multimodal documents stored in an S3 bucket.  
-- It writes the converted outputs to a separate S3 bucket.  
-- These processed documents can then be ingested directly into your knowledge graph.  
-- This method is a **single-step ingestion workflow** since pre-processing is completed by BDA.
-
 ![Use Amazon BDA](./docs/img/UseAmazonBDA.png)
+
+#### Stored Files
+
+On the **Upload** tab, **Add Files or Folders** adds files or a whole folder to the selection, and each choice adds to the files already selected. Files and folders can also be dropped together onto the tab. A folder keeps its subfolders in the stored file names. Hidden files and folders (such as `.DS_Store`) and Office lock files (`~$…`) are skipped.
+
+**Stored Files** lists the uploaded and downloaded files of the graph, with their size, the time they were added, and their state:
+
+| State | Meaning |
+|---|---|
+| Not ingested | The graph has no document for the file. |
+| Ingested | The graph has the document from this exact file. |
+| Changed | The file differs from the one the graph's document came from, for example because it was edited on disk. |
+| Not verified | The graph has the document, but without a checksum to compare, for example because it was ingested with an earlier release. |
+| Older version | The graph has the document under the name an earlier release gave it, without the extension. |
+| Conflict | Another stored file has the same path, apart from letter case, for example the same file in two sources. |
+
+Select files one by one or by state, then:
+
+- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph and is marked as outdated. Ingested and Conflict files are not loaded.
+- **Delete selected** deletes the stored files. The documents in the graph do not change.
+
+To resolve a conflict, click **Rename** under a file in conflict and enter a new name; the extension stays the same. The file then gets its own state. Deleting one of the files also resolves the conflict.
+
+Ingest loads the document content only. Rebuild the knowledge graph to process the new and changed documents.
+
+Stored files are kept on the server in `configs/graph_docs/uploads/<graph>/` and `configs/graph_docs/downloads/<graph>/`, so they stay when the containers are recreated. To add files without the UI, put them in another folder under `configs/graph_docs/` with one subfolder per graph, such as `configs/graph_docs/server/<graph>/`. Stored Files lists them with the folder name as their source, together with the files in its subfolders. A file's document id is its path below the graph's folder, with the folders joined by `__`: `corpus/2023/q1.pdf` gets the id `corpus__2023__q1.pdf`, and a file at the top of the folder has its file name as id.
+
+#### Time and model use of ingest and rebuild
+
+Adding files, an ingest from Stored Files, a rebuild and the Migration Assistant's **Generate summaries** each report how long they took, how many model calls they made, the tokens they used and the cost. The result message shows them, and the log has one summary line per run, which starts with the kind of run (`Ingest Usage:`, `Conversion Usage:`, `Rebuild Usage:`, `Chunk Summaries Usage:`) and gives the totals by kind of call (entity extraction, image descriptions, chunk and community summaries, embeddings). `grep 'Usage:'` finds all of them. The cost uses `input_cost_per_1m` and `output_cost_per_1m` of the service when they are set. The last run of each kind is kept in `configs/graph_data/<graph>/run_usage.json`, and `GET /ui/{graph}/run_usage` returns it to an admin of the graph.
 
 ### Ingest Documents via API
 
 For examples of how to ingest documents through the backend API, refer to the **[GraphRAG Demo Notebook](./docs/notebooks/GraphRAGDemo.ipynb)**.
+
+`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
 
 
 [Go back to top](#top)
@@ -543,11 +764,24 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `num_hops` | int | `2` | Number of graph hops to traverse from seed nodes during hybrid search. More hops expand the result set with related context. |
 | `num_seen_min` | int | `2` | Minimum occurrence count for a node to be included during hybrid search traversal. Higher values filter out loosely connected nodes, reducing context size. |
 | `max_results` | int | `2 × top_k` | Caps the number of result chunks hybrid and community search return, ranked by relevance to the question, instead of every chunk the expansion (or community membership) reaches. When unset it is twice `top_k`, which is also the minimum; set higher to return more context. Lowering it reduces the context sent to the LLM. |
+| `keyword_search` | bool | `false` | If true, hybrid search also returns the chunks whose section path and text hold most of the question's distinctive words (BM25 keyword search), such as names, codes, numbers and table labels that vector search can miss, and the agentic engines can run a keyword search. Turn it on per graph with the **Keyword Search** card on the Knowledge Graph Setup page, which also builds the graph's keyword index. The index is saved in `configs/graph_data/<graph>/` and reused after a restart. Documents ingested later are added to the index within a minute. Keyword search works in any language, matches other forms of a word, searches a misspelled word as the closest word in the documents, finds the long form of an abbreviation that a document defines, such as "Return on Equity (ROE)", and finds a name by its initials written in capitals, such as "MLK" for "Martin Luther King". |
+| `keyword_language` | string | (detected) | The language whose word forms keyword search matches in Latin-script text, for example "plans" and "plan". By default it is the language most of the graph's Latin-script text is written in, found when the index is built (English when there is too little Latin-script text). Text in other scripts uses the language of its script (Russian for Cyrillic, Arabic, Greek, Hindi and others). Set it per graph only to use another Snowball language name, such as `french`, or `none` to match exact word forms only. |
+| `rerank` | bool | same as `keyword_search` | If true, hybrid search gathers about three times as many candidate passages, including keyword matches when keyword search is on, and the chat model orders them by how directly each answers the question. The usual number of results is kept. Adds one model call per hybrid search. |
 | `community_level` | int | `2` | Community hierarchy level for community search. Higher levels retrieve broader, higher-order community summaries. |
-| `agent_style` | string | `"planned"` | Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |
+| `use_cypher` | bool | `true` | Language of the graph queries that GraphRAG writes to answer questions: openCypher when `true`, read-only GSQL when `false`. Set it with **Query Language** in *General Settings* on the GraphRAG Configuration page, for all graphs or for one graph. When it is not set, the deprecated `USE_CYPHER` environment variable of the graphrag service is used. GSQL will be the default in a future release. |
+| `agent_engine` | string | `"default"` | Agent that the Agentic engine runs: `"default"` (the default agent, the Deep Agent), `"deepagent"` (the Deep Agent) or `"legacy"` (the Planned / Reactive agent). See [Agentic](#agentic). |
+| `deep_agent` | object | `{}` | Deep Agent settings (see sub-parameters below). |
+| ↳ `memory_backend` | string | `"sqlite"` | Where agent memory is stored: `sqlite` (the graph's config folder) or `memory` (kept until restart). See [Agent memory](#agent-memory). |
+| ↳ `long_term_memory` | bool | `true` | Keep each user's lasting preferences across conversations. |
+| ↳ `subagents` | bool | `true` | Let the agent hand focused research to its helper agents. |
+| ↳ `recursion_limit` | int | `80` | Most steps the agent may take for one question. |
+| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's installed queries with its generic installed-query tool. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
+| ↳ `installed_query_allowlist` | list | `["*"]` | Name patterns of the installed queries the agent may run. |
+| ↳ `max_tool_output_chars` | int | `60000` | Most characters of one tool result the agent reads. |
+| `agent_style` | string | `"planned"` | Planned / Reactive agent only. Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |
 | `agent_max_iterations` | int | `30` | Reactive agent only: maximum reason-act-observe steps before it must answer. |
 | `agent_max_replans` | int | `3` | Planned agent only: how many times the planner may extend its plan when the gathered context is insufficient. |
-| `cypher_max_attempts` | int | `10` | How many times a structured graph query may be generated for one question before GraphRAG gives up on it. |
+| `cypher_max_attempts` | int | `5` | How many times generated graph queries (openCypher, or GSQL when `use_cypher` is `false`) may run for one question. Twice as many may be generated and checked: a query that fails the check does not run. A query that times out runs once more with three times the time limit. |
 | `planner_max_output_tokens` | int | `4000` | Planned agent only: the most output tokens the planner may use for one plan. Reasoning models use at least `16000`. |
 | `agent_max_total_steps` | int | `20` | Planned agent only: hard cap on executed retrieval steps across all replans. |
 | `chunk_only` | bool | `true` | If true, hybrid search only retrieves document chunks, excluding entity data. |
@@ -557,6 +791,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `entity_extraction_switch` | bool | same as `doc_process_switch` | Enable/disable entity extraction during knowledge graph build. |
 | `community_detection_switch` | bool | same as `entity_extraction_switch` | Enable/disable community detection during knowledge graph build. |
 | `extract_images` | bool | `true` | Run the multimodal LLM on images extracted from documents to generate alt-text. Set to `false` to skip the image-description pass entirely — much faster, at the cost of losing image content from retrieval. Configurable per graph. |
+| `document_parser` | string | `"default"` | The parser for PDF, Word, Excel (`.xlsx`), HTML, CSV and XML files: `"default"` or `"docling"`. See *Document parser* in the ingestion tuning tips. Also in *Ingestion Settings* on the *GraphRAG Configuration* page. Configurable per graph. |
 | `min_image_dim_px` | int | `100` | Smallest side (in px) an image must have to be sent to the multimodal LLM. Smaller images are tagged "decorative image" without an LLM call. Configurable per graph. |
 | `load_batch_size` | int | `500` | Batch size for document loading. |
 | `upsert_delay` | int | `0` | Delay in seconds between loading batches. |
@@ -698,7 +933,7 @@ In the `llm_config` section of `configs/server_config.json` file, copy JSON conf
 | `base_url` | string | No | — | Custom API endpoint URL. |
 | `token_limit` | int | No | inherited from top-level | Hard cap on token count for a prompt carrying retrieved context, prompt included. Context beyond it is truncated. `0` or omitted uses the model's own input limit when known, otherwise no cap. |
 
-> **Gemini 3 models:** the agentic engine plans with temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models. Answers and knowledge graph building use the configured temperature.
+> **Gemini models:** Gemini 3.5 Flash-Lite, Gemini 3.6 and later, and Gemini 4 models ignore `temperature`, so GraphRAG does not send it to them. Other Gemini 3 models use temperature `1.0` when `model_kwargs` sets a lower one, as Google recommends for these models.
 
 **`embedding_service` parameters:**
 
@@ -1084,14 +1319,26 @@ Each tweak should be made **alone** — moving `top_k` and `num_hops` together m
 
 ### 5. Prompts — last resort, biggest leverage when the rest is right
 
-Customize prompts via the UI: *Settings → Customize Prompts*. Customization is **additive** — you edit an instructions-and-examples layer that is appended to fixed, non-editable rules, so a customization extends behavior without dropping the rules that keep the prompt working. The customizable prompt groups (UI labels and underlying ids):
+Customize prompts via the UI: *Settings → Customize Prompts*. Customization is **additive** — you edit an instructions-and-examples layer that is appended to fixed, non-editable rules, so a customization extends behavior without dropping the rules that keep the prompt working.
 
-- **Entity Relationships** (`entity_relationship`) — combined entity- and relationship-extraction prompt; controls what becomes a vertex / edge. Tune for noise suppression, domain specificity, and verb-form edge names (e.g. `PUBLISHES`, `OWNS`, `MANAGES` instead of nominal phrases). See §3.
-- **Schema Instructions** (`query_generation`) — instructions used when generating GSQL / Cypher and when filtering the schema for a structured query. Tune if your domain has unusual type names that aren't matching user phrasing, or if generated queries miss obvious joins.
+The page groups the prompts by where they are used, and shows only the prompts that the current **Answer Engine** and **Agent** settings use. **Show all prompts** shows the others too, marked *Not used with the current settings*; a conversation can still use them when the chat menu selects another engine.
+
+*Ingestion*
+
+- **Schema Extraction** (`schema_extraction`) — how a domain schema is proposed from sample documents in the *Initialize Knowledge Graph* dialog.
+- **Entity Relationships** (`entity_relationship`) — combined entity- and relationship-extraction prompt; controls what becomes a vertex / edge. Tune for noise suppression, domain specificity, and verb-form edge names.
 - **Community Summarization** (`community_summarization`) — how community summaries are produced during knowledge-graph build. Tune for length / tone and to bias summaries toward domain-specific framing.
-- **Chatbot Responses** (`chatbot_response`) — the final answer template. Keep it short; the LLM responds best to clear constraints (*"answer in ≤3 sentences, cite the doc id"*).
-- **Agentic Planner** (`agentic_planner`) and **React Agent** (`agentic_agent`) — the retrieval strategy for each agentic engine: which methods to use, when, and in what order. The role and act model stay fixed.
-- **Agent Routing** (`agentic_triage`) — the policy that decides whether a message is answered directly (greetings, questions about the assistant) or sent to the agent to retrieve / use a tool.
+
+*Answers*
+
+- **Query Guidance** (`query_guidance`) — domain hints and example mappings for the graph queries GraphRAG writes. Tune if your domain has type names that don't match user phrasing.
+- **Chatbot Responses** (`chatbot_response`) — how the final answer is composed, for every engine. Keep it short; the LLM responds best to clear constraints (*"answer in ≤3 sentences, cite the doc id"*).
+- **Question Routing** (`route_response`) — Classic engine only: whether a question goes to structured functions, documents or the conversation history.
+
+*Agents*
+
+- **Deep Agent** (`deep_agent`) — additional instructions for the Deep Agent, appended to its fixed rules. Empty by default; use it to describe what the graph contains and how to search and answer for it.
+- **Agent Routing** (`agentic_triage`), **Agentic Planner** (`agentic_planner`) and **React Agent** (`agentic_agent`) — legacy agents only: whether a message is answered directly or sent to the agent, and the retrieval strategy of the Planned and Reactive styles. The role and act model stay fixed.
 
 When customizing:
 
@@ -1116,6 +1363,11 @@ When customizing:
     - `min_image_dim_px` (default `100`) — smaller images are tagged "decorative image" without an LLM call.
     - Multimodal calls share the same `default_concurrency` semaphore as the rest of the pipeline — raise it to parallelize more describe calls; lower it if the multimodal provider's rate limit is hit.
     - AWS Bedrock users can further tune connection pool sizing via `boto3_config` in `llm_config`.
+
+- **Document parser.** The `document_parser` setting selects how PDF, Word, Excel (`.xlsx`), HTML, CSV and XML files are converted to text. It is also in *Ingestion Settings* on the *GraphRAG Configuration* page. A change applies to files that are ingested after the change.
+    - `"default"` is fast and light. Use it for documents that are mostly text, with simple tables.
+    - `"docling"` keeps more of the document structure, such as complex tables, charts, formulas and scanned pages. It is several times slower and uses more CPU and memory. Use it when the files have complex tables, charts or formulas.
+    - PowerPoint (`.pptx`) files always use Docling.
 
 ### 7. A working tuning loop
 

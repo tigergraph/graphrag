@@ -24,6 +24,7 @@ from common.db.connections import get_schema_ver
 from common.db.schema_utils import render_schema_rep
 from common.logs.logwriter import LogWriter
 from common.logs.log import req_id_cv
+from tools.query_loop import NO_ROWS_EXPECTED, QUERY_MAX_RUNS, generate_and_run, run_interpreted
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +53,13 @@ def _interpreted(conn, cypher: str) -> str:
             + " {\n" + cypher + "\n}")
 
 
-def run_cypher(conn, cypher: str) -> list:
+def run_cypher(conn, cypher: str, timeout_ms: int = None) -> list:
     """Run an openCypher query in interpreted mode on the graph of ``conn``
-    and return its result blocks. Raises the connection's exception with
-    TigerGraph's message when the query fails."""
-    return conn.runInterpretedQuery(_interpreted(conn, cypher)) or []
+    and return its result blocks. With ``timeout_ms`` the run stops at that
+    limit (or the connection's own, when lower) without changing the shared
+    connection. Raises the connection's exception with TigerGraph's message
+    when the query fails."""
+    return run_interpreted(conn, _interpreted(conn, cypher), timeout_ms)
 
 
 # Clauses that change data. Retrieval only reads, whatever the model writes.
@@ -126,67 +129,31 @@ def check_cypher(conn, cypher: str):
     return errors
 
 
-CYPHER_MAX_ATTEMPTS = 10
-# Generation stops when the same run error repeats this often.
-SAME_RUN_ERROR_LIMIT = 3
+# Most runs of generated queries for one question; the ``cypher_max_attempts``
+# setting overrides it for both openCypher and GSQL.
+CYPHER_MAX_ATTEMPTS = QUERY_MAX_RUNS
 
 
-def generate_and_run_cypher(cypher_gen, conn, question: str, max_attempts: int = CYPHER_MAX_ATTEMPTS,
-                            attempts=None):
-    """Generate an openCypher query for ``question``, check it, and run it.
-
-    A query that fails the check is not run: the errors go back to the
-    generator for the next attempt. Stops at ``max_attempts``, or early when
-    the generator repeats a query it already wrote or TigerGraph returns the
-    same run error ``SAME_RUN_ERROR_LIMIT`` times in a row. Every attempt that did not
-    return rows is appended to ``attempts`` as ``{query, error, outcome}``.
+def generate_and_run_cypher(cypher_gen, conn, question: str, max_runs: int = CYPHER_MAX_ATTEMPTS,
+                            attempts=None, stats=None):
+    """Generate an openCypher query for ``question``, check it, and run it
+    (see ``tools.query_loop.generate_and_run``). A query that fails the
+    check is not run.
 
     Returns ``(cypher, first_result_block)`` for the query that ran (the block
     is None when the query returned no rows), or ``(None, None)`` when no query
     ran successfully.
     """
-    from common.utils.query_results import is_empty_result
+    def run(cypher, timeout_ms):
+        rows = run_cypher(conn, cypher, timeout_ms)
+        return rows[0] if rows else None
 
-    attempts = [] if attempts is None else attempts
-    history: list = []
-    seen: set = set()
-    last_run_error, same_run_errors = None, 0
-    for i in range(max(1, int(max_attempts or CYPHER_MAX_ATTEMPTS))):
-        try:
-            cypher = cypher_gen._run(question, history)
-        except ValueError as exc:
-            history.append(f"{i}: Error: {exc}\n")
-            attempts.append({"error": str(exc)[:500]})
-            continue
-        if cypher in seen:
-            attempts.append({"query": cypher, "outcome": "repeated an earlier query; stopped"})
-            break
-        seen.add(cypher)
-        errors = check_cypher(conn, cypher)
-        if errors:
-            message = "\n".join(errors)
-            history.append(f"{i}: {cypher}\n\tError: {message}\n")
-            attempts.append({"query": cypher, "error": message[:500], "outcome": "failed check"})
-            continue
-        try:
-            rows = run_cypher(conn, cypher)
-        except Exception as exc:
-            message = "\n".join([str(exc)] + run_error_hints(str(exc), cypher))
-            history.append(f"{i}: {cypher}\n\tError: {message}\n")
-            attempts.append({"query": cypher, "error": message[:500]})
-            same_run_errors = same_run_errors + 1 if str(exc) == last_run_error else 1
-            last_run_error = str(exc)
-            if same_run_errors >= SAME_RUN_ERROR_LIMIT:
-                attempts[-1]["outcome"] = f"same run error {same_run_errors} times in a row; stopped"
-                break
-            continue
-        last_run_error, same_run_errors = None, 0
-        first = rows[0] if rows else None
-        if is_empty_result(first):
-            attempts.append({"query": cypher, "outcome": "no rows"})
-            return cypher, None
-        return cypher, first
-    return None, None
+    return generate_and_run(
+        cypher_gen, question,
+        check=lambda cypher: check_cypher(conn, cypher),
+        run=run, max_runs=max_runs, attempts=attempts, stats=stats,
+        run_error=lambda exc, cypher: "\n".join([str(exc)] + run_error_hints(str(exc), cypher)),
+    )
 
 
 class GenerateCypher(BaseTool):
@@ -257,6 +224,8 @@ class GenerateCypher(BaseTool):
             caller_name="generate_cypher",
         )
         out = strip_code_fence(out)
+        if out == NO_ROWS_EXPECTED:
+            return out
 
         # Validate the LLM output looks like a Cypher query
         out_upper = out.upper()
