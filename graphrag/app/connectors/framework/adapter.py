@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator, Protocol
 
-from .records import EdgeRecord, RecordBundle, VertexRecord
+from .records import RecordBundle
 from .source import SyncState
 
 
@@ -20,10 +20,23 @@ class Page:
 
 @dataclass
 class Links:
-    """Edges to other connectors' records, written after a sync."""
+    """Links from this connector's records to another connector's, read from
+    an inventory the source keeps.
 
-    vertices: list[VertexRecord] = field(default_factory=list)
-    edges: list[EdgeRecord] = field(default_factory=list)
+    ``pairs`` maps each source vertex id to its target ids. The engine
+    replaces the stored ``edge_type`` edges of every source vertex whose id
+    starts with ``source_prefix`` (this account) by the inventory's, so a
+    link removed upstream goes too. A target that is not stored yet is
+    written with ``stubs[target_id]`` so the edge has an end.
+    """
+
+    edge_type: str
+    source_type: str
+    target_type: str
+    source_prefix: str
+    pairs: dict[str, set[str]] = field(default_factory=dict)
+    stubs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    skipped: int = 0
 
 
 class SourceAdapter(Protocol):
@@ -54,8 +67,9 @@ class SourceAdapter(Protocol):
     def to_bundles(self, records: list[dict[str, Any]]) -> list[RecordBundle]:
         """Graph records and text for root records, fetching their children."""
 
-    def links(self) -> Links:
-        """Links to other connectors' records, after a sync."""
+    def links(self) -> Links | None:
+        """Links to other connectors' records, after a sync; None if the
+        connector keeps no link inventory."""
 
     def close(self) -> None:
         """Release the HTTP client."""

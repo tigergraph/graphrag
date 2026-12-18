@@ -53,6 +53,7 @@ _TOOL_LABELS = {
     "graphrag__similarity_search": "Searching the documents",
     "graphrag__keyword_search": "Searching the documents",
     "graphrag__community_search": "Searching community summaries",
+    "graphrag__record_comments": "Reading the comments",
 }
 
 

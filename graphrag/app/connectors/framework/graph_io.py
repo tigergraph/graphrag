@@ -29,6 +29,17 @@ class GraphIO(Protocol):
 
     def set_attributes(self, vertex_type: str, vertex_id: str, attributes: dict[str, Any]) -> None: ...
 
+    def edge_types(self) -> set[str]: ...
+
+    def existing(self, vertex_type: str, vertex_ids: list[str]) -> set[str]:
+        """The ids of ``vertex_ids`` stored on the graph."""
+
+    def sources_with_edge(self, vertex_type: str, edge_type: str, prefix: str) -> set[str]:
+        """Ids starting with ``prefix`` of the vertices that have an edge of
+        ``edge_type``."""
+
+    def delete_edges(self, vertex_type: str, vertex_id: str, edge_type: str) -> None: ...
+
 
 class TigerGraphIO:
     def __init__(self, conn):
@@ -77,3 +88,37 @@ class TigerGraphIO:
 
     def set_attributes(self, vertex_type: str, vertex_id: str, attributes: dict[str, Any]) -> None:
         self.conn.upsertVertex(vertex_type, vertex_id, attributes=attributes)
+
+    def edge_types(self) -> set[str]:
+        return {str(name) for name in (self.conn.getEdgeTypes() or [])}
+
+    def existing(self, vertex_type: str, vertex_ids: list[str]) -> set[str]:
+        if not vertex_ids:
+            return set()
+        return set(stored_values(self.conn, vertex_type, vertex_ids))
+
+    def sources_with_edge(self, vertex_type: str, edge_type: str, prefix: str) -> set[str]:
+        graphname = str(getattr(self.conn, "graphname", "") or "")
+        if not graphname:
+            raise RuntimeError("The graph connection has no graph name")
+        query = (
+            f"INTERPRET QUERY() FOR GRAPH {graphname} {{\n"
+            f"  start = {{{vertex_type}.*}};\n"
+            f"  res = SELECT s FROM start:s -({edge_type})- :t;\n"
+            f"  PRINT res;\n"
+            f"}}"
+        )
+        response = self.conn.runInterpretedQuery(query) or []
+        rows = response[0].get("res", []) if response else []
+        return {
+            str(row.get("v_id"))
+            for row in rows
+            if isinstance(row, dict) and str(row.get("v_id") or "").startswith(prefix)
+        }
+
+    def delete_edges(self, vertex_type: str, vertex_id: str, edge_type: str) -> None:
+        try:
+            self.conn.delEdges(vertex_type, vertex_id, edge_type)
+        except Exception as exc:
+            if "is not a valid vertex id" not in str(exc):
+                raise

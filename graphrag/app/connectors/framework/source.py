@@ -15,6 +15,8 @@ class SyncState(BaseModel):
     overlap_seconds: int = Field(default=120, ge=0, le=3600)
     # The newest record time written, or the source's own resume cursor.
     checkpoint: datetime | None = None
+    # The source id of the record the checkpoint came from, shown in the UI.
+    last_key: str | None = None
     cursor: str | None = None
     # Source ids of records whose write failed; retried first next run.
     failed_ids: list[str] = Field(default_factory=list)
@@ -43,6 +45,7 @@ class SyncState(BaseModel):
 
     def reset_position(self) -> None:
         self.checkpoint = None
+        self.last_key = None
         self.cursor = None
         self.failed_ids = []
         self.pending_ids = []

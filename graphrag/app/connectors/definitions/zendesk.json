@@ -1,0 +1,683 @@
+{
+  "type": "zendesk",
+  "label": "Zendesk",
+  "version": 1,
+  "file_key": "zendesk_sources",
+  "adapter": "rest",
+  "store_secrets": false,
+  "connection": [
+    {
+      "name": "subdomain",
+      "label": "Subdomain",
+      "kind": "text",
+      "locked": true,
+      "lowercase": true,
+      "strip_suffix": ".zendesk.com",
+      "pattern": "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+      "hint": "subdomain must be the Zendesk account name, for example acme",
+      "placeholder": "acme"
+    },
+    {
+      "name": "email",
+      "label": "Agent email",
+      "kind": "email",
+      "placeholder": "agent@acme.com"
+    },
+    {
+      "name": "api_token",
+      "label": "API token",
+      "kind": "secret",
+      "placeholder": "Zendesk API token"
+    },
+    {
+      "name": "jira_integration_external_id",
+      "label": "Jira integration id",
+      "kind": "text",
+      "required": false,
+      "pattern": "[A-Za-z0-9_-]{1,128}",
+      "hint": "jira_integration_external_id must use letters, numbers, '_' or '-'",
+      "placeholder": "Optional. Admin Center → Apps and integrations → Integrations → Jira → Edit"
+    }
+  ],
+  "records": [
+    {
+      "name": "ZendeskTicket",
+      "role": "root",
+      "description": "A Zendesk support ticket. It is not a Jira issue.",
+      "id_template": "zendesk:{$conn.subdomain}:ticket:{id}",
+      "key_attribute": "ticket_id",
+      "has_text": true,
+      "ctype": "zendesk_ticket",
+      "attributes": [
+        {
+          "name": "ticket_id"
+        },
+        {
+          "name": "ticket_type"
+        },
+        {
+          "name": "subject"
+        },
+        {
+          "name": "description"
+        },
+        {
+          "name": "status"
+        },
+        {
+          "name": "priority"
+        },
+        {
+          "name": "tags"
+        },
+        {
+          "name": "custom_fields"
+        },
+        {
+          "name": "problem_id"
+        },
+        {
+          "name": "followup_ids"
+        },
+        {
+          "name": "source_ticket_id"
+        },
+        {
+          "name": "group_name"
+        },
+        {
+          "name": "url"
+        },
+        {
+          "name": "created"
+        },
+        {
+          "name": "updated"
+        }
+      ],
+      "map": {
+        "each": "",
+        "attributes": {
+          "ticket_id": "{id}",
+          "ticket_type": "{type}",
+          "subject": "{subject}",
+          "description": "{description}",
+          "status": "{status}",
+          "priority": "{priority}",
+          "tags": "{tags|join}",
+          "custom_fields": "{custom_fields|pairs:name/id,value}",
+          "problem_id": "{problem_id}",
+          "followup_ids": "{followup_ids|join}",
+          "source_ticket_id": "{via.source.from.ticket_id}",
+          "group_name": "{@groups[group_id].name}",
+          "url": [
+            "{url}",
+            "https://{$conn.subdomain}.zendesk.com/agent/tickets/{id}"
+          ],
+          "created": "{created_at}",
+          "updated": "{updated_at}"
+        },
+        "text": [
+          "{id}",
+          "{subject}",
+          "{description}",
+          [
+            "{url}",
+            "https://{$conn.subdomain}.zendesk.com/agent/tickets/{id}"
+          ]
+        ],
+        "hash": {
+          "subject": "{subject}",
+          "description": "{description}",
+          "status": "{status}",
+          "priority": "{priority}",
+          "ticket_type": "{type}",
+          "tags": "{tags|join}"
+        }
+      }
+    },
+    {
+      "name": "ZendeskComment",
+      "role": "child",
+      "description": "One comment. ticket_id is the ticket. visibility is public or internal. The text is in the comment's chunks; read a ticket's comments with record_comments.",
+      "id_template": "zendesk:{$conn.subdomain}:comment:{id}",
+      "parent_edge": "HAS_COMMENT",
+      "has_text": true,
+      "ctype": "zendesk_comment",
+      "attributes": [
+        {
+          "name": "comment_id"
+        },
+        {
+          "name": "ticket_id"
+        },
+        {
+          "name": "visibility"
+        },
+        {
+          "name": "author_role"
+        },
+        {
+          "name": "created"
+        }
+      ],
+      "map": {
+        "each": "comments",
+        "where": "{body|trim}",
+        "attributes": {
+          "comment_id": "{id}",
+          "ticket_id": "{$root.id}",
+          "visibility": "{public|map:false=internal,*=public}",
+          "author_role": "{@users[author_id].role}",
+          "created": "{created_at}"
+        },
+        "text": [
+          "{$root.id}",
+          "{@users[author_id].name}",
+          "{body|trim}"
+        ],
+        "hash": {
+          "ticket_id": "{$root.id}",
+          "body": "{body|trim}",
+          "visibility": "{public|map:false=internal,*=public}"
+        }
+      }
+    },
+    {
+      "name": "ZendeskChange",
+      "role": "child",
+      "description": "One status, priority, or assignee change. ticket_id is the ticket.",
+      "id_template": "zendesk:{$conn.subdomain}:change:{$outer.id}:{field_name|map:assignee_id=assignee}",
+      "parent_edge": "HAS_CHANGE",
+      "attributes": [
+        {
+          "name": "change_id"
+        },
+        {
+          "name": "ticket_id"
+        },
+        {
+          "name": "field"
+        },
+        {
+          "name": "from_value"
+        },
+        {
+          "name": "to_value"
+        },
+        {
+          "name": "created"
+        }
+      ],
+      "map": {
+        "each": "audits[].events[]",
+        "where": "{field_name} in status,priority,assignee_id",
+        "attributes": {
+          "change_id": "{$outer.id}:{field_name|map:assignee_id=assignee}",
+          "ticket_id": "{$root.id}",
+          "field": "{field_name|map:assignee_id=assignee}",
+          "from_value": "{previous_value}",
+          "to_value": "{value}",
+          "created": "{$outer.created_at}"
+        }
+      }
+    },
+    {
+      "name": "Person",
+      "role": "entity",
+      "description": "A person shared by connectors. email is the id when the API returns it.",
+      "id_template": [
+        "person:{email|trim|lower}",
+        "zendesk:{$conn.subdomain}:user:{id}"
+      ],
+      "attributes": [
+        {
+          "name": "email"
+        },
+        {
+          "name": "display_name"
+        }
+      ],
+      "map": {
+        "attributes": {
+          "display_name": "{name}",
+          "email": "{email|trim|lower}"
+        },
+        "omit_empty": [
+          "email"
+        ]
+      }
+    },
+    {
+      "name": "Organization",
+      "role": "entity",
+      "description": "A customer company. domain is the id when Zendesk returns one.",
+      "id_template": [
+        "organization:{domain_names|first|trim|lower}",
+        "zendesk:{$conn.subdomain}:org:{id}"
+      ],
+      "attributes": [
+        {
+          "name": "name"
+        },
+        {
+          "name": "domain"
+        }
+      ],
+      "map": {
+        "attributes": {
+          "name": "{name}",
+          "domain": "{domain_names|first|trim|lower}"
+        }
+      }
+    },
+    {
+      "name": "Attachment",
+      "role": "entity",
+      "description": "A file on a ticket. parent_id is the ticket id. The bytes are not stored.",
+      "id_template": "zendesk:{$conn.subdomain}:attachment:{id}",
+      "attributes": [
+        {
+          "name": "file_name"
+        },
+        {
+          "name": "content_url"
+        },
+        {
+          "name": "parent_id"
+        }
+      ],
+      "map": {
+        "each": "comments[].attachments[]",
+        "where": "{$outer.body|trim}",
+        "attributes": {
+          "file_name": "{file_name}",
+          "content_url": "{content_url}",
+          "parent_id": "{$root.id}"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "name": "requested",
+      "source": "Person",
+      "target": "ZendeskTicket",
+      "description": "The person who requested the ticket.",
+      "map": [
+        {
+          "source": {
+            "record": "Person",
+            "from": "{@users[requester_id]}"
+          },
+          "target": {
+            "ref": "root"
+          }
+        }
+      ]
+    },
+    {
+      "name": "assigned",
+      "source": "Person",
+      "target": "ZendeskTicket",
+      "description": "The person assigned to the ticket.",
+      "map": [
+        {
+          "source": {
+            "record": "Person",
+            "from": "{@users[assignee_id]}"
+          },
+          "target": {
+            "ref": "root"
+          }
+        }
+      ]
+    },
+    {
+      "name": "member",
+      "source": "Organization",
+      "target": "Person",
+      "description": "The customer organization this person belongs to.",
+      "map": [
+        {
+          "where": "{@users[requester_id].organization_id} == {organization_id}",
+          "source": {
+            "record": "Organization",
+            "from": "{@organizations[organization_id]}"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[requester_id]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "authored",
+      "source": "ZendeskComment",
+      "target": "Person",
+      "description": "The person who wrote the comment.",
+      "map": [
+        {
+          "each": "comments",
+          "where": "{body|trim}",
+          "source": {
+            "record": "ZendeskComment"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[author_id]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "changed",
+      "source": "ZendeskChange",
+      "target": "Person",
+      "description": "The person who made the change.",
+      "map": [
+        {
+          "each": "audits[].events[]",
+          "where": "{field_name} in status,priority,assignee_id",
+          "source": {
+            "record": "ZendeskChange"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[$outer.author_id]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "links_issue",
+      "source": "ZendeskTicket",
+      "target": "JiraIssue",
+      "description": "This ticket is named by a Zendesk Jira-integration link row.",
+      "requires_type": "JiraIssue"
+    }
+  ],
+  "checkpoint": {
+    "field": "updated_at",
+    "overlap_seconds": 120
+  },
+  "filters": [
+    {
+      "name": "updated",
+      "label": "Updated on or after",
+      "path": "updated_at",
+      "op": "range",
+      "value_kind": "date",
+      "pushdown": true
+    },
+    {
+      "name": "status",
+      "label": "Statuses",
+      "path": "status",
+      "op": "in",
+      "value_kind": "enum",
+      "choices": [
+        "new",
+        "open",
+        "pending",
+        "hold",
+        "solved",
+        "closed"
+      ],
+      "pushdown": true
+    },
+    {
+      "name": "requester",
+      "label": "Requesters",
+      "path": "requester_id",
+      "op": "include_exclude",
+      "value_kind": "email",
+      "resolve": true,
+      "pushdown": true,
+      "placeholder": "Comma-separated emails, for example monitoring@acme.com"
+    },
+    {
+      "name": "organization",
+      "label": "Organizations",
+      "path": "organization_id",
+      "op": "include_exclude",
+      "value_kind": "string",
+      "resolve": true,
+      "pushdown": true,
+      "placeholder": "Comma-separated organization names, for example Acme Inc"
+    }
+  ],
+  "scope_resets_checkpoint": "all",
+  "errors": {
+    "401": "Zendesk rejected the credentials. Use the agent email and an API token.",
+    "403": "Zendesk accepted the credentials but denied access.",
+    "404": "Zendesk was not found for this subdomain. Use the account subdomain, for example acme."
+  },
+  "ui": {
+    "icon": "ticket",
+    "summary": "Install the Zendesk schema and ingest tickets. Use it on its own or on the same graph as Jira.",
+    "dialog": "Connect Zendesk, install its schema, then ingest tickets into this graph.",
+    "warning": "Graph users can retrieve every ticket visible to the Zendesk account used by this connector.",
+    "record_noun": "ticket",
+    "record_noun_plural": "tickets",
+    "source_detail": "{subdomain}.zendesk.com",
+    "id_placeholder": "zendesk-acme",
+    "name_placeholder": "Acme Zendesk",
+    "ingest_note": "Import Zendesk tickets into this graph. A Jira issue that is not here yet is created with its issue key so the link can be stored. Resume continues a failed ingest from the saved checkpoint.",
+    "link_label": "Jira link inventory"
+  },
+  "api": {
+    "base_url": "https://{$conn.subdomain}.zendesk.com",
+    "auth": {
+      "kind": "basic_email_token",
+      "username": "{$conn.email}/token",
+      "secret": "{$conn.api_token}"
+    },
+    "test": {
+      "path": "/api/v2/users/me.json",
+      "result": "user",
+      "show": {
+        "id": "{id}",
+        "name": "{name}",
+        "email": "{email}"
+      }
+    },
+    "count": {
+      "path": "/api/v2/search/count.json",
+      "params": {
+        "query": "{$query}"
+      },
+      "result": "count",
+      "base": "type:ticket",
+      "terms": {
+        "updated": "updated>={$after|date}",
+        "status": "status:{$value}",
+        "requester": "{$sign}requester:{$value}",
+        "organization": "{$sign}organization:\"{$value}\""
+      }
+    },
+    "list": {
+      "path": "/api/v2/incremental/tickets/cursor.json",
+      "params": {
+        "start_time": "{$since|epoch|default:1}"
+      },
+      "items": "tickets",
+      "paging": {
+        "next_url": [
+          "after_url"
+        ],
+        "cursor": "after_cursor",
+        "cursor_param": "cursor",
+        "stop": "end_of_stream"
+      }
+    },
+    "since_filter": "updated",
+    "fetch": {
+      "path": "/api/v2/tickets/show_many.json",
+      "params": {
+        "ids": "{$ids}"
+      },
+      "items": "tickets",
+      "batch": 100
+    },
+    "key": "{id}",
+    "children": {
+      "comments": {
+        "path": "/api/v2/tickets/{$id}/comments.json",
+        "items": "comments",
+        "paging": {
+          "next_url": [
+            "next_page"
+          ]
+        },
+        "workers": 16
+      },
+      "audits": {
+        "path": "/api/v2/tickets/{$id}/audits.json",
+        "items": "audits",
+        "paging": {
+          "next_url": [
+            "next_page"
+          ]
+        },
+        "empty_on": [
+          404
+        ],
+        "on_error": "fail"
+      }
+    },
+    "lookups": {
+      "users": {
+        "path": "/api/v2/users/show_many.json",
+        "params": {
+          "ids": "{$ids}"
+        },
+        "items": "users",
+        "batch": 100,
+        "ids_from": [
+          "requester_id",
+          "assignee_id",
+          "comments[].author_id",
+          "audits[].author_id"
+        ]
+      },
+      "organizations": {
+        "path": "/api/v2/organizations/show_many.json",
+        "params": {
+          "ids": "{$ids}"
+        },
+        "items": "organizations",
+        "batch": 100,
+        "ids_from": [
+          "organization_id"
+        ]
+      },
+      "groups": {
+        "path": "/api/v2/groups/show_many.json",
+        "params": {
+          "ids": "{$ids}"
+        },
+        "items": "groups",
+        "batch": 100,
+        "ids_from": [
+          "group_id"
+        ]
+      }
+    },
+    "resolve": {
+      "requester": {
+        "path": "/api/v2/users/search.json",
+        "params": {
+          "query": "{$value}"
+        },
+        "items": "users",
+        "match": "email"
+      },
+      "organization": {
+        "path": "/api/v2/organizations/search.json",
+        "params": {
+          "name": "{$value}"
+        },
+        "items": "organizations",
+        "match": "name"
+      }
+    },
+    "links": {
+      "calls": [
+        {
+          "path": "/api/v2/integrations/jira/{$conn.jira_integration_external_id}/links",
+          "when": "{$conn.jira_integration_external_id}",
+          "items": "links",
+          "paging": {
+            "next_url": [
+              "next_page"
+            ],
+            "cursor": "meta.after_cursor",
+            "cursor_param": "page[after]",
+            "more": "meta.has_more"
+          },
+          "fallback_on": [
+            400,
+            403,
+            404,
+            422
+          ]
+        },
+        {
+          "path": "/api/v2/jira/links",
+          "items": "links",
+          "paging": {
+            "next_url": [
+              "next_page"
+            ],
+            "cursor": "meta.after_cursor",
+            "cursor_param": "page[after]",
+            "more": "meta.has_more"
+          },
+          "fallback_on": [
+            400,
+            403,
+            404,
+            422
+          ]
+        },
+        {
+          "path": "/api/services/jira/links",
+          "items": "links",
+          "paging": {
+            "next_url": [
+              "next_page"
+            ],
+            "cursor": "meta.after_cursor",
+            "cursor_param": "page[after]",
+            "more": "meta.has_more"
+          },
+          "fallback_on": [
+            400,
+            403,
+            404,
+            422
+          ]
+        }
+      ],
+      "edge": "links_issue",
+      "source": {
+        "type": "ZendeskTicket",
+        "id": "zendesk:{$conn.subdomain}:ticket:{ticket_id|trim}"
+      },
+      "target": {
+        "type": "JiraIssue",
+        "id": "jira:{issue_key|trim|lower}:issue"
+      },
+      "source_prefix": "zendesk:{$conn.subdomain}:ticket:",
+      "valid": {
+        "issue_key": "[A-Za-z][A-Za-z0-9]+-\\d+",
+        "ticket_id": "\\d+"
+      },
+      "stub": {
+        "issue_key": "{issue_key|trim}"
+      }
+    }
+  }
+}

@@ -21,7 +21,7 @@ import { safeJson } from "@/utils/safeJson";
 import { pauseIdleTimer, pingIdleTimer, resumeIdleTimer } from "@/hooks/useIdleTimeout";
 import type { JiraSchemaStatus, JiraSource } from "@/types/dataSources";
 import RestoreApiTokenCard from "@/pages/setup/RestoreApiTokenCard";
-import ZendeskSourcesCard from "@/pages/setup/ZendeskSourcesCard";
+import { ConnectorCards } from "@/pages/setup/ConnectorSourcesCard";
 import ConfluenceSourcesCard from "@/pages/setup/ConfluenceSourcesCard";
 
 const editingSourceKey = (graph: string) =>
@@ -1020,7 +1020,7 @@ const DataSourcesConfig: React.FC = () => {
             </Button>
           </div>
         </div>
-        <ZendeskSourcesCard graph={selectedGraph} />
+        <ConnectorCards graph={selectedGraph} />
         <ConfluenceSourcesCard graph={selectedGraph} />
       </div>
 

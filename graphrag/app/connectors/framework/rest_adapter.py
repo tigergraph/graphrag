@@ -1,0 +1,464 @@
+"""The one source adapter: calls a REST source and maps its replies to graph
+records, all as the connector's definition (``api`` and each record's
+``map``) describes. No connector has code of its own."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterator
+
+from .adapter import Links, Page
+from .definition import ConnectorDefinition, RecordSpec
+from .expr import Scope, _time, as_text, check, expand, read, render, render_id, render_text, render_tree, walk
+from .http import ApiError, RestClient
+from .records import EdgeRecord, RecordBundle, TextUnit, VertexRecord, content_hash, make_chunks
+from .rest_spec import Call, EdgeEnd
+from .source import DataSource, SyncState
+
+logger = logging.getLogger(__name__)
+
+MAX_PAGES = 100_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _whole_text(text: str) -> list[str]:
+    return [text]
+
+
+class RestAdapter:
+    def __init__(
+        self,
+        definition: ConnectorDefinition,
+        source: DataSource,
+        *,
+        chunk: Callable[[str], list[str]] | None = None,
+        transport=None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        if definition.api is None:
+            raise ValueError(f"{definition.label} has no api section")
+        self.definition = definition
+        self.api = definition.api
+        self.source = source
+        self.chunk = chunk or _whole_text
+        self.scope = Scope(None, {"conn": dict(source.connection)})
+        auth = self.api.auth
+        self.client = RestClient(
+            render_text(self.api.base_url, self.scope),
+            label=definition.label,
+            auth=auth.kind,
+            username=render_text(auth.username, self.scope),
+            secret=render_text(auth.secret, self.scope),
+            header=auth.header,
+            timeout=self.api.timeout_seconds,
+            transport=transport,
+            sleep=sleep,
+        )
+
+    # -- calls -------------------------------------------------------------
+
+    def _replies(self, call: Call, scope: Scope) -> Iterator[Any]:
+        """Each reply of a call, following its paging."""
+        path = render_text(call.path, scope)
+        params = _clean(render_tree(call.params, scope)) if call.params else None
+        body = render_tree(call.json_body, scope) if call.json_body is not None else None
+        seen: set[tuple] = set()
+        for _ in range(MAX_PAGES):
+            marker = (path, repr(sorted((params or {}).items())), repr(body))
+            if marker in seen:
+                return
+            seen.add(marker)
+            try:
+                reply = self.client.request(call.method, path, params=params, json=body)
+            except ApiError as exc:
+                if exc.status_code in call.empty_on:
+                    return
+                raise
+            yield reply
+            paging = call.paging
+            if paging is None or not isinstance(reply, dict):
+                return
+            if paging.stop and walk(reply, paging.stop):
+                return
+            if paging.more and walk(reply, paging.more) is not None and not walk(reply, paging.more):
+                return
+            next_url = next((walk(reply, field) for field in paging.next_url if walk(reply, field)), None)
+            if next_url:
+                path, params = str(next_url), None
+                continue
+            cursor = walk(reply, paging.cursor) if paging.cursor else None
+            if not cursor:
+                return
+            cursor = str(cursor)
+            if cursor.startswith(("http://", "https://")):
+                path, params = cursor, None
+            else:
+                params = {paging.cursor_param: cursor}
+
+    def _items(self, call: Call, scope: Scope) -> list[Any]:
+        found: list[Any] = []
+        for reply in self._replies(call, scope):
+            items = walk(reply, call.items) if call.items else reply
+            if isinstance(items, list):
+                found.extend(items)
+        return found
+
+    def _value(self, call: Call, scope: Scope) -> Any:
+        for reply in self._replies(call, scope):
+            return walk(reply, call.result) if call.result else reply
+        return None
+
+    def _by_ids(self, call: Call, ids: list[str]) -> list[Any]:
+        ids = list(dict.fromkeys(str(value) for value in ids if value not in (None, "")))
+        size = call.batch or len(ids) or 1
+        found: list[Any] = []
+        for start in range(0, len(ids), size):
+            batch = ids[start : start + size]
+            found.extend(self._items(call, self.scope.child(None, ids=",".join(batch))))
+        return found
+
+    # -- SourceAdapter -----------------------------------------------------
+
+    def test_connection(self) -> dict[str, Any]:
+        test = self.api.test
+        account = self._value(test, self.scope)
+        shown = {name: render(template, Scope(account)) for name, template in test.show.items()}
+        link_error = None
+        if self.api.links is not None:
+            try:
+                self._link_rows(first_page_only=True)
+            except ApiError as exc:
+                link_error = str(exc)
+        return {"account": shown, "link_error": link_error}
+
+    def choices(self, filter_name: str) -> list[dict[str, str]]:
+        call = self.api.choices.get(filter_name)
+        if call is None:
+            raise KeyError(filter_name)
+        return [row for row in self._items(call, self.scope) if isinstance(row, dict)]
+
+    def count(self, pushdown: dict[str, Any], since: datetime | None = None) -> int | None:
+        spec = self.api.count
+        if spec is None:
+            return None
+        terms = [spec.base] if spec.base else []
+        for flt in self.definition.filters:
+            template = spec.terms.get(flt.name)
+            value = pushdown.get(flt.name)
+            if template is None or value in (None, "", [], {}):
+                continue
+            if flt.op == "range":
+                variables = {"after": value.get("after"), "before": value.get("before")}
+                term = render_id(template, self.scope.child(None, **variables))
+                if term:
+                    terms.append(term)
+                continue
+            sign = "-" if isinstance(value, dict) and value.get("mode") == "exclude" else ""
+            values = value["values"] if isinstance(value, dict) else value
+            if isinstance(values, str):
+                values = [values]
+            for item in values:
+                terms.append(render_text(template, self.scope.child(None, value=item, sign=sign)))
+        query = spec.join.join(term for term in terms if term)
+        result = self._value(spec, self.scope.child(None, query=query))
+        try:
+            return int(result or 0)
+        except (TypeError, ValueError):
+            return None
+
+    def resolve(self, values: dict[str, list[str]]) -> dict[str, set[str]]:
+        found: dict[str, set[str]] = {}
+        for name, entered in values.items():
+            spec = self.api.resolve.get(name)
+            if spec is None:
+                raise KeyError(f"no resolve call for filter {name!r}")
+            ids: set[str] = set()
+            missing: list[str] = []
+            for value in entered:
+                rows = self._items(spec, self.scope.child(None, value=value))
+                hits = [
+                    as_text(walk(row, spec.id))
+                    for row in rows
+                    if isinstance(row, dict)
+                    and as_text(walk(row, spec.match)).strip().casefold() == value.casefold()
+                    and walk(row, spec.id) is not None
+                ]
+                if not hits:
+                    missing.append(value)
+                ids.update(hits)
+            if missing:
+                logger.warning("%s: no match for the %s filter values %s", self.source.id, name, ", ".join(missing))
+            found[name] = ids
+        return found
+
+    def iter_pages(self, pushdown: dict[str, Any], since: datetime | None, state: SyncState) -> Iterator[Page]:
+        start = since
+        if start is None and self.api.since_filter:
+            bounds = self.source.scope.get(self.api.since_filter) or {}
+            start = _time(bounds.get("after")) if isinstance(bounds, dict) else None
+        scope = self.scope.child(None, since=start, pushdown=pushdown)
+        call = self.api.list
+        for reply in self._replies(call, scope):
+            items = walk(reply, call.items) if call.items else reply
+            records = [item for item in (items or []) if isinstance(item, dict)]
+            records.sort(key=lambda record: (self.record_updated(record) or _EPOCH, self.record_key(record)))
+            yield Page(records)
+
+    def fetch(self, keys: list[str]) -> list[dict[str, Any]]:
+        if self.api.fetch is None:
+            return []
+        return [row for row in self._by_ids(self.api.fetch, keys) if isinstance(row, dict)]
+
+    def record_key(self, record: dict[str, Any]) -> str:
+        return render_text(self.api.key, Scope(record))
+
+    def record_updated(self, record: dict[str, Any]) -> datetime | None:
+        try:
+            return _time(walk(record, self.definition.checkpoint.field))
+        except ValueError:
+            return None
+
+    def to_bundles(self, records: list[dict[str, Any]]) -> list[RecordBundle]:
+        records = [dict(record) for record in records]
+        incomplete: set[str] = set()
+        failed: dict[str, str] = {}
+        for name, call in self.api.children.items():
+            self._fetch_children(name, call, records, incomplete, failed)
+        lookups = self._lookups(records)
+        bundles: list[RecordBundle] = []
+        for record in records:
+            key = self.record_key(record)
+            if key in failed:
+                bundles.append(_failed_bundle(self.definition, key, failed[key]))
+                continue
+            try:
+                bundles.append(self._bundle(record, key, lookups, complete=key not in incomplete))
+            except Exception as exc:
+                logger.warning("%s: mapping record %s failed", self.source.id, key, exc_info=True)
+                bundles.append(_failed_bundle(self.definition, key, str(exc)))
+        return bundles
+
+    def links(self) -> Links | None:
+        spec = self.api.links
+        if spec is None:
+            return None
+        rows = self._link_rows()
+        result = Links(
+            edge_type=spec.edge,
+            source_type=spec.source.type,
+            target_type=spec.target.type,
+            source_prefix=render_text(spec.source_prefix, self.scope),
+        )
+        for row in rows:
+            if not isinstance(row, dict) or not all(
+                re.fullmatch(pattern, as_text(walk(row, field)).strip()) for field, pattern in spec.valid.items()
+            ):
+                result.skipped += 1
+                continue
+            row_scope = self.scope.child(row)
+            source_id = render_text(spec.source.id, row_scope)
+            target_id = render_text(spec.target.id, row_scope)
+            result.pairs.setdefault(source_id, set()).add(target_id)
+            result.stubs.setdefault(target_id, {name: render_text(value, row_scope) for name, value in spec.stub.items()})
+        return result
+
+    def close(self) -> None:
+        self.client.close()
+
+    # -- helpers -----------------------------------------------------------
+
+    def _link_rows(self, first_page_only: bool = False) -> list[Any]:
+        spec = self.api.links
+        last: ApiError | None = None
+        for call in spec.calls:
+            if not check(call.when, self.scope):
+                continue
+            try:
+                if first_page_only:
+                    reply = next(iter(self._replies(call, self.scope)), None)
+                    items = walk(reply, call.items) if call.items else reply
+                    return list(items or []) if isinstance(items, list) else []
+                return self._items(call, self.scope)
+            except ApiError as exc:
+                if exc.status_code not in call.fallback_on:
+                    raise
+                last = exc
+        if last is not None:
+            raise last
+        return []
+
+    def _fetch_children(self, name, call, records, incomplete, failed) -> None:
+        def load(record: dict[str, Any]) -> list[Any]:
+            scope = self.scope.child(record, id=self.record_key(record), root=record)
+            return self._items(call, scope)
+
+        with ThreadPoolExecutor(max_workers=min(call.workers, max(1, len(records)))) as pool:
+            futures = [(record, pool.submit(load, record)) for record in records]
+            for record, future in futures:
+                key = self.record_key(record)
+                try:
+                    record[name] = future.result()
+                except Exception as exc:
+                    logger.warning("%s: %s of record %s failed: %s", self.source.id, name, key, exc)
+                    record[name] = []
+                    if call.on_error == "fail":
+                        failed[key] = f"{name}: {exc}"
+                    else:
+                        incomplete.add(key)
+
+    def _lookups(self, records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        tables: dict[str, dict[str, Any]] = {}
+        for name, call in self.api.lookups.items():
+            ids: list[str] = []
+            for record in records:
+                scope = self.scope.child(record, root=record)
+                for source in call.ids_from:
+                    ids.extend(_collect(scope, source))
+            rows = self._by_ids(call, ids) if ids else []
+            tables[name] = {as_text(walk(row, call.key)): row for row in rows if isinstance(row, dict)}
+        return tables
+
+    def _bundle(self, record, key, lookups, *, complete: bool) -> RecordBundle:
+        definition = self.definition
+        root = definition.root
+        root_scope = Scope(record, {**self.scope.variables, "root": record}, lookups)
+        root_id = render_id(root.id_template, root_scope)
+        if not root_id:
+            raise ValueError("the record has no id")
+        vertices: dict[tuple[str, str], dict[str, Any]] = {}
+        texts: list[TextUnit] = []
+        children: dict[str, list[str]] = {child.name: [] for child in definition.children()}
+        for spec in definition.records:
+            if spec.map is None or spec.map.each is None:
+                continue
+            for item_scope in expand(root_scope, spec.map.each):
+                if not check(spec.map.where, item_scope):
+                    continue
+                vertex_id = self._vertex(spec, item_scope, vertices)
+                if not vertex_id:
+                    continue
+                if spec.role == "child":
+                    children[spec.name].append(vertex_id)
+                if spec.has_text:
+                    texts.append(self._text(spec, vertex_id, item_scope, root.name, root_id))
+        edges: list[EdgeRecord] = []
+        for edge in definition.edges:
+            for edge_map in edge.map:
+                for item_scope in expand(root_scope, edge_map.each):
+                    if not check(edge_map.where, item_scope):
+                        continue
+                    source = self._end(edge_map.source, item_scope, vertices, root.name, root_id)
+                    target = self._end(edge_map.target, item_scope, vertices, root.name, root_id)
+                    if source and target:
+                        edges.append(EdgeRecord(source[0], source[1], edge.name, target[0], target[1]))
+        return RecordBundle(
+            key=key,
+            root_type=root.name,
+            root_id=root_id,
+            vertices=[VertexRecord(vtype, vid, attributes) for (vtype, vid), attributes in vertices.items()],
+            edges=_unique_edges(edges),
+            texts=texts,
+            children={name: list(dict.fromkeys(ids)) for name, ids in children.items()} if complete else {},
+            updated=self.record_updated(record),
+            complete=complete,
+        )
+
+    def _vertex(self, spec: RecordSpec, scope: Scope, vertices) -> str:
+        vertex_id = render_id(spec.id_template, scope)
+        if not vertex_id:
+            return ""
+        attributes: dict[str, Any] = {}
+        types = {attribute.name: attribute.type for attribute in spec.attributes}
+        mapping = spec.map
+        for name, template in (mapping.attributes if mapping else {}).items():
+            value = _typed(render(template, scope), types.get(name, "STRING"))
+            if value in (None, "") and name in mapping.omit_empty:
+                continue
+            if value is not None:
+                attributes[name] = value
+        vertices.setdefault((spec.name, vertex_id), {}).update(attributes)
+        return vertex_id
+
+    def _text(self, spec: RecordSpec, vertex_id: str, scope: Scope, root_type: str, root_id: str) -> TextUnit:
+        mapping = spec.map
+        lines = [render_text(line, scope) for line in mapping.text]
+        text = "\n".join(line for line in lines if line)
+        hashed = {name: render_text(value, scope) for name, value in mapping.hash.items()} or {"text": text}
+        parent = (root_type, root_id) if spec.role == "child" else None
+        return TextUnit(spec.name, vertex_id, spec.ctype or spec.name.casefold(), content_hash(hashed), make_chunks(vertex_id, self.chunk(text)), parent=parent)
+
+    def _end(self, end: EdgeEnd, scope: Scope, vertices, root_type: str, root_id: str) -> tuple[str, str] | None:
+        if end.ref == "root":
+            return root_type, root_id
+        spec = self.definition.record(end.record)
+        if end.ref == "from":
+            target = render(end.from_, scope)
+            if target in (None, "", []):
+                return None
+            if not isinstance(target, dict):
+                target = {"id": target}
+            scope = scope.child(target)
+        vertex_id = self._vertex(spec, scope, vertices)
+        return (spec.name, vertex_id) if vertex_id else None
+
+
+def _collect(scope: Scope, source: str) -> list[str]:
+    """Ids for a lookup: ``requester_id``, or ``comments[].author_id`` for
+    every comment."""
+    if "[]." in source:
+        each, _, field = source.rpartition("[].")
+        return [as_text(read(item, field)) for item in expand(scope, each + "[]") if read(item, field) not in (None, "")]
+    value = read(scope, source)
+    if isinstance(value, list):
+        return [as_text(item) for item in value if item not in (None, "")]
+    return [as_text(value)] if value not in (None, "") else []
+
+
+def _typed(value: Any, attribute_type: str) -> Any:
+    if value is None:
+        return None
+    if attribute_type in ("INT", "UINT"):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    if attribute_type in ("DOUBLE", "FLOAT"):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+    if attribute_type == "BOOL":
+        return value if isinstance(value, bool) else as_text(value).lower() == "true"
+    return as_text(value)
+
+
+def _clean(params: Any) -> dict[str, Any]:
+    return {key: value for key, value in (params or {}).items() if value not in (None, "")}
+
+
+def _unique_edges(edges: list[EdgeRecord]) -> list[EdgeRecord]:
+    seen: set[tuple[str, str, str, str, str]] = set()
+    unique: list[EdgeRecord] = []
+    for edge in edges:
+        key = (edge.source_type, edge.source_id, edge.edge_type, edge.target_type, edge.target_id)
+        if key not in seen:
+            seen.add(key)
+            unique.append(edge)
+    return unique
+
+
+def _failed_bundle(definition: ConnectorDefinition, key: str, error: str) -> RecordBundle:
+    return RecordBundle(
+        key=key,
+        root_type=definition.root.name,
+        root_id="",
+        vertices=[],
+        edges=[],
+        texts=[],
+        complete=False,
+        error=error,
+    )

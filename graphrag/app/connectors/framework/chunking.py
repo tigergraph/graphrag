@@ -1,0 +1,17 @@
+"""Text to chunk pieces, with the graph's chunker settings."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+
+def chunker_for(graphname: str | None) -> Callable[[str], list[str]]:
+    from common.chunkers.structured import StructuredChunker
+    from common.config import get_graphrag_config
+
+    settings = get_graphrag_config(graphname).get("chunker_config", {})
+    chunker = StructuredChunker(
+        chunk_size=settings.get("chunk_size", 0),
+        overlap_size=settings.get("overlap_size", -1),
+    )
+    return lambda text: [str(piece) for piece in chunker.chunk(text)]

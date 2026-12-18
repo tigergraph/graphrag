@@ -38,46 +38,6 @@ export type ZendeskTicketStatus =
   | "solved"
   | "closed";
 
-export interface ZendeskSource {
-  id: string;
-  type: "zendesk";
-  enabled: boolean;
-  display_name: string;
-  token_available?: boolean;
-  sync_running?: boolean;
-  connection: {
-    subdomain: string;
-    email: string;
-    api_token: string;
-  };
-  scope: {
-    updated_after?: string | null;
-    statuses?: ZendeskTicketStatus[];
-    include_comments?: boolean;
-    jira_integration_external_id?: string | null;
-    requester_emails?: string[];
-    requester_filter?: "include" | "exclude";
-    organizations?: string[];
-    organization_filter?: "include" | "exclude";
-  };
-  sync: {
-    overlap_seconds: number;
-    checkpoint?: string | null;
-    last_ticket_id?: number | null;
-    failed_ticket_ids?: string[];
-    pending_comment_ticket_ids?: string[];
-    last_tested_at?: string | null;
-    last_started_at?: string | null;
-    last_completed_at?: string | null;
-    last_error?: string | null;
-    last_link_error?: string | null;
-    last_ticket_count: number;
-    progress_checked?: number;
-    progress_written?: number;
-    progress_phase?: string | null;
-  };
-}
-
 export interface ConfluenceSource {
   id: string;
   type: "confluence";
@@ -126,4 +86,61 @@ export interface JiraSchemaStatus {
     status: "queued" | "running" | "completed" | "failed";
     error?: string | null;
   } | null;
+}
+
+/** A connector as its definition describes it (GET /ui/{graph}/connector-types). */
+export interface ConnectorField {
+  name: string;
+  label: string;
+  kind: "text" | "email" | "url" | "secret";
+  required: boolean;
+  locked: boolean;
+  placeholder?: string;
+}
+
+export interface ConnectorFilter {
+  name: string;
+  label: string;
+  placeholder?: string;
+  op: "in" | "include_exclude" | "range" | "query";
+  value_kind: "string" | "email" | "date" | "enum" | "text";
+  choices: string[];
+  resolve: boolean;
+  required: boolean;
+}
+
+export interface ConnectorType {
+  type: string;
+  label: string;
+  store_secrets: boolean;
+  connection: ConnectorField[];
+  filters: ConnectorFilter[];
+  ui: Record<string, string | undefined>;
+}
+
+export interface ConnectorSource {
+  id: string;
+  type: string;
+  enabled: boolean;
+  display_name: string;
+  token_available?: boolean;
+  sync_running?: boolean;
+  connection: Record<string, string>;
+  scope: Record<string, any>;
+  sync: {
+    overlap_seconds: number;
+    checkpoint?: string | null;
+    last_key?: string | null;
+    failed_ids?: string[];
+    pending_ids?: string[];
+    last_tested_at?: string | null;
+    last_started_at?: string | null;
+    last_completed_at?: string | null;
+    last_error?: string | null;
+    last_link_error?: string | null;
+    last_record_count: number;
+    progress_checked?: number;
+    progress_written?: number;
+    progress_phase?: string | null;
+  };
 }

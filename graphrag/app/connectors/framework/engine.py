@@ -55,6 +55,8 @@ class _Counts:
     texts_written: int = 0
     chunks_written: int = 0
     children_deleted: int = 0
+    links_written: int = 0
+    links_skipped: int = 0
 
 
 class SyncEngine:
@@ -188,6 +190,9 @@ class SyncEngine:
             return
         for bundle in bundles:
             self._done.add(bundle.key)
+            if bundle.error:
+                self._fail([bundle.key], RuntimeError(bundle.error))
+                continue
             try:
                 changed = self._write_bundle(bundle)
             except Exception as exc:
@@ -206,6 +211,7 @@ class SyncEngine:
             self._note(checked=1, written=1 if changed else 0)
             if bundle.updated is not None and (sync.checkpoint is None or bundle.updated > sync.checkpoint):
                 sync.checkpoint = bundle.updated
+                sync.last_key = bundle.key
 
     # -- one record --------------------------------------------------------
 
@@ -277,6 +283,15 @@ class SyncEngine:
             for target_type, target_id in self.graph.targets(owner_type, owner_id, HAS_CHUNK)
             if target_type == "DocumentChunk"
         ]
+        # Chunks written before HAS_CHUNK existed are found by their id,
+        # which starts with the owner's id.
+        prefix = f"{owner_id}:chunk:"
+        chunk_ids += [
+            target_id
+            for target_type, target_id in self.graph.targets(owner_type, owner_id, "reverse_CONTAINS_ENTITY")
+            if target_type == "DocumentChunk" and target_id.startswith(prefix)
+        ]
+        chunk_ids = list(dict.fromkeys(chunk_ids))
         if not chunk_ids:
             return
         self._embedding_store().remove_embeddings(ids=chunk_ids)
@@ -346,12 +361,49 @@ class SyncEngine:
         sync = self.source.sync
         try:
             links = self.adapter.links()
-            self.graph.upsert(links.vertices, links.edges)
+            if links is not None:
+                self._replace_links(links)
             sync.last_link_error = None
         except Exception as exc:
             logger.warning("%s: writing links failed: %s", self.source.id, exc)
             sync.last_link_error = str(exc)[:1000]
         self._save()
+
+    def _replace_links(self, links) -> None:
+        if links.edge_type not in self.graph.edge_types():
+            # The other connector's schema is not installed on this graph.
+            return
+        touched = {source for source in links.pairs if source.startswith(links.source_prefix)}
+        touched |= self.graph.sources_with_edge(links.source_type, links.edge_type, links.source_prefix)
+        stored = self.graph.existing(links.source_type, sorted(touched))
+        self._counts.links_skipped = links.skipped + sum(
+            len(targets) for source, targets in links.pairs.items() if source not in stored
+        )
+        wanted_targets = sorted({target for source in stored for target in links.pairs.get(source, ())})
+        missing = set(wanted_targets) - self.graph.existing(links.target_type, wanted_targets)
+        if missing:
+            self.graph.upsert(
+                [VertexRecord(links.target_type, target, dict(links.stubs.get(target, {}))) for target in sorted(missing)],
+                [],
+            )
+        written = 0
+        for source in sorted(stored):
+            wanted = set(links.pairs.get(source, ()))
+            have = {
+                target_id
+                for target_type, target_id in self.graph.targets(links.source_type, source, links.edge_type)
+                if target_type == links.target_type
+            }
+            written += len(wanted)
+            if wanted == have:
+                continue
+            if have:
+                self.graph.delete_edges(links.source_type, source, links.edge_type)
+            self.graph.upsert(
+                [],
+                [EdgeRecord(links.source_type, source, links.edge_type, links.target_type, target) for target in sorted(wanted)],
+            )
+        self._counts.links_written = written
 
     def _embedding_store(self):
         if self._embeddings is None:
@@ -394,6 +446,8 @@ class SyncEngine:
             "children_deleted": counts.children_deleted,
             "failed_ids": list(sync.failed_ids),
             "pending_ids": list(sync.pending_ids),
+            "links_written": counts.links_written,
+            "links_skipped": counts.links_skipped,
             "last_link_error": sync.last_link_error,
             # New or deleted text needs entity extraction and communities.
             "rebuild_required": bool(counts.chunks_written or counts.children_deleted),

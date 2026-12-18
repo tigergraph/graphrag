@@ -1,0 +1,18 @@
+CREATE OR REPLACE DISTRIBUTED QUERY record_comments(VERTEX record, INT max_comments = 200) {
+    // The comments of one connector record (a ticket, an issue, a page),
+    // each with its text. A comment's text is stored only in its chunks:
+    // record -(HAS_COMMENT)-> comment -(HAS_CHUNK)-> DocumentChunk
+    // -(HAS_CONTENT)-> Content. The parts come back in chunk order.
+    TYPEDEF TUPLE<INT idx, STRING text> Part;
+    SumAccum<STRING> @text;
+    HeapAccum<Part>(1000, idx ASC) @parts;
+
+    Start = {record};
+    Comments = SELECT c FROM Start:s -(HAS_COMMENT)-> :c LIMIT max_comments;
+    Chunks = SELECT k FROM Comments:c -(HAS_CHUNK)-> DocumentChunk:k;
+    Chunks = SELECT k FROM Chunks:k -(HAS_CONTENT)-> Content:t
+             ACCUM k.@text += t.text;
+    Comments = SELECT c FROM Comments:c -(HAS_CHUNK)-> DocumentChunk:k
+               ACCUM c.@parts += Part(k.idx, k.@text);
+    PRINT Comments AS comments;
+}

@@ -9,7 +9,7 @@ reset the checkpoint, whether secrets are saved) comes from the definition.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from common.config import validate_graphname
 from connectors.source_file import ensure_unique_source_id, load_document, replace_key
@@ -22,9 +22,17 @@ MASKED_SECRET = "********"
 
 
 class SourceStore:
-    def __init__(self, definition: ConnectorDefinition, config_root: str = "configs/graph_configs"):
+    def __init__(
+        self,
+        definition: ConnectorDefinition,
+        config_root: str = "configs/graph_configs",
+        *,
+        upgrade: Callable[[dict], dict] | None = None,
+    ):
         self.definition = definition
         self.config_root = Path(config_root)
+        # Turns an entry saved by an older version into the current form.
+        self._upgrade = upgrade
 
     @property
     def file_key(self) -> str:
@@ -39,6 +47,8 @@ class SourceStore:
         if not path.exists():
             return []
         entries = load_document(path).get(self.file_key) or []
+        if self._upgrade is not None:
+            entries = [self._upgrade(dict(entry)) for entry in entries]
         sources = [DataSource.model_validate(entry) for entry in entries]
         ids = [source.id for source in sources]
         if len(ids) != len(set(ids)):
@@ -152,8 +162,7 @@ class SourceStore:
             raise ValueError(f"unknown connection field {unknown[0]!r}")
         cleaned: dict[str, Any] = {}
         for name, field in fields.items():
-            value = connection.get(name)
-            text = "" if value is None else str(value).strip()
+            text = field.clean(connection.get(name)) if not field.secret else str(connection.get(name) or "").strip()
             if field.kind == "email" and text and "@" not in text:
                 raise ValueError(f"{name} must be an email address")
             if field.kind == "url" and text and not text.startswith("https://"):

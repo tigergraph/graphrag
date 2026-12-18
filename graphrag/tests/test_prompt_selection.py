@@ -12,7 +12,8 @@ from connectors.jira.schema import jira_schema_proposal
 from connectors.confluence import prompts as confluence_prompts
 from connectors.confluence.schema import confluence_schema_proposal
 from connectors.zendesk import prompts as zendesk_prompts
-from connectors.zendesk.schema import zendesk_schema_proposal
+from connectors.framework import schema as framework_schema
+from connectors.framework.definition import load_builtin
 from connectors.prompt_selection import (
     agent_guidance,
     allows_type,
@@ -49,7 +50,7 @@ def test_jira_guidance_names_only_the_installed_schema(step):
 @pytest.mark.parametrize("step", ["planner", "query", "answer"])
 def test_zendesk_guidance_names_only_the_installed_schema(step):
     texts = [zendesk_prompts.GUIDANCE[step], zendesk_prompts.JIRA_PAIR[step]]
-    proposal = zendesk_schema_proposal({"JiraIssue"})
+    proposal = framework_schema.proposal(load_builtin("zendesk"), {"JiraIssue"})
     vertices = {v.name for v in proposal.vertices} | {"JiraIssue"}
     edges = {e.name for e in proposal.edges}
     for text in texts:

@@ -106,6 +106,11 @@ def fake_graphrag_tools_module():
         "schema_rep": "Person(name)", "vertex_types": ["Person"], "edge_types": [], "schema_version": 1}}
     mod.structural_retrieve = lambda ctx, q: {"ok": True, "summary": "1 row",
                                               "context": {"result": [{"n": 3}]}, "query": "getVertexCount('Person')"}
+    # record_comments is offered only on graphs with comment edges.
+    mod.record_comments_available = lambda ctx: bool(getattr(ctx, "has_comments", False))
+    mod.record_comments = lambda ctx, record_type, record_id, max_comments=None: {
+        "ok": True, "summary": "1 comment(s)",
+        "context": {"comments": [{"id": "c1", "text": "Restarted the service."}]}}
     pkg = types.ModuleType("tools")
     pkg.graphrag_tools = mod
     pkg.__path__ = []
@@ -426,6 +431,15 @@ class TestTools(_Base):
         self.assertIn("run_installed_query", names["tigergraph"])
         env2 = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn()), allow_installed_queries=False)
         self.assertNotIn("run_installed_query", [t.name for t in build_tools(env2)["tigergraph"]])
+
+    def test_record_comments_only_on_graphs_with_comment_edges(self):
+        off = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn(), graphrag_cfg={}))
+        self.assertNotIn("record_comments", [t.name for t in build_tools(off)["graphrag"]])
+        on = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn(), graphrag_cfg={}, has_comments=True))
+        tool = next(t for t in build_tools(on)["graphrag"] if t.name == "record_comments")
+        out = json.loads(tool.invoke({"record_type": "ZendeskTicket", "record_id": "t1"}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["comments"][0]["text"], "Restarted the service.")
 
     def test_keyword_search_only_when_turned_on_for_the_graph(self):
         off = ToolEnv(graph_ctx=SimpleNamespace(conn=FakeConn(), graphrag_cfg={}))

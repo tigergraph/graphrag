@@ -71,6 +71,12 @@ class KeywordSearchArgs(BaseModel):
     top_k: Optional[int] = Field(default=None, description="Max chunks to return; raise on thin results.")
 
 
+class RecordCommentsArgs(BaseModel):
+    record_type: str = Field(description="Vertex type of the record, e.g. ZendeskTicket.")
+    record_id: str = Field(description="The record's vertex id, as a structural query returned it.")
+    max_comments: Optional[int] = Field(default=None, description="Most comments to return (default 200).")
+
+
 class CommunitySearchArgs(BaseModel):
     question: str = Field(description="The query to search for.")
     top_k: Optional[int] = Field(default=None, description="Max community summaries to return.")
@@ -100,6 +106,7 @@ class ToolSpec:
 _TOOLS: dict[str, ToolSpec] = {}
 
 KEYWORD_SEARCH_TOOL = "graphrag__keyword_search"
+RECORD_COMMENTS_TOOL = "graphrag__record_comments"
 
 
 def _register(name: str, description: str, args_model: Type[BaseModel], fn: Callable) -> None:
@@ -157,6 +164,8 @@ def _merged_specs(ctx) -> dict:
     merged = dict(_TOOLS)
     if not _keyword_search_enabled(ctx):
         merged.pop(KEYWORD_SEARCH_TOOL, None)
+    if ctx is None or not gt.record_comments_available(ctx):
+        merged.pop(RECORD_COMMENTS_TOOL, None)
     if ctx is None:
         return merged
     merged.update(_ctx_external_tools(ctx))
@@ -206,6 +215,14 @@ _register(
     "graphrag__community_search",
     "Search thematic community summaries. Use for broad / aggregative / 'overall' questions.",
     CommunitySearchArgs, gt.community_search,
+)
+
+_register(
+    RECORD_COMMENTS_TOOL,
+    "Read the comments of one ticket, issue or page with their text, oldest first. "
+    "Comment text is not in comment attributes, so use this after a structural query "
+    "found the record, when the answer depends on what its comments say.",
+    RecordCommentsArgs, gt.record_comments,
 )
 
 def tool_names(ctx=None) -> list[str]:

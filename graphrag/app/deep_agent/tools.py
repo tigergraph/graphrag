@@ -182,6 +182,13 @@ class _CommunityArgs(_SearchArgs):
                                            "(1-5); higher levels are broader themes.")
 
 
+class _RecordCommentsArgs(BaseModel):
+    record_type: str = Field(description="Vertex type of the record, e.g. ZendeskTicket.")
+    record_id: str = Field(description="The record's vertex id, as query_graph returned it.")
+    max_comments: Optional[int] = Field(default=None, description="Most comments to return "
+                                        "(default 200).")
+
+
 def _passages(context: Any) -> Dict[str, str]:
     from common.utils.retrieval_stats import retrieved_entries
     result = context.get("result") if isinstance(context, dict) else None
@@ -274,6 +281,17 @@ def _graphrag_tools(env: ToolEnv) -> List[BaseTool]:
                          lambda: _search_output(env, gt.community_search(
                              ctx, query, top_k=top_k, community_level=community_level)))
 
+    def record_comments(record_type: str, record_id: str, max_comments: Optional[int] = None) -> str:
+        def body():
+            out = gt.record_comments(ctx, record_type, record_id, max_comments=max_comments)
+            view = {"ok": bool(out.get("ok")), "summary": out.get("summary", "")}
+            if out.get("ok"):
+                view["comments"] = out["context"]["comments"]
+            return view
+        return _run_tool(env, "record_comments", "Reading the comments",
+                         {"record_type": record_type, "record_id": record_id,
+                          "max_comments": max_comments}, body)
+
     tools = [
         StructuredTool.from_function(
             get_graph_schema, name="get_graph_schema", args_schema=_NoArgs,
@@ -303,6 +321,13 @@ def _graphrag_tools(env: ToolEnv) -> List[BaseTool]:
             description="Search the summaries of entity communities. For broad, thematic or "
                         "'overall' questions about the whole corpus."),
     ]
+    if gt.record_comments_available(ctx):
+        tools.append(StructuredTool.from_function(
+            record_comments, name="record_comments", args_schema=_RecordCommentsArgs,
+            description="Read the comments of one ticket, issue or page with their text, "
+                        "oldest first. Comment text is not in comment attributes, so use "
+                        "this after query_graph found the record, when the answer depends "
+                        "on what its comments say."))
     if keyword_search_enabled(env):
         tools.append(StructuredTool.from_function(
             keyword_search, name="keyword_search", args_schema=_SearchArgs,
@@ -707,7 +732,8 @@ def _mcp_tools(env: ToolEnv, external: Dict[str, Any],
 # --------------------------------------------------------------------------
 
 GRAPHRAG_TOOL_NAMES = ("get_graph_schema", "query_graph", "hybrid_search", "similarity_search",
-                       "contextual_search", "keyword_search", "community_search")
+                       "contextual_search", "keyword_search", "community_search",
+                       "record_comments")
 
 
 def with_user_question(step_question: str, user_question: str) -> str:

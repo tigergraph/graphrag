@@ -1,0 +1,312 @@
+{
+ "1001": {
+  "comments": [
+   {
+    "chunks": [
+     [
+      "zendesk:acme:comment:1:chunk:0:f8ed1fe54d96",
+      "1001\nAnn Customer\nCustomer cannot log in."
+     ]
+    ],
+    "content_hash": "462b8bb5fa9664673a0533deb0bb67a3c68c93bc8a9f400c7e2e71c7420f03f6",
+    "vertex_id": "zendesk:acme:comment:1"
+   },
+   {
+    "chunks": [
+     [
+      "zendesk:acme:comment:2:chunk:0:a92841aa2069",
+      "1001\nNo Mail\nChecking SSO logs"
+     ]
+    ],
+    "content_hash": "670352e88ca9e331d0bb89e556099f0c85afd8f51aedc6d5603f92d885df1aa5",
+    "vertex_id": "zendesk:acme:comment:2"
+   }
+  ],
+  "content_hash": "a3cbbbac6c33be29e8479162e5e26d19bbfec49f1e01cdaab5cc1ee46989f1c3",
+  "edges": [
+   [
+    "Organization",
+    "organization:acme.com",
+    "member",
+    "Person",
+    "person:ann@acme.com"
+   ],
+   [
+    "Person",
+    "person:ann@acme.com",
+    "requested",
+    "ZendeskTicket",
+    "zendesk:acme:ticket:1001"
+   ],
+   [
+    "Person",
+    "person:bob@support.example",
+    "assigned",
+    "ZendeskTicket",
+    "zendesk:acme:ticket:1001"
+   ],
+   [
+    "ZendeskChange",
+    "zendesk:acme:change:5001:assignee",
+    "changed",
+    "Person",
+    "person:bob@support.example"
+   ],
+   [
+    "ZendeskChange",
+    "zendesk:acme:change:5001:status",
+    "changed",
+    "Person",
+    "person:bob@support.example"
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:1",
+    "authored",
+    "Person",
+    "person:ann@acme.com"
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:2",
+    "authored",
+    "Person",
+    "zendesk:acme:user:13"
+   ]
+  ],
+  "ticket_chunks": [
+   [
+    "zendesk:acme:ticket:1001:chunk:0:d15b04498046",
+    "1001\nLogin fails\nCustomer cannot log in.\nhttps://acme.zendesk.com/api/v2/tickets/1001.json"
+   ]
+  ],
+  "vertex_id": "zendesk:acme:ticket:1001",
+  "vertices": [
+   [
+    "ZendeskTicket",
+    "zendesk:acme:ticket:1001",
+    {
+     "content_hash": "a3cbbbac6c33be29e8479162e5e26d19bbfec49f1e01cdaab5cc1ee46989f1c3",
+     "created": "2026-01-01T09:00:00Z",
+     "custom_fields": "9: eu, Tier: gold",
+     "description": "Customer cannot log in.",
+     "followup_ids": "2002",
+     "group_name": "Tier 2",
+     "priority": "high",
+     "problem_id": "",
+     "source_ticket_id": "900",
+     "status": "open",
+     "subject": "Login fails",
+     "tags": "login, sso",
+     "ticket_id": "1001",
+     "ticket_type": "incident",
+     "updated": "2026-01-02T10:00:00Z",
+     "url": "https://acme.zendesk.com/api/v2/tickets/1001.json"
+    }
+   ],
+   [
+    "Person",
+    "person:ann@acme.com",
+    {
+     "display_name": "Ann Customer",
+     "email": "ann@acme.com"
+    }
+   ],
+   [
+    "Organization",
+    "organization:acme.com",
+    {
+     "domain": "acme.com",
+     "name": "Acme"
+    }
+   ],
+   [
+    "Person",
+    "person:bob@support.example",
+    {
+     "display_name": "Bob Agent",
+     "email": "bob@support.example"
+    }
+   ],
+   [
+    "Person",
+    "person:ann@acme.com",
+    {
+     "display_name": "Ann Customer",
+     "email": "ann@acme.com"
+    }
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:1",
+    {
+     "author_role": "end-user",
+     "body": "Customer cannot log in.",
+     "comment_id": "1",
+     "content_hash": "462b8bb5fa9664673a0533deb0bb67a3c68c93bc8a9f400c7e2e71c7420f03f6",
+     "created": "2026-01-01T09:00:00Z",
+     "ticket_id": "1001",
+     "visibility": "public"
+    }
+   ],
+   [
+    "Attachment",
+    "zendesk:acme:attachment:77",
+    {
+     "content_url": "https://x/77",
+     "file_name": "screen.png",
+     "parent_id": "1001"
+    }
+   ],
+   [
+    "Person",
+    "zendesk:acme:user:13",
+    {
+     "display_name": "No Mail"
+    }
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:2",
+    {
+     "author_role": "agent",
+     "body": "Checking SSO logs",
+     "comment_id": "2",
+     "content_hash": "670352e88ca9e331d0bb89e556099f0c85afd8f51aedc6d5603f92d885df1aa5",
+     "created": "2026-01-01T10:00:00Z",
+     "ticket_id": "1001",
+     "visibility": "internal"
+    }
+   ],
+   [
+    "ZendeskChange",
+    "zendesk:acme:change:5001:status",
+    {
+     "change_id": "5001:status",
+     "created": "2026-01-01T11:00:00Z",
+     "field": "status",
+     "from_value": "new",
+     "ticket_id": "1001",
+     "to_value": "open"
+    }
+   ],
+   [
+    "Person",
+    "person:bob@support.example",
+    {
+     "display_name": "Bob Agent",
+     "email": "bob@support.example"
+    }
+   ],
+   [
+    "ZendeskChange",
+    "zendesk:acme:change:5001:assignee",
+    {
+     "change_id": "5001:assignee",
+     "created": "2026-01-01T11:00:00Z",
+     "field": "assignee",
+     "from_value": "",
+     "ticket_id": "1001",
+     "to_value": "12"
+    }
+   ],
+   [
+    "Person",
+    "person:bob@support.example",
+    {
+     "display_name": "Bob Agent",
+     "email": "bob@support.example"
+    }
+   ]
+  ]
+ },
+ "1002": {
+  "comments": [
+   {
+    "chunks": [
+     [
+      "zendesk:acme:comment:4:chunk:0:8ac654b5e373",
+      "1002\nExport takes an hour"
+     ]
+    ],
+    "content_hash": "6749e7cfce43ed64168bb3e7f604fea2ce39bad26021c58ad4056be23dcef0e2",
+    "vertex_id": "zendesk:acme:comment:4"
+   }
+  ],
+  "content_hash": "590d888716b1fd6045903de25e8721504f12f55f359c4d484f38a00d830c80c5",
+  "edges": [
+   [
+    "Person",
+    "zendesk:acme:user:99",
+    "requested",
+    "ZendeskTicket",
+    "zendesk:acme:ticket:1002"
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:4",
+    "authored",
+    "Person",
+    "zendesk:acme:user:99"
+   ]
+  ],
+  "ticket_chunks": [
+   [
+    "zendesk:acme:ticket:1002:chunk:0:736bbd3e94e0",
+    "1002\nExport slow\nhttps://acme.zendesk.com/agent/tickets/1002"
+   ]
+  ],
+  "vertex_id": "zendesk:acme:ticket:1002",
+  "vertices": [
+   [
+    "ZendeskTicket",
+    "zendesk:acme:ticket:1002",
+    {
+     "content_hash": "590d888716b1fd6045903de25e8721504f12f55f359c4d484f38a00d830c80c5",
+     "created": "2026-01-01T09:00:00Z",
+     "custom_fields": "",
+     "description": "",
+     "followup_ids": "",
+     "group_name": "",
+     "priority": "",
+     "problem_id": "",
+     "source_ticket_id": "",
+     "status": "pending",
+     "subject": "Export slow",
+     "tags": "",
+     "ticket_id": "1002",
+     "ticket_type": "",
+     "updated": "2026-01-03T10:00:00Z",
+     "url": "https://acme.zendesk.com/agent/tickets/1002"
+    }
+   ],
+   [
+    "Person",
+    "zendesk:acme:user:99",
+    {
+     "display_name": ""
+    }
+   ],
+   [
+    "Person",
+    "zendesk:acme:user:99",
+    {
+     "display_name": ""
+    }
+   ],
+   [
+    "ZendeskComment",
+    "zendesk:acme:comment:4",
+    {
+     "author_role": "",
+     "body": "Export takes an hour",
+     "comment_id": "4",
+     "content_hash": "6749e7cfce43ed64168bb3e7f604fea2ce39bad26021c58ad4056be23dcef0e2",
+     "created": "",
+     "ticket_id": "1002",
+     "visibility": "public"
+    }
+   ]
+  ]
+ }
+}

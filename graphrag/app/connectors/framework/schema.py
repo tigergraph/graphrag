@@ -13,15 +13,56 @@ Besides the definition's own vertices and edges, every connector gets:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from common.db.schema_utils import SchemaProposal, apply_proposal, read_existing_schema
+import common
+from common.db.schema_utils import SchemaProposal, apply_proposal, gsql_output_error, read_existing_schema
 from connectors.schema_reuse import can_reuse_vertex
 from connectors.schema_status import attribute_types, evaluate_proposal
 
 from .definition import ConnectorDefinition
 
 HAS_CHUNK = "HAS_CHUNK"
+HAS_COMMENT = "HAS_COMMENT"
+
+# Queries a connector graph gets with its schema, and when: record_comments
+# reads a record's comments with their text, for any connector whose
+# children hang off the root by HAS_COMMENT.
+RECORD_COMMENTS = "record_comments"
+_QUERY_DIR = Path(common.__file__).resolve().parent / "gsql" / "connectors"
+
+
+def queries(definition: ConnectorDefinition) -> list[str]:
+    """The bundled queries this connector's schema needs."""
+    if any(child.parent_edge == HAS_COMMENT for child in definition.children()):
+        return [RECORD_COMMENTS]
+    return []
+
+
+def installed_queries(conn) -> set[str] | None:
+    """Names of the queries installed on the graph, or None if unknown."""
+    try:
+        endpoints = conn.getInstalledQueries() or {}
+    except Exception:
+        return None
+    return {str(endpoint).rstrip("/").rsplit("/", 1)[-1] for endpoint in endpoints}
+
+
+def install_queries(conn, graphname: str, names: list[str]) -> list[str]:
+    """Create and install the named bundled queries; returns their names."""
+    from common.db.query_install import install_query_set
+
+    if not names:
+        return []
+    for name in names:
+        body = (_QUERY_DIR / f"{name}.gsql").read_text()
+        out = conn.gsql(f"USE GRAPH {graphname}\nBEGIN\n{body}\nEND\n")
+        error = gsql_output_error(out) if isinstance(out, str) else None
+        if error:
+            raise RuntimeError(f"Query {name} did not compile: {error[:400]}")
+    install_query_set(conn, list(names))
+    return list(names)
 
 
 def proposal(definition: ConnectorDefinition, existing_vertices: set[str] | None = None) -> SchemaProposal:
@@ -64,7 +105,15 @@ def contains_pairs(definition: ConnectorDefinition) -> tuple[tuple[str, str, str
 def status(conn, definition: ConnectorDefinition) -> dict[str, Any]:
     """installed, incomplete, not_installed, conflict or not_initialized."""
     existing = read_existing_schema(conn)
-    return evaluate_proposal(conn, proposal(definition, existing.vertex_types), contains_pairs(definition))
+    result = evaluate_proposal(conn, proposal(definition, existing.vertex_types), contains_pairs(definition))
+    wanted = queries(definition)
+    if wanted and result["status"] == "installed":
+        installed = installed_queries(conn)
+        missing = [name for name in wanted if installed is not None and name not in installed]
+        if missing:
+            result["missing"]["queries"] = missing
+            result["status"] = "incomplete"
+    return result
 
 
 def drop_reused_vertices(schema: SchemaProposal, conn) -> list[str]:
@@ -93,4 +142,11 @@ def install(conn, graphname: str, definition: ConnectorDefinition) -> dict[str, 
     existing = read_existing_schema(conn)
     schema = proposal(definition, existing.vertex_types)
     reused = drop_reused_vertices(schema, conn)
-    return apply_proposal(conn, graphname, schema, link_vertices=reused)
+    result = apply_proposal(conn, graphname, schema, link_vertices=reused)
+    wanted = queries(definition)
+    if wanted:
+        installed = installed_queries(conn) or set()
+        missing = [name for name in wanted if name not in installed]
+        result = dict(result or {})
+        result["queries_installed"] = install_queries(conn, graphname, missing)
+    return result

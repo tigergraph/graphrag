@@ -47,7 +47,7 @@ def demo_definition(**overrides) -> ConnectorDefinition:
             {
                 "name": "DemoTicket",
                 "role": "root",
-                "id_template": "demo:{site}:ticket:{id}",
+                "id_template": "demo:{$conn.site}:ticket:{id}",
                 "key_attribute": "ticket_id",
                 "has_text": True,
                 "attributes": [
@@ -59,7 +59,7 @@ def demo_definition(**overrides) -> ConnectorDefinition:
             {
                 "name": "DemoComment",
                 "role": "child",
-                "id_template": "demo:{site}:comment:{id}",
+                "id_template": "demo:{$conn.site}:comment:{id}",
                 "parent_edge": "HAS_COMMENT",
                 "has_text": True,
                 "attributes": [{"name": "comment_id"}, {"name": "ticket_id"}],
@@ -113,7 +113,7 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual([child.name for child in definition.children()], ["DemoComment"])
         self.assertEqual(definition.secret_fields(), ["api_token"])
         self.assertEqual(definition.locked_fields(), ["site"])
-        self.assertEqual(definition.vertex_id("DemoTicket", site="acme", id="7"), "demo:acme:ticket:7")
+        self.assertEqual(definition.vertex_id("DemoTicket", {"id": "7"}, conn={"site": "acme"}), "demo:acme:ticket:7")
         self.assertEqual(definition.record("DemoComment").ctype, "democomment")
 
     def test_a_comment_with_text_cannot_keep_a_body_attribute(self):
@@ -429,6 +429,20 @@ class FakeGraph:
         self.vertices: dict[str, dict[str, dict]] = {}
         self.edges: set[tuple[str, str, str, str, str]] = set()
         self.fail_upsert_of: set[str] = set()
+        self.edge_type_names: set[str] = set()
+
+    def edge_types(self):
+        return set(self.edge_type_names)
+
+    def existing(self, vertex_type, vertex_ids):
+        stored = self.vertices.get(vertex_type, {})
+        return {vid for vid in vertex_ids if vid in stored}
+
+    def sources_with_edge(self, vertex_type, edge_type, prefix):
+        return {e[1] for e in self.edges if e[0] == vertex_type and e[2] == edge_type and e[1].startswith(prefix)}
+
+    def delete_edges(self, vertex_type, vertex_id, edge_type):
+        self.edges = {e for e in self.edges if not (e[0] == vertex_type and e[1] == vertex_id and e[2] == edge_type)}
 
     def stored_hashes(self, vertex_type, vertex_ids):
         stored = self.vertices.get(vertex_type, {})

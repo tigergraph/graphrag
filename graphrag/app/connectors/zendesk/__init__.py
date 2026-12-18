@@ -1,6 +1,4 @@
-"""Zendesk connector.
+"""Zendesk guidance text, until guidance comes from the connector definition.
 
-Router-facing operations are ``config_model``, ``schema_status``,
-``install_schema``, ``test_connection``, and ``sync`` in
-``connectors.zendesk.service``.
+The connector itself is connectors/definitions/zendesk.json.
 """

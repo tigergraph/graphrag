@@ -29,8 +29,9 @@ from connectors.confluence.service import test_connection as check_connection
 from connectors.confluence.state import ConfluenceSourceStore
 from connectors.jira.state import JiraSourceStore
 from connectors.schema_reuse import can_reuse_vertex, must_remain_separate
-from connectors.zendesk.config import ZendeskDataSource
-from connectors.zendesk.state import ZendeskSourceStore
+from connectors.framework.definition import load_builtin
+from connectors.framework.source import DataSource
+from connectors.framework.store import SourceStore
 
 
 def source(**overrides) -> ConfluenceDataSource:
@@ -382,14 +383,15 @@ def test_rejected_credentials_name_the_token(monkeypatch):
 
 def test_source_ids_cannot_collide_and_the_token_is_not_stored(tmp_path):
     jira_store = JiraSourceStore(str(tmp_path))
-    zendesk_store = ZendeskSourceStore(str(tmp_path))
+    zendesk_store = SourceStore(load_builtin("zendesk"), str(tmp_path))
     confluence_store = ConfluenceSourceStore(str(tmp_path))
     jira_store.upsert("TestGraph", jira_source())
     zendesk_store.upsert(
         "TestGraph",
-        ZendeskDataSource.model_validate(
+        DataSource.model_validate(
             {
                 "id": "zendesk-acme",
+                "type": "zendesk",
                 "display_name": "Acme Zendesk",
                 "connection": {
                     "subdomain": "acme",

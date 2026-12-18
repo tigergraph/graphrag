@@ -414,6 +414,72 @@ def community_search(
     return _unstructured_result("GraphRAG_Community_Vector_Search", step)
 
 
+# --------------------------------------------------------------------------
+# Connector records
+# --------------------------------------------------------------------------
+
+RECORD_COMMENTS_QUERY = "record_comments"
+COMMENT_EDGE = "HAS_COMMENT"
+_MAX_COMMENTS = 1000
+
+
+def record_comments_available(ctx: GraphRAGToolContext) -> bool:
+    """True when the graph holds connector records with comments (the
+    HAS_COMMENT edge exists). Checked once per request."""
+    cached = getattr(ctx, "_record_comments_available", None)
+    if cached is None:
+        try:
+            cached = COMMENT_EDGE in set(ctx.conn.getEdgeTypes() or [])
+        except Exception:
+            cached = False
+        try:
+            setattr(ctx, "_record_comments_available", cached)
+        except Exception:
+            pass
+    return bool(cached)
+
+
+def record_comments(ctx: GraphRAGToolContext, record_type: str, record_id: str,
+                    max_comments: Optional[int] = None) -> dict:
+    """The comments of one connector record (a ticket, an issue, a page) with
+    their text, oldest first. A comment's text is stored only in its chunks,
+    so a structured query sees the comment but not what it says."""
+    record_type = (record_type or "").strip()
+    record_id = (record_id or "").strip()
+    if not record_type or not record_id:
+        return _empty("record_comments needs the record's vertex type and vertex id.")
+    limit = max(1, min(int(max_comments or 200), _MAX_COMMENTS))
+    ctx.emit("Reading the comments")
+    try:
+        result = ctx.conn.runInstalledQuery(
+            RECORD_COMMENTS_QUERY, {"record": (record_id, record_type), "max_comments": limit}
+        )
+    except Exception as exc:
+        logger.warning(f"record_comments failed for {record_type} {record_id}: {exc}")
+        return _empty(f"Could not read the comments of {record_type} {record_id}: {str(exc)[:300]}")
+    rows = []
+    for block in result or []:
+        if isinstance(block, dict):
+            rows.extend(block.get("comments") or [])
+    comments = []
+    for row in rows:
+        attributes = dict(row.get("attributes") or {})
+        parts = attributes.pop("@parts", None) or []
+        attributes = {key: value for key, value in attributes.items() if not key.startswith("@")}
+        text = "\n".join(
+            str(part.get("text") or "")
+            for part in sorted(parts, key=lambda part: part.get("idx") or 0)
+        ).strip()
+        comments.append({"id": row.get("v_id"), "type": row.get("v_type"), **attributes, "text": text})
+    comments.sort(key=lambda comment: (str(comment.get("created") or ""), str(comment.get("id") or "")))
+    if not comments:
+        return _empty(f"{record_type} {record_id} has no comments in the graph.")
+    return _ok(
+        f"{len(comments)} comment(s) of {record_type} {record_id}.",
+        {"record": {"type": record_type, "id": record_id}, "comments": comments},
+    )
+
+
 def _unstructured_result(query_name: str, step) -> dict:
     result = step[0] if isinstance(step, (list, tuple)) and step else step
     retrieved = result.get("final_retrieval") if isinstance(result, dict) else None

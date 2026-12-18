@@ -70,6 +70,8 @@ class RecordBundle:
     children: dict[str, list[str]] = field(default_factory=dict)
     updated: datetime | None = None
     complete: bool = True
+    # Set when the record could not be read; the engine marks it failed.
+    error: str | None = None
 
 
 def content_hash(payload: Any) -> str:

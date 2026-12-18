@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .rest_spec import EdgeMap, RecordMap, RestSpec
+
 DEFINITIONS_DIR = Path(__file__).resolve().parent.parent / "definitions"
 
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
@@ -33,6 +35,31 @@ class ConnectionField(BaseModel):
     # A locked field cannot change once the source has been used, so the
     # records it wrote never get mixed with another account's.
     locked: bool = False
+    # Clean-up applied when a source is saved: lowercase, then drop a
+    # suffix (".zendesk.com" from "acme.zendesk.com"), then check the value
+    # against ``pattern``; ``hint`` is the error text when it does not match.
+    placeholder: str = ""
+    lowercase: bool = False
+    strip_suffix: str = ""
+    pattern: str = ""
+    hint: str = ""
+
+    @field_validator("pattern")
+    @classmethod
+    def valid_pattern(cls, value: str) -> str:
+        if value:
+            re.compile(value)
+        return value
+
+    def clean(self, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        if self.lowercase:
+            text = text.lower()
+        if self.strip_suffix and text.lower().endswith(self.strip_suffix.lower()):
+            text = text[: -len(self.strip_suffix)]
+        if text and self.pattern and not re.fullmatch(self.pattern, text):
+            raise ValueError(self.hint or f"{self.name} is not valid")
+        return text
 
     @property
     def secret(self) -> bool:
@@ -64,7 +91,9 @@ class RecordSpec(BaseModel):
     name: str
     role: Literal["root", "child", "entity"]
     description: str = ""
-    id_template: str
+    # The vertex id (template); a list gives the first that renders without
+    # an empty placeholder (a person by email, else by account id).
+    id_template: str | list[str]
     # The attribute that holds the source's own id for the record. The
     # engine reads it to fetch a record again after a failed write.
     key_attribute: str | None = None
@@ -72,6 +101,8 @@ class RecordSpec(BaseModel):
     has_text: bool = False
     ctype: str | None = None
     parent_edge: str | None = None
+    # How the REST adapter reads this record from the source's replies.
+    map: RecordMap | None = None
 
     @field_validator("name")
     @classmethod
@@ -125,6 +156,11 @@ class EdgeSpec(BaseModel):
     # Written only when this vertex type exists on the graph, for links to
     # another connector's records (a Zendesk ticket naming a Jira issue).
     requires_type: str | None = None
+    # The id of the target when it belongs to another connector, so this
+    # connector names it without importing that one.
+    target_id_template: str | None = None
+    # Where the REST adapter finds this edge in the source's replies.
+    map: list[EdgeMap] = Field(default_factory=list)
 
 
 class CheckpointSpec(BaseModel):
@@ -147,6 +183,7 @@ class FilterSpec(BaseModel):
 
     name: str
     label: str = ""
+    placeholder: str = ""
     path: str = ""
     op: Literal["in", "include_exclude", "range", "query"]
     value_kind: Literal["string", "email", "date", "enum", "text"] = "string"
@@ -185,6 +222,8 @@ class ConnectorDefinition(BaseModel):
     scope_resets_checkpoint: list[str] | Literal["all"] = "all"
     # Text for HTTP errors, by status code, shown in the UI.
     errors: dict[int, str] = Field(default_factory=dict)
+    # How to call the source and read its replies (the REST adapter).
+    api: RestSpec | None = None
     guidance: dict[str, Any] = Field(default_factory=dict)
     ui: dict[str, Any] = Field(default_factory=dict)
 
@@ -251,10 +290,17 @@ class ConnectorDefinition(BaseModel):
     def vertex_types(self) -> list[str]:
         return [record.name for record in self.records]
 
-    def vertex_id(self, record_name: str, **values: Any) -> str:
+    def edge(self, name: str) -> EdgeSpec:
+        for spec in self.edges:
+            if spec.name == name:
+                return spec
+        raise KeyError(name)
+
+    def vertex_id(self, record_name: str, item: Any = None, **variables: Any) -> str:
         """The vertex id of a record from its definition's template."""
-        template = self.record(record_name).id_template
-        return template.format(**values)
+        from .expr import Scope, render_id
+
+        return render_id(self.record(record_name).id_template, Scope(item, variables))
 
 
 def builtin_types() -> list[str]:
