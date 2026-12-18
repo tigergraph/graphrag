@@ -80,10 +80,13 @@ _RECHECK_SECONDS = 60
 _EPOCH_SLACK_SECONDS = 120
 _INDEX_FILE = "keyword_index.npz"
 # Chunks added by later checks, one JSON line per check. The full index is
-# written again when this file would pass _DELTA_SHARE of the base file's
-# size, so the cost of saving stays in proportion to what was added.
+# written again when this file would hold more than _DELTA_SHARE of the full
+# file's chunks, so the cost of saving stays in proportion to what was added.
 _DELTA_FILE = "keyword_index.added.jsonl"
-_DELTA_SHARE = 0.25
+# Counted in chunks: an appended chunk takes several times the bytes of a
+# chunk in the compressed full file, so a byte share would write the full
+# file again after a few percent of growth.
+_DELTA_SHARE = 0.1
 # Files of earlier formats, removed when the index is saved.
 _OLD_FILES = ("keyword_index.json.gz",)
 # What a saved index holds besides the tokenizer; change it when _load
@@ -101,8 +104,9 @@ _MAX_NAMES = 3
 
 def _postings_from(bags: list[tuple[str, int, dict[str, int]]], terms: dict[str, int],
                    first_pos: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``(term rows, chunk positions, counts)`` of ``bags``, sorted by term
-    row and, within a term, by position. ``terms`` gets the new terms."""
+    """``(term rows, chunk positions, counts)`` of ``bags`` as int32 arrays,
+    sorted by term row and, within a term, by position. ``terms`` gets the
+    new terms."""
     rows, positions, counts = array("i"), array("i"), array("i")
     for i, (_, _, bag) in enumerate(bags):
         pos = first_pos + i
@@ -113,15 +117,31 @@ def _postings_from(bags: list[tuple[str, int, dict[str, int]]], terms: dict[str,
             rows.append(row)
             positions.append(pos)
             counts.append(tf)
-    r = np.frombuffer(rows, dtype=np.intc).astype(np.int64)
+    r = np.frombuffer(rows, dtype=np.intc).astype(np.int32)
     order = np.argsort(r, kind="stable")
     return (r[order], np.frombuffer(positions, dtype=np.intc).astype(np.int32)[order],
             np.frombuffer(counts, dtype=np.intc).astype(np.int32)[order])
 
 
+def _runs(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The distinct values of the sorted ``rows`` and how often each occurs."""
+    if not len(rows):
+        return rows, np.zeros(0, dtype=np.int64)
+    starts = np.flatnonzero(np.concatenate(([True], rows[1:] != rows[:-1])))
+    return rows[starts], np.diff(np.append(starts, len(rows)))
+
+
 def _bags(docs: list[tuple[str, list[str]]]) -> list[tuple[str, int, dict[str, int]]]:
     """``(chunk id, number of terms, {term: count})`` of each document."""
     return [(chunk_id, len(tokens), Counter(tokens)) for chunk_id, tokens in docs]
+
+
+# Chunks analyzed and turned into posting arrays at a time. The term counts
+# of a batch are dropped before the next batch, so a build holds the arrays
+# and one batch, not a dict of counts for every chunk.
+_BUILD_BATCH = 1000
+# Postings of an existing index copied into a merged one at a time.
+_COPY_STEP = 1 << 20
 
 
 @dataclass
@@ -157,7 +177,10 @@ class BM25Index:
     @classmethod
     def build(cls, docs: list[tuple[str, list[str]]],
               epochs: list[int] | None = None) -> "BM25Index":
-        return cls()._with_bags(_bags(docs), epochs)
+        epochs = epochs if epochs is not None else [0] * len(docs)
+        return cls()._with_batches(
+            (_bags(docs[i:i + _BUILD_BATCH]), epochs[i:i + _BUILD_BATCH], None, None)
+            for i in range(0, len(docs), _BUILD_BATCH))
 
     def with_docs(self, docs: list[tuple[str, list[str]]], epochs: list[int],
                   pairs: dict[str, Counter], names: dict[str, Counter]) -> "BM25Index":
@@ -171,42 +194,78 @@ class BM25Index:
                    names: dict[str, Counter] | None = None) -> "BM25Index":
         """A new index with the ``(chunk id, length, {term: count})`` bags
         added; this index does not change."""
+        return self._with_batches([(bags, epochs, pairs, names)])
+
+    def _with_batches(self, batches) -> "BM25Index":
+        """A new index with the chunks of ``batches`` added, an iterable of
+        ``(bags, epochs, pairs, names)``. Each batch becomes posting arrays
+        before the next one is taken, so a generator can drop its term counts.
+        This index does not change."""
         terms = dict(self.terms)
-        new_rows, new_pos, new_tf = _postings_from(bags, terms, len(self.ids))
-        n_terms = len(terms)
-        old_counts = np.zeros(n_terms, dtype=np.int64)
-        old_counts[:len(self.offsets) - 1] = np.diff(self.offsets)
-        new_counts = np.bincount(new_rows, minlength=n_terms).astype(np.int64)
-        offsets = np.zeros(n_terms + 1, dtype=np.int64)
-        np.cumsum(old_counts + new_counts, out=offsets[1:])
-        positions = np.empty(int(offsets[-1]), dtype=np.int32)
-        counts = np.empty(int(offsets[-1]), dtype=np.int32)
-        # Each term keeps its old postings first, then the new ones, so the
-        # positions of a term stay in ascending order.
-        if len(self.positions):
-            old_rows = np.repeat(np.arange(len(self.offsets) - 1), np.diff(self.offsets))
-            dest = np.arange(len(self.positions)) - self.offsets[old_rows] + offsets[old_rows]
-            positions[dest], counts[dest] = self.positions, self.counts
-        if len(new_pos):
-            new_first = np.zeros(n_terms, dtype=np.int64)
-            np.cumsum(new_counts[:-1], out=new_first[1:])
-            dest = (offsets[new_rows] + old_counts[new_rows]
-                    + np.arange(len(new_pos)) - new_first[new_rows])
-            positions[dest], counts[dest] = new_pos, new_tf
-        lengths = np.concatenate([self.lengths,
-                                  np.array([n for _, n, _ in bags], dtype=np.int32)])
+        ids = list(self.ids)
+        parts = []
+        lengths, epochs = [self.lengths], [self.epochs]
+        pair_counts, name_counts = self.pair_counts, self.name_counts
+        for bags, batch_epochs, pairs, names in batches:
+            pair_counts = _merged_counts(pair_counts, pairs or {})
+            name_counts = _merged_counts(name_counts, names or {})
+            if not bags:
+                continue
+            parts.append(_postings_from(bags, terms, len(ids)))
+            ids += [c for c, _, _ in bags]
+            lengths.append(np.array([n for _, n, _ in bags], dtype=np.int32))
+            epochs.append(np.array(batch_epochs if batch_epochs is not None else [0] * len(bags),
+                                   dtype=np.int64))
+        if parts:
+            offsets, positions, counts = self._merged_postings(parts, len(terms))
+        else:
+            offsets, positions, counts = self.offsets, self.positions, self.counts
+        lengths = np.concatenate(lengths)
         index = BM25Index(
-            ids=self.ids + [c for c, _, _ in bags], terms=terms, offsets=offsets,
-            positions=positions, counts=counts, lengths=lengths,
+            ids=ids, terms=terms, offsets=offsets, positions=positions, counts=counts,
+            lengths=lengths,
             avg_length=float(lengths.sum()) / len(lengths) if len(lengths) else 0.0,
-            version=self.version,
-            epochs=np.concatenate([self.epochs, np.array(
-                epochs if epochs is not None else [0] * len(bags), dtype=np.int64)]),
-            pair_counts=_merged_counts(self.pair_counts, pairs or {}),
-            name_counts=_merged_counts(self.name_counts, names or {}),
+            version=self.version, epochs=np.concatenate(epochs),
+            pair_counts=pair_counts, name_counts=name_counts,
         )
         index._set_pairs()
         return index
+
+    def _merged_postings(self, parts: list, n_terms: int):
+        """``(offsets, positions, counts)`` of this index's postings and the
+        ``parts`` from ``_postings_from``, in the order added. ``parts`` is
+        emptied as it is copied."""
+        old_terms = len(self.offsets) - 1
+        totals = np.zeros(n_terms, dtype=np.int64)
+        totals[:old_terms] = np.diff(self.offsets)
+        runs = [_runs(rows) for rows, _, _ in parts]
+        for uniq, size in runs:
+            totals[uniq] += size
+        offsets = np.zeros(n_terms + 1, dtype=np.int64)
+        np.cumsum(totals, out=offsets[1:])
+        positions = np.empty(int(offsets[-1]), dtype=np.int32)
+        counts = np.empty(int(offsets[-1]), dtype=np.int32)
+        # Each term keeps its old postings first, then the new ones in the
+        # order added, so the positions of a term stay in ascending order.
+        # An old posting moves by the new postings of the terms before its own.
+        shift = offsets[:old_terms] - self.offsets[:-1]
+        for lo in range(0, len(self.positions), _COPY_STEP):
+            hi = min(lo + _COPY_STEP, len(self.positions))
+            first = int(np.searchsorted(self.offsets, lo, side="right")) - 1
+            last = int(np.searchsorted(self.offsets, hi - 1, side="right")) - 1
+            sizes = (np.minimum(self.offsets[first + 1:last + 2], hi)
+                     - np.maximum(self.offsets[first:last + 1], lo))
+            dest = np.arange(lo, hi) + np.repeat(shift[first:last + 1], sizes)
+            positions[dest], counts[dest] = self.positions[lo:hi], self.counts[lo:hi]
+        filled = np.zeros(n_terms, dtype=np.int64)
+        filled[:old_terms] = np.diff(self.offsets)
+        for uniq, size in runs:
+            rows, pos, tf = parts.pop(0)
+            rank = np.arange(len(rows)) - np.repeat(np.cumsum(size) - size, size)
+            dest = offsets[rows] + filled[rows] + rank
+            positions[dest], counts[dest] = pos, tf
+            filled[uniq] += size
+        return offsets, positions, counts
 
     def _set_pairs(self) -> None:
         self.abbreviations = {
@@ -443,15 +502,24 @@ class _Entry:
     # reads them again.
     pending: dict[str, int] = field(default_factory=dict)
     updated_at: float = 0.0
-    # The saved base file (its id and size) and the bytes appended to it
-    # since. ``base_id`` None means the next save writes a full file.
+    # The saved full file (its id and chunk count) and the chunks appended to
+    # it since. ``base_id`` None means the next save writes a full file.
     base_id: str | None = None
-    base_bytes: int = 0
-    delta_bytes: int = 0
+    base_chunks: int = 0
+    delta_chunks: int = 0
 
 
 _indexes: dict[str, _Entry] = {}
-_lock = threading.Lock()
+# One lock per graph: a build or check of one graph, which waits on the
+# database, does not hold up searches on another.
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _graph_lock(graphname: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(graphname, threading.Lock())
+
 # Saved indexes of another format are built again.
 _FORMAT = 3
 
@@ -511,28 +579,44 @@ def _save(graphname: str, entry: _Entry) -> None:
         "name_counts": _counts_to_json(index.name_counts),
     }
     path = _index_path(graphname)
+    tmp = f"{path}.tmp"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.tmp"
         with open(tmp, "wb") as f:
             np.savez_compressed(
                 f, meta=np.frombuffer(json.dumps(meta, ensure_ascii=False).encode(), np.uint8),
                 offsets=index.offsets, positions=index.positions, counts=index.counts,
                 lengths=index.lengths, epochs=index.epochs)
         os.replace(tmp, path)
-        entry.base_id, entry.base_bytes, entry.delta_bytes = base_id, os.path.getsize(path), 0
+        entry.base_id, entry.base_chunks, entry.delta_chunks = base_id, len(index), 0
         for name in (_DELTA_FILE, *_OLD_FILES):
             _remove_file(os.path.join(_graph_dir(graphname), name))
     except OSError as e:
         entry.base_id = None
         logger.warning(f"keyword index for {graphname} not saved: {e}")
+        try:
+            _remove_file(tmp)
+        except OSError:
+            pass
 
 
-def _save_added(graphname: str, entry: _Entry, bags: list[tuple[str, int, dict[str, int]]],
-                epochs: list[int], pairs: dict[str, Counter], names: dict[str, Counter]) -> None:
-    """Save chunks added by a check. They are appended as one line to the
-    append file; the full index is written again when the append file would
-    pass ``_DELTA_SHARE`` of the base file's size."""
+def _appends(entry: _Entry, added: int) -> bool:
+    """``added`` chunks can be appended to the saved full file instead of
+    writing it again."""
+    return (entry.base_id is not None
+            and entry.delta_chunks + added <= _DELTA_SHARE * entry.base_chunks)
+
+
+def _save_added(graphname: str, entry: _Entry, batches: list) -> None:
+    """Append the chunks of ``batches`` (as given to ``_with_batches``) as
+    one line to the append file. If the line cannot be written, the next
+    save writes the full index."""
+    bags, epochs, pairs, names = [], [], {}, {}
+    for b, e, p, n in batches:
+        bags += b
+        epochs += e
+        pairs = _merged_counts(pairs, p)
+        names = _merged_counts(names, n)
     line = json.dumps({
         **_meta(entry),
         "base": entry.base_id,
@@ -541,14 +625,10 @@ def _save_added(graphname: str, entry: _Entry, bags: list[tuple[str, int, dict[s
         "pair_counts": _counts_to_json(pairs),
         "name_counts": _counts_to_json(names),
     }, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-    if (entry.base_id is None
-            or entry.delta_bytes + len(line) > _DELTA_SHARE * entry.base_bytes):
-        _save(graphname, entry)
-        return
     try:
         with open(_delta_path(graphname), "ab") as f:
             f.write(line)
-        entry.delta_bytes += len(line)
+        entry.delta_chunks += len(bags)
     except OSError as e:
         entry.base_id = None
         logger.warning(f"keyword index for {graphname}: added chunks not saved: {e}")
@@ -587,7 +667,7 @@ def _load_saved(graphname: str, now: float) -> _Entry | None:
     entry = _Entry(index, meta["chunk_count"], now, meta.get("built_at", now),
                    meta.get("build_seconds", 0.0), int(meta.get("max_epoch") or 0),
                    pending=meta.get("pending") or {}, updated_at=meta.get("updated_at") or 0.0,
-                   base_id=meta.get("base"), base_bytes=os.path.getsize(path))
+                   base_id=meta.get("base"), base_chunks=len(index))
     _apply_saved_additions(graphname, entry)
     logger.info(f"keyword index for {graphname}: loaded {len(entry.index)} chunks from {path}")
     return entry
@@ -606,30 +686,33 @@ def _apply_saved_additions(graphname: str, entry: _Entry) -> None:
         logger.warning(f"keyword index for {graphname}: added chunks unreadable: {e}")
         entry.base_id = None
         return
-    base, complete = entry.base_id, True
-    bags, epochs, pairs, names = [], [], {}, {}
-    for raw in lines:
-        if not raw:
-            continue
-        try:
-            row = json.loads(raw)
-        except ValueError:
-            complete = False
-            break
-        if row.get("base") != base:
-            complete = False
-            continue
-        bags += [(c, n, bag) for c, n, bag in row["docs"]]
-        epochs += row["epochs"]
-        pairs = _merged_counts(pairs, _counts_from_json(row.get("pair_counts") or {}))
-        names = _merged_counts(names, _counts_from_json(row.get("name_counts") or {}))
-        entry.chunk_count = row["chunk_count"]
-        entry.max_epoch = int(row.get("max_epoch") or 0)
-        entry.pending = row.get("pending") or {}
-        entry.updated_at = row.get("updated_at") or entry.updated_at
-        entry.delta_bytes += len(raw) + 1
-    if bags:  # one merge for all lines
-        entry.index = entry.index._with_bags(bags, epochs, pairs, names)
+    base = entry.base_id
+    complete = True
+
+    def batches():
+        nonlocal complete
+        for raw in lines:
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                complete = False
+                return
+            if row.get("base") != base:
+                complete = False
+                continue
+            entry.chunk_count = row["chunk_count"]
+            entry.max_epoch = int(row.get("max_epoch") or 0)
+            entry.pending = row.get("pending") or {}
+            entry.updated_at = row.get("updated_at") or entry.updated_at
+            entry.delta_chunks += len(row["docs"])
+            yield ([(c, n, bag) for c, n, bag in row["docs"]], row["epochs"],
+                   _counts_from_json(row.get("pair_counts") or {}),
+                   _counts_from_json(row.get("name_counts") or {}))
+
+    if any(lines):  # one merge for all lines
+        entry.index = entry.index._with_batches(batches())
     if not complete:
         entry.base_id = None
 
@@ -776,6 +859,17 @@ def _texts_within_limit(conn, chunk_ids: list[str]) -> dict[str, str]:
     return _chunk_texts_one_by_one(conn, chunk_ids)
 
 
+def _analyzed_batches(analyzer: Analyzer, chunk_ids: list[str], texts: dict[str, str],
+                      path_of, epoch_of):
+    """``(bags, epochs, pairs, names)`` of ``chunk_ids`` in batches of
+    ``_BUILD_BATCH``. Each chunk's text is taken out of ``texts`` when its
+    batch is analyzed."""
+    for i in range(0, len(chunk_ids), _BUILD_BATCH):
+        part = chunk_ids[i:i + _BUILD_BATCH]
+        docs, pairs, names = _analyze(analyzer, [(c, path_of(c), texts.pop(c)) for c in part])
+        yield _bags(docs), [epoch_of(c) for c in part], pairs, names
+
+
 def _build(conn, now: float) -> _Entry:
     """Build the graph's index from all its chunks. A chunk's Content vertex
     has the chunk's id; other Content vertices hold whole documents."""
@@ -785,12 +879,10 @@ def _build(conn, now: float) -> _Entry:
     texts = _read_texts(conn, ids)
     language = language_setting(conn.graphname) or detect_language(texts.values())
     analyzer = _analyzer(language)
+    pending = {c: rows[c][1] for c in ids if c not in texts}
     indexed = [c for c in ids if c in texts]
-    docs, pairs, names = _analyze(analyzer, [(c, rows[c][0], texts[c]) for c in indexed])
-    index = BM25Index.build(docs, [rows[c][1] for c in indexed])
-    index.version = analyzer.version
-    index.pair_counts, index.name_counts = pairs, names
-    index._set_pairs()
+    index = BM25Index(version=analyzer.version)._with_batches(
+        _analyzed_batches(analyzer, indexed, texts, lambda c: rows[c][0], lambda c: rows[c][1]))
     seconds = time.perf_counter() - started
     logger.info(
         f"keyword index for {conn.graphname}: {len(index)} chunks, "
@@ -799,7 +891,7 @@ def _build(conn, now: float) -> _Entry:
     )
     entry = _Entry(index, len(ids), now, now, seconds,
                    max_epoch=max((e for _, e in rows.values()), default=0),
-                   pending={c: rows[c][1] for c in ids if c not in texts}, updated_at=now)
+                   pending=pending, updated_at=now)
     _save(conn.graphname, entry)
     return entry
 
@@ -875,21 +967,31 @@ def _sync(conn, entry: _Entry, now: float) -> _Entry:
     added = [c for c in ids if c in texts]
     entry.pending = {c: new[c] for c in ids if c not in texts}
     if added:
-        docs, pairs, names = _analyze(index_analyzer(index),
-                                      [(c, paths.get(c) or "", texts[c]) for c in added])
-        bags, epochs = _bags(docs), [new[c] for c in added]
-        entry.index = index._with_bags(bags, epochs, pairs, names)
+        append = _appends(entry, len(added))
+        kept = []
+
+        def batches():
+            for batch in _analyzed_batches(index_analyzer(index), added, texts,
+                                           lambda c: paths.get(c) or "", new.get):
+                if append:
+                    kept.append(batch)
+                yield batch
+
+        entry.index = index._with_batches(batches())
         entry.updated_at = now
         logger.info(f"keyword index for {graph}: added {len(added)} chunks "
                     f"in {time.perf_counter() - started:.2f}s")
-        _save_added(graph, entry, bags, epochs, pairs, names)
+        if append:
+            _save_added(graph, entry, kept)
+        else:
+            _save(graph, entry)
     return entry
 
 
 def build_keyword_index(conn) -> _Entry:
     """Build the graph's index now, replacing any cached one."""
     now = time.time()
-    with _lock:
+    with _graph_lock(conn.graphname):
         entry = _build(conn, now)
         _indexes[conn.graphname] = entry
     return entry
@@ -905,7 +1007,7 @@ def get_keyword_index(conn) -> BM25Index | None:
     entry = _indexes.get(graph)
     if entry and now - entry.checked_at < _RECHECK_SECONDS and _current(entry, graph):
         return entry.index if len(entry.index) else None
-    with _lock:
+    with _graph_lock(graph):
         entry = _indexes.get(graph)
         if entry and now - entry.checked_at < _RECHECK_SECONDS and _current(entry, graph):
             return entry.index if len(entry.index) else None
@@ -930,7 +1032,7 @@ def _current(entry: _Entry, graphname: str) -> bool:
 def invalidate_keyword_index(graphname: str) -> None:
     """Drop the graph's index and its saved file; the next use builds it.
     For changes the check cannot see, such as chunk text rewritten in place."""
-    with _lock:
+    with _graph_lock(graphname):
         _indexes.pop(graphname, None)
         _remove_saved(graphname)
 
@@ -949,7 +1051,7 @@ def _load_saved_into_cache(graphname: str) -> None:
     if graphname in _indexes:
         return
     now = time.time()
-    with _lock:
+    with _graph_lock(graphname):
         if graphname in _indexes:
             return
         entry = _load_saved(graphname, now)
