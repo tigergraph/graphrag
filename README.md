@@ -684,7 +684,7 @@ Adding files, an ingest from Stored Files, a rebuild and the Migration Assistant
 
 For examples of how to ingest documents through the backend API, refer to the **[GraphRAG Demo Notebook](./docs/notebooks/GraphRAGDemo.ipynb)**.
 
-`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. A superuser can name any such folder; a graph admin can name only the graph's own stored files. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
+`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. The folder must be under `configs/graph_docs/`, for example `configs/graph_docs/server/<graph>/`. A superuser can name any folder there; a graph admin can name only the graph's own stored files. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
 
 
 [Go back to top](#top)

@@ -44,6 +44,7 @@ from common.py_schemas.schemas import (  # SupportAIInitConfig,; SupportAIMethod
     SupportAIMethod,
     SupportAIQuestion,
 )
+from common.utils import graph_docs
 from common.utils.text_extractors import ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -92,10 +93,7 @@ def _require_document_admin(request: Request, graphname: str) -> None:
     require_admin(_parse_auth_header(request.headers.get("authorization")), graphname)
 
 
-def _may_read_any_server_folder(request: Request) -> bool:
-    """A server folder holds the files of every graph and the server's own
-    settings, so only a superuser ingests a folder other than the graph's
-    own stored files."""
+def _is_superuser(request: Request) -> bool:
     from routers.ui import _get_user_role_details, _is_superadmin, _parse_auth_header
 
     creds = _parse_auth_header(request.headers.get("authorization"))
@@ -104,6 +102,19 @@ def _may_read_any_server_folder(request: Request) -> bool:
     except Exception:
         return False
     return _is_superadmin(global_roles)
+
+
+def _check_server_folder(source, path) -> None:
+    """A superuser's ``server`` ingest reads any folder below
+    ``configs/graph_docs/``, and no other. A graph admin's reads only the
+    graph's own stored files."""
+    if source != "server":
+        return
+    if path and not graph_docs.in_docs_root(path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Server folders must be under {graph_docs.DOCS_ROOT}/.",
+        )
 
 
 @router.post("/{graphname}/graphrag/create_ingest")
@@ -115,7 +126,10 @@ def create_ingest(
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
     _require_document_admin(conn, graphname)
-    if not _may_read_any_server_folder(conn):
+    if _is_superuser(conn):
+        _check_server_folder((cfg.data_source or "").lower(),
+                             (cfg.data_source_config or {}).get("data_path"))
+    else:
         from routers.ui import _check_ui_server_source
         _check_ui_server_source(graphname, cfg)
     conn = conn.state.conn
@@ -140,7 +154,11 @@ def ingest(
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
     _require_document_admin(conn, graphname)
-    if not _may_read_any_server_folder(conn):
+    if _is_superuser(conn):
+        ds = loader_info.data_source_id
+        if isinstance(ds, dict):
+            _check_server_folder(ds.get("data_source"), ds.get("data_path") or "")
+    else:
         from routers.ui import _check_ui_server_load
         _check_ui_server_load(graphname, loader_info)
     conn = conn.state.conn

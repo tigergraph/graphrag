@@ -12,6 +12,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import hashlib
 import os
 
 os.environ["ECC"] = "true"
@@ -19,10 +20,11 @@ import json
 import time
 import logging
 from contextlib import asynccontextmanager
-from threading import Thread
+from threading import Lock, Thread
 from typing import Callable
 
 import asyncio
+import requests
 import graphrag
 import supportai
 from eventual_consistency_checker import EventualConsistencyChecker
@@ -39,6 +41,7 @@ from common.config import (
     get_completion_config,
     get_graphrag_config,
     reload_db_config,
+    validate_graphname,
 )
 from common.db.connections import elevate_db_connection_to_token, get_db_connection_id_token
 from common.embeddings.base_embedding_store import EmbeddingStore
@@ -160,17 +163,68 @@ def auth_credentials(
     if not auth:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing Authorization header")
 
-    scheme, credentials = auth.split(" ")
-    if scheme == "Bearer":
+    scheme, _, credentials = auth.strip().partition(" ")
+    credentials = credentials.strip()
+    if scheme == "Bearer" and credentials:
         credentials = HTTPAuthorizationCredentials(scheme=scheme, credentials=credentials)
         return credentials
 
     elif scheme == "Basic":
-        username, password = b64decode(credentials).decode().split(":")
+        try:
+            username, sep, password = b64decode(credentials, validate=True).decode().partition(":")
+        except ValueError:
+            sep = ""
+        if not sep:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed Basic credentials")
         credentials = HTTPBasicCredentials(username=username, password=password)
         return credentials
     else:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported auth scheme")
+
+
+# Callers that TigerGraph let read a graph's schema, by hash of the graph and
+# the Authorization header, until the time stored. The UI asks for the
+# rebuild status every few seconds.
+_STATUS_CALLER_SECONDS = 60
+_status_callers: dict = {}
+_status_callers_lock = Lock()
+
+
+def _check_status_caller(request: Request, graphname: str, credentials) -> None:
+    """Raise unless TigerGraph lets the caller read the schema of graphname:
+    401 or 403 for a refused sign-in or graph, 503 when TigerGraph cannot be
+    asked."""
+    try:
+        validate_graphname(graphname)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown graph")
+    key = hashlib.sha256("\n".join((
+        str(db_config.get("hostname")), graphname, request.headers.get("Authorization", "")
+    )).encode()).digest()
+    now = time.monotonic()
+    with _status_callers_lock:
+        if _status_callers.get(key, 0) > now:
+            return
+    try:
+        if isinstance(credentials, HTTPBasicCredentials):
+            conn = elevate_db_connection_to_token(
+                db_config.get("hostname"), credentials.username, credentials.password, graphname)
+        else:
+            conn = get_db_connection_id_token(graphname, credentials.credentials)
+        conn.getVertexTypes(force=True)
+    except HTTPException:
+        raise
+    except Exception as e:
+        if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+            LogWriter.warning(f"Could not ask TigerGraph who requests the rebuild status: {e}")
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="TigerGraph is not available to verify the user")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"The user cannot read graph {graphname}")
+    with _status_callers_lock:
+        for k in [k for k, t in _status_callers.items() if t <= now]:
+            del _status_callers[k]
+        _status_callers[key] = now + _STATUS_CALLER_SECONDS
 
 
 @app.get("/")
@@ -204,13 +258,16 @@ def version():
 def rebuild_status(
     graphname: str,
     ecc_method: str,
+    request: Request,
     response: Response,
     credentials = Depends(auth_credentials),
 ):
     """
     Check if a rebuild is currently running for the specified graph and method.
-    Returns the status without triggering a new rebuild.
+    Returns the status without triggering a new rebuild. The caller must be
+    able to read the graph's schema in TigerGraph.
     """
+    _check_status_caller(request, graphname, credentials)
     task_key = f"{graphname}:{ecc_method}"
     
     if ecc_method not in [SupportAIMethod.SUPPORTAI, SupportAIMethod.GRAPHRAG]:

@@ -201,9 +201,30 @@ class TestServerFolderIngest(unittest.TestCase):
                 call([], "configs")
             self.assertEqual(ctx.exception.status_code, 400)
 
-    def test_a_superuser_can_ingest_a_server_folder(self):
-        self.assertEqual(self._create(["superuser"], "/data/docs"), "created")
-        self.assertEqual(self._ingest(["superuser"], "/data/docs"), "ingested")
+    def test_a_superuser_can_ingest_a_folder_under_graph_docs(self):
+        folder = "configs/graph_docs/server/Sales"
+        self.assertEqual(self._create(["superuser"], folder), "created")
+        self.assertEqual(self._ingest(["superuser"], folder), "ingested")
+
+    def test_a_superuser_cannot_ingest_a_folder_outside_graph_docs(self):
+        for folder in ("/data/docs", "configs", "configs/graph_docs",
+                       "configs/graph_docs/../graph_configs"):
+            for call in (self._create, self._ingest):
+                with self.subTest(folder=folder, call=call.__name__), \
+                        self.assertRaises(ui.HTTPException) as ctx:
+                    call(["superuser"], folder)
+                self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_the_ingest_code_refuses_a_folder_outside_graph_docs(self):
+        from common.utils import graph_docs
+        from common.py_schemas.schemas import CreateIngestConfig
+        import supportai.supportai as core
+        self.assertTrue(graph_docs.in_docs_root("configs/graph_docs/server/Sales"))
+        self.assertFalse(graph_docs.in_docs_root(""))
+        cfg = CreateIngestConfig(data_source="server", file_format="multi",
+                                 data_source_config={"data_path": "/etc"})
+        with self.assertRaises(ValueError):
+            core.create_ingest("Sales", cfg, object())
 
 
 class TestGraphAdminChatService(unittest.TestCase):

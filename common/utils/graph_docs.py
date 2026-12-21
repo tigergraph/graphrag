@@ -97,6 +97,13 @@ def converted_dir(graphname: str, source: str) -> str:
     return os.path.join(DOCS_ROOT, _check_source(source), CONVERTED_DIR, graphname)
 
 
+def in_docs_root(path: str) -> bool:
+    """Whether ``path`` is a folder below ``configs/graph_docs/``, after
+    links and ``..`` are resolved. Server ingest reads only such folders."""
+    root = os.path.realpath(DOCS_ROOT)
+    return bool(path) and os.path.realpath(path).startswith(root + os.sep)
+
+
 def safe_file_name(name: str) -> str:
     """The base name of ``name``; refuses names that are empty or hidden."""
     base = os.path.basename(str(name or "").replace("\\", "/"))
