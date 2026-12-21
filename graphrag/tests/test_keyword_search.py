@@ -2,8 +2,12 @@
 (GML-2367); scripts, stemming, abbreviations, name initials and
 spelling."""
 import json
+import math
 import os
+import random
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -150,6 +154,9 @@ class TestHybridAddsOnlyStrongMatches(unittest.TestCase):
             self.assertEqual(list(self._run(strength)), ["v1"], strength)
 
 
+_CONN_LOCK = threading.Lock()
+
+
 class _Conn:
     """A graph with chunk Content and one document Content vertex. With
     ``paths``, its chunks have the heading_path attribute; without, asking
@@ -197,7 +204,10 @@ class _Conn:
         return [{"recent": recent, "paths": {c: (self.paths or {}).get(c, "") for c in recent}}]
 
     def runInstalledQuery(self, name, params=None, usePost=False):
-        self.batches = getattr(self, "batches", 0) + 1
+        time.sleep(getattr(self, "read_delay", 0))
+        with _CONN_LOCK:  # the index reads batches from several threads
+            self.batches = getattr(self, "batches", 0) + 1
+            self.threads = getattr(self, "threads", set()) | {threading.get_ident()}
         ids = [d["v"] for d in json.loads(params["json_list_vts"])]
         return [{"results": [{"v_id": c, "attributes": {"context": [self.chunks[c]]}}
                              for c in ids if c in self.chunks and self.chunks[c]]}]
@@ -225,6 +235,10 @@ class _CacheTest(unittest.TestCase):
         keyword_index._indexes.clear()
 
 
+_SAVED = "configs/graph_data/G/keyword_index.npz"
+_ADDED = "configs/graph_data/G/keyword_index.added.jsonl"
+
+
 class TestKeywordIndexCache(_CacheTest):
     def test_builds_from_chunk_text_only(self):
         conn = _Conn({"c1": "state aid", "c2": "net sales"})
@@ -240,7 +254,7 @@ class TestKeywordIndexCache(_CacheTest):
         keyword_index._indexes["G"].checked_at = 0
         self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 2)
         self.assertEqual(conn.loads, 1)
-        self.assertTrue(os.path.exists("configs/graph_data/G/keyword_index.json.gz"))
+        self.assertTrue(os.path.exists(_SAVED))
 
     def test_status_after_build(self):
         conn = _Conn({"c1": "state aid", "c2": "net sales"})
@@ -254,7 +268,7 @@ class TestSavedIndex(_CacheTest):
     def test_restart_loads_the_saved_index(self):
         conn = _Conn({"c1": "state aid", "c2": "net sales"})
         keyword_index.build_keyword_index(conn)
-        self.assertTrue(os.path.exists("configs/graph_data/G/keyword_index.json.gz"))
+        self.assertTrue(os.path.exists(_SAVED))
         keyword_index._indexes.clear()  # a restart
         hits = keyword_index.keyword_search(conn, "state aid", 5)
         self.assertEqual([c for c, _ in hits], ["c1"])
@@ -295,17 +309,28 @@ class TestSavedIndex(_CacheTest):
         self.assertEqual(conn.loads, 1)
 
     def test_saved_index_of_an_older_format_is_rebuilt(self):
-        import gzip
         conn = _Conn({"c1": "state aid"})
         keyword_index.build_keyword_index(conn)
         keyword_index._indexes.clear()
-        path = "configs/graph_data/G/keyword_index.json.gz"
-        with gzip.open(path, "rt") as f:
-            data = json.load(f)
-        del data["format"]
-        with gzip.open(path, "wt") as f:
-            json.dump(data, f)
-        keyword_index.keyword_search(conn, "aid", 5)
+        with mock.patch.object(keyword_index, "_FORMAT", keyword_index._FORMAT + 1):
+            keyword_index.keyword_search(conn, "aid", 5)
+        self.assertEqual(conn.loads, 2)
+
+    def test_a_file_of_the_previous_format_is_removed_by_the_next_save(self):
+        os.makedirs("configs/graph_data/G")
+        old = "configs/graph_data/G/keyword_index.json.gz"
+        open(old, "wb").close()
+        keyword_index.build_keyword_index(_Conn({"c1": "state aid"}))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(_SAVED))
+
+    def test_an_unreadable_file_is_built_again(self):
+        conn = _Conn({"c1": "state aid"})
+        keyword_index.build_keyword_index(conn)
+        keyword_index._indexes.clear()
+        with open(_SAVED, "wb") as f:
+            f.write(b"not an index")
+        self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 1)
         self.assertEqual(conn.loads, 2)
 
     def test_saved_index_from_another_tokenizer_is_rebuilt(self):
@@ -327,8 +352,14 @@ class TestSavedIndex(_CacheTest):
     def test_invalidate_removes_the_saved_index(self):
         conn = _Conn({"c1": "state aid"})
         keyword_index.build_keyword_index(conn)
+        conn.add("c2", "aid escrow")
+        keyword_index.recheck_keyword_index("G")
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            keyword_index.keyword_search(conn, "aid", 5)
+        self.assertTrue(os.path.exists(_ADDED))
         keyword_index.invalidate_keyword_index("G")
-        self.assertFalse(os.path.exists("configs/graph_data/G/keyword_index.json.gz"))
+        self.assertFalse(os.path.exists(_SAVED))
+        self.assertFalse(os.path.exists(_ADDED))
 
 
 class TestKeywordSearchOff(_CacheTest):
@@ -777,11 +808,16 @@ class TestIncrementalUpdates(_CacheTest):
         conn = _Conn({"c1": "state aid"})
         self._search(conn)
         before = keyword_index._indexes["G"].index
-        postings = list(before.postings["aid"])
+        arrays = [a.copy() for a in (before.offsets, before.positions, before.counts,
+                                     before.lengths, before.epochs)]
+        terms = dict(before.terms)
         conn.add("c2", "aid escrow")
         self._search(conn)
         self.assertIsNot(keyword_index._indexes["G"].index, before)
-        self.assertEqual((before.ids, before.postings["aid"]), (["c1"], postings))
+        self.assertEqual((before.ids, before.terms), (["c1"], terms))
+        for a, b in zip(arrays, (before.offsets, before.positions, before.counts,
+                                 before.lengths, before.epochs)):
+            self.assertTrue((a == b).all())
 
     def test_a_graph_without_section_paths_uses_the_plain_query(self):
         conn = _Conn({"c1": "state aid"})  # no heading_path attribute
@@ -805,3 +841,293 @@ class TestIncrementalUpdates(_CacheTest):
         self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 1)
         keyword_index.recheck_keyword_index("G")
         self.assertEqual(len(keyword_index.keyword_search(conn, "aid", 5)), 2)
+
+
+def _reference_search(docs, tokens, top_k, extra=None):
+    """BM25 over Python dicts, as the index scored before its arrays: the
+    array search must return the same chunks, scores and order."""
+    lengths = {c: len(t) for c, t in docs}
+    avg = sum(lengths.values()) / len(lengths)
+    postings = {}
+    for pos, (c, t) in enumerate(docs):
+        for term in dict.fromkeys(t):
+            postings.setdefault(term, []).append((pos, t.count(term)))
+    weights = dict.fromkeys(tokens, 1.0)
+    for term, w in (extra or {}).items():
+        weights.setdefault(term, w)
+    n, scores = len(docs), {}
+    for term, weight in weights.items():
+        posting = postings.get(term) or []
+        df = len(posting)
+        if not df:
+            continue
+        idf = weight * math.log(1 + (n - df + 0.5) / (df + 0.5))
+        for pos, tf in posting:
+            norm = 1.2 * (1 - 0.75 + 0.75 * lengths[docs[pos][0]] / avg)
+            scores[pos] = scores.get(pos, 0.0) + idf * tf * 2.2 / (tf + norm)
+    import heapq
+    best = heapq.nlargest(top_k, scores.items(), key=lambda kv: kv[1])
+    return [(docs[pos][0], score) for pos, score in best]
+
+
+class TestArraySearch(unittest.TestCase):
+    """The posting arrays give the results of plain BM25, also with equal
+    scores, and an index built in steps equals one built at once."""
+
+    def _docs(self, n, seed):
+        rng = random.Random(seed)
+        words = [f"w{i}" for i in range(40)]
+        docs = [(f"c{i}", [rng.choice(words) for _ in range(rng.randint(1, 30))])
+                for i in range(n)]
+        docs += [("d1", ["w1", "w2"]), ("d2", ["w1", "w2"]), ("d3", ["w2", "w1"])]  # ties
+        return docs
+
+    def test_results_match_plain_bm25(self):
+        for seed in range(5):
+            docs = self._docs(200, seed)
+            index = BM25Index.build(docs)
+            for query in (["w1"], ["w1", "w2"], ["w2", "w1", "w3"], ["w39", "nothing"]):
+                for k in (1, 3, 10, 500):
+                    self.assertEqual(index.search(query, k), _reference_search(docs, query, k))
+            extra = {"w5": 0.5, "w1": 0.5}
+            self.assertEqual(index.search(["w1", "w7"], 20, extra),
+                             _reference_search(docs, ["w1", "w7"], 20, extra))
+
+    def test_an_index_built_in_steps_equals_one_built_at_once(self):
+        docs = self._docs(120, 7)
+        stepped = BM25Index.build(docs[:50])
+        for lo, hi in ((50, 51), (51, 90), (90, len(docs))):
+            stepped = stepped.with_docs(docs[lo:hi], [0] * (hi - lo), {}, {})
+        whole = BM25Index.build(docs)
+        self.assertEqual(stepped.ids, whole.ids)
+        for term in whole.terms:
+            a, b = stepped._posting(term), whole._posting(term)
+            self.assertEqual((a[0].tolist(), a[1].tolist()), (b[0].tolist(), b[1].tolist()))
+        self.assertEqual(stepped.search(["w3", "w4"], 50), whole.search(["w3", "w4"], 50))
+
+    def test_document_frequency_and_holders(self):
+        index = BM25Index.build([("a", ["x", "y", "x"]), ("b", ["y"])])
+        self.assertEqual((index.df("x"), index.df("y"), index.df("z")), (1, 2, 0))
+        self.assertEqual(index._holders("y"), {0, 1})
+        self.assertEqual(index.search(["x"], 5)[0][0], "a")
+
+
+class _Growing(_CacheTest):
+    """A graph that gets chunks after its index is built."""
+
+    def _texts(self):
+        return {"c1": "state aid decision", "c2": "net sales rose",
+                "c3": "Return on Equity (ROE) improved", "c4": "income taxes and state aid"}
+
+    def _grow(self, conn, texts, ids):
+        for c in ids:
+            conn.add(c, texts[c])
+        keyword_index.recheck_keyword_index("G")
+        keyword_index.keyword_search(conn, "aid", 5)
+
+
+class TestSavedAdditions(_Growing):
+    """Chunks a check adds are appended to a second file; a restart reads
+    both."""
+
+    def test_a_check_appends_and_leaves_the_full_file(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        before = os.stat(_SAVED).st_mtime_ns
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):  # a tiny full file
+            self._grow(conn, texts, ["c3"])
+            self._grow(conn, texts, ["c4"])
+        self.assertEqual(os.stat(_SAVED).st_mtime_ns, before)
+        with open(_ADDED) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
+
+    def test_a_restart_reads_the_appended_chunks(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            self._grow(conn, texts, ["c3", "c4"])
+        self.assertTrue(os.path.exists(_ADDED))
+        expected = keyword_index.keyword_search(conn, "ROE state aid", 10)
+        keyword_index._indexes.clear()  # a restart
+        self.assertEqual(keyword_index.keyword_search(conn, "ROE state aid", 10), expected)
+        index = keyword_index._indexes["G"].index
+        self.assertEqual(sorted(index.ids), ["c1", "c2", "c3", "c4"])
+        self.assertIn("roe", index.abbreviations)
+        self.assertEqual(conn.loads, 1)  # nothing built again
+
+    def test_a_large_append_writes_the_full_file(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 0):
+            self._grow(conn, texts, ["c3"])
+        self.assertFalse(os.path.exists(_ADDED))
+        keyword_index._indexes.clear()
+        self.assertEqual(len(keyword_index.get_keyword_index(conn)), 3)
+
+    def test_a_line_cut_short_is_ignored_and_read_again(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            self._grow(conn, texts, ["c3"])
+            self._grow(conn, texts, ["c4"])
+        with open(_ADDED, "rb") as f:
+            lines = f.read().split(b"\n")
+        with open(_ADDED, "wb") as f:
+            f.write(lines[0] + b"\n" + lines[1][:20])
+        keyword_index._indexes.clear()  # a restart after a write cut short
+        index = keyword_index.get_keyword_index(conn)
+        self.assertEqual(sorted(index.ids), ["c1", "c2", "c3", "c4"])  # c4 read again
+        self.assertEqual(conn.loads, 1)
+        self.assertFalse(os.path.exists(_ADDED))  # the next save wrote the full file
+
+    def test_lines_of_an_older_full_file_are_ignored(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            self._grow(conn, texts, ["c3"])
+        with open(_ADDED, "rb") as f:
+            stale = f.read()
+        keyword_index.build_keyword_index(conn)  # a new full file
+        with open(_ADDED, "wb") as f:
+            f.write(stale)
+        keyword_index._indexes.clear()
+        entry = keyword_index._load_saved("G", 0)
+        self.assertEqual(sorted(entry.index.ids), ["c1", "c2", "c3"])  # from the new full file
+        self.assertIsNone(entry.base_id)
+
+
+class TestParallelReads(_CacheTest):
+    def test_batches_are_read_on_several_threads(self):
+        texts = {f"c{i}": f"state aid note {i}" for i in range(9)}
+        conn = _Conn(texts)
+        conn.read_delay = 0.05
+        with mock.patch.object(keyword_index, "_LOAD_BATCH", 2):
+            entry = keyword_index.build_keyword_index(conn)
+        self.assertEqual(sorted(entry.index.ids), sorted(texts))
+        self.assertEqual(conn.batches, 5)
+        self.assertGreater(len(conn.threads), 1)
+
+
+class TestBuildInBatches(unittest.TestCase):
+    """An index built from many small batches, and merged in small copy
+    steps, equals one built at once."""
+
+    def test_small_batches_and_copy_steps_give_the_same_index(self):
+        docs = TestArraySearch()._docs(150, 3)
+        whole = BM25Index.build(docs)
+        with mock.patch.object(keyword_index, "_BUILD_BATCH", 7), \
+                mock.patch.object(keyword_index, "_COPY_STEP", 5):
+            batched = BM25Index.build(docs[:60])
+            batched = batched.with_docs(docs[60:], [0] * (len(docs) - 60), {}, {})
+        self.assertEqual(batched.ids, whole.ids)
+        self.assertEqual(batched.lengths.tolist(), whole.lengths.tolist())
+        for term in whole.terms:
+            a, b = batched._posting(term), whole._posting(term)
+            self.assertEqual((a[0].tolist(), a[1].tolist()), (b[0].tolist(), b[1].tolist()))
+        for query in (["w1", "w2"], ["w7"], ["w3", "w39"]):
+            self.assertEqual(batched.search(query, 30), _reference_search(docs, query, 30))
+
+    def test_a_build_takes_the_chunk_text_batch_by_batch(self):
+        texts = {f"c{i}": f"state aid note {i}" for i in range(9)}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(keyword_index, "_BUILD_BATCH", 2), \
+                mock.patch.object(keyword_index, "_graph_dir", lambda g: tmp), \
+                mock.patch.object(keyword_index, "get_graphrag_config",
+                                  side_effect=lambda g=None: {"keyword_search": True}), \
+                mock.patch.object(keyword_index, "_analyze", wraps=keyword_index._analyze) as analyze:
+            entry = keyword_index._build(_Conn(texts), time.time())
+        self.assertEqual(sorted(entry.index.ids), sorted(texts))
+        self.assertEqual([len(call.args[1]) for call in analyze.call_args_list], [2, 2, 2, 2, 1])
+
+
+class TestAppendShare(_Growing):
+    """The full file is written again when the appended chunks pass a share
+    of its chunks."""
+
+    def test_appends_until_the_share_of_chunks_is_passed(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        before = os.stat(_SAVED).st_mtime_ns
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 0.5):  # 1 of 2 chunks
+            self._grow(conn, texts, ["c3"])
+            self.assertTrue(os.path.exists(_ADDED))
+            self.assertEqual(os.stat(_SAVED).st_mtime_ns, before)
+            self._grow(conn, texts, ["c4"])
+        self.assertFalse(os.path.exists(_ADDED))  # written into a new full file
+        keyword_index._indexes.clear()
+        self.assertEqual(sorted(keyword_index.get_keyword_index(conn).ids),
+                         ["c1", "c2", "c3", "c4"])
+        self.assertEqual(conn.loads, 1)
+
+
+class TestSaveFailures(_Growing):
+    """A save that fails leaves the index in use, no partial file, and a full
+    save at the next change."""
+
+    def test_a_full_save_that_fails_leaves_no_partial_file(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        with mock.patch.object(keyword_index.np, "savez_compressed",
+                               side_effect=OSError("No space left on device")), \
+                self.assertLogs(keyword_index.logger, "WARNING"):
+            entry = keyword_index.build_keyword_index(conn)
+        self.assertIsNone(entry.base_id)
+        self.assertEqual(os.listdir(os.path.dirname(_SAVED)), [])
+        self.assertEqual(keyword_index.keyword_search(conn, "aid", 5)[0][0], "c1")
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            self._grow(conn, texts, ["c3"])
+        self.assertTrue(os.path.exists(_SAVED))  # a full save, not an append
+        self.assertFalse(os.path.exists(_ADDED))
+
+    def test_an_append_that_fails_is_saved_in_full_at_the_next_change(self):
+        texts = self._texts()
+        conn = _Conn({c: texts[c] for c in ("c1", "c2")})
+        keyword_index.build_keyword_index(conn)
+        with mock.patch.object(keyword_index, "_DELTA_SHARE", 100):
+            with mock.patch.object(keyword_index, "_delta_path",
+                                   lambda g: os.path.join("missing", "dir", "added.jsonl")), \
+                    self.assertLogs(keyword_index.logger, "WARNING"):
+                self._grow(conn, texts, ["c3"])
+            self.assertIsNone(keyword_index._indexes["G"].base_id)
+            self._grow(conn, texts, ["c4"])
+        self.assertFalse(os.path.exists(_ADDED))
+        keyword_index._indexes.clear()  # a restart
+        self.assertEqual(sorted(keyword_index.get_keyword_index(conn).ids),
+                         ["c1", "c2", "c3", "c4"])
+        self.assertEqual(conn.loads, 1)
+
+
+class _BlockedConn(_Conn):
+    """Reading the chunk list waits until ``release`` is set."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def getVertices(self, vtype, select=""):
+        if vtype == "DocumentChunk":
+            self.started.set()
+            self.release.wait(5)
+        return super().getVertices(vtype, select)
+
+
+class TestOneLockPerGraph(_CacheTest):
+    def test_a_build_of_one_graph_does_not_hold_up_another(self):
+        slow = _BlockedConn({"a1": "state aid"}, graphname="A")
+        fast = _Conn({"b1": "net sales"}, graphname="B")
+        worker = threading.Thread(target=keyword_index.build_keyword_index, args=(slow,))
+        worker.start()
+        try:
+            self.assertTrue(slow.started.wait(5))
+            started = time.monotonic()
+            self.assertEqual(keyword_index.keyword_search(fast, "sales", 5)[0][0], "b1")
+            self.assertLess(time.monotonic() - started, 2)
+        finally:
+            slow.release.set()
+            worker.join(5)
+        self.assertEqual(keyword_index._indexes["A"].index.ids, ["a1"])
