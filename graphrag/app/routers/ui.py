@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import threading
+import urllib.parse
 import time
 import traceback
 import uuid
@@ -515,6 +516,11 @@ def _parse_auth_header(authorization: str | None) -> HTTPBasicCredentials:
         detail="Unsupported Authorization scheme",
         headers={"WWW-Authenticate": "Basic"},
     )
+
+
+def _path_part(value: str) -> str:
+    """``value`` as one segment of a chat-history URL path."""
+    return urllib.parse.quote(str(value), safe="")
 
 
 def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
@@ -1210,6 +1216,7 @@ def suggest_type_descriptions(
     Best-effort: on any LLM failure, the corresponding keys are empty
     strings so the dialog can still render an editable form.
     """
+    _require_document_admin(creds[1], graphname, "set up its schema")
     from langchain_core.prompts import PromptTemplate
     from langchain_core.output_parsers import JsonOutputParser
 
@@ -3182,6 +3189,8 @@ def extract_schema_from_jsonl(
     Concurrent schema-extraction requests against the same graph are
     rejected with 409 — only one runs at a time.
     """
+    # The samples are the graph's uploaded files.
+    _require_document_admin(creds[1], graphname)
     requested = []
     if isinstance(payload, dict):
         requested = payload.get("filenames") or []
@@ -3710,7 +3719,7 @@ async def get_user_conversations(
     try:
         async with httpx.AsyncClient() as client:
             res = await client.get(
-                f"{graphrag_config['chat_history_api']}/user/{user_id}",
+                f"{graphrag_config['chat_history_api']}/user/{_path_part(user_id)}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -3746,7 +3755,7 @@ async def get_conversation_contents(
     try:
         async with httpx.AsyncClient() as client:
             res = await client.get(
-                f"{graphrag_config['chat_history_api']}/conversation/{conversation_id}",
+                f"{graphrag_config['chat_history_api']}/conversation/{_path_part(conversation_id)}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -3797,7 +3806,7 @@ async def delete_conversation(
     try:
         async with httpx.AsyncClient() as client:
             res = await client.delete(
-                f"{graphrag_config['chat_history_api']}/conversation/{conversation_id}",
+                f"{graphrag_config['chat_history_api']}/conversation/{_path_part(conversation_id)}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -3971,7 +3980,7 @@ async def load_conversation_history(
     try:
         async with httpx.AsyncClient() as client:
             res = await client.get(
-                f"{ch}/conversation/{conversation_id}",
+                f"{ch}/conversation/{_path_part(conversation_id)}",
                 headers=headers,
             )
             res.raise_for_status()
@@ -5475,6 +5484,8 @@ async def save_llm_config(
             # Save and reload in graphrag service
             from common.config import reload_llm_config
 
+            if llm_access_mode == "chatbot_only":
+                _check_graph_admin_chat_service(llm_config_data, graphname)
             candidate, graphname, scope = _prepare_llm_config(llm_config_data)
 
             if llm_access_mode == "chatbot_only" or (llm_access_mode == "full" and scope == "graph"):
@@ -5577,6 +5588,8 @@ async def test_llm_config(
         llm_access_mode = _resolve_llm_config_access(credentials, graphname)
 
         # Build candidate config — same preparation as save
+        if llm_access_mode == "chatbot_only":
+            _check_graph_admin_chat_service(llm_test_config, graphname)
         candidate, graphname, scope = _prepare_llm_config(llm_test_config)
         # Resolve partial service configs into full configs for testing
         # (same resolution logic used when parsing config from disk)
@@ -5739,6 +5752,49 @@ async def test_llm_config(
 
 
 MASKED_SECRET = "********"
+
+
+# Chat model settings that name a host its requests go to.
+_CHAT_ENDPOINT_KEYS = ("base_url", "endpoint_url")
+# Providers whose requests carry none of the server's API keys.
+_KEYLESS_CHAT_SERVICES = {"ollama"}
+
+
+def _check_graph_admin_chat_service(data: dict, graphname: str) -> None:
+    """A graph admin chooses the chat model of their graph. The server's
+    saved API keys go only to the hosts they were saved for, and the prompt
+    folder stays as a superuser set it.
+
+    ``data`` is the request before its masked secrets are filled in."""
+    incoming = data.get("chat_service")
+    if not isinstance(incoming, dict):
+        return
+    current = get_chat_config(graphname) or {}
+    service = str(incoming.get("llm_service") or current.get("llm_service") or "").lower()
+    for key in _CHAT_ENDPOINT_KEYS:
+        if (key in incoming and incoming[key] != current.get(key)
+                and service not in _KEYLESS_CHAT_SERVICES):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Only a superuser can change '{key}' of the chat model.",
+            )
+    if "prompt_path" in incoming and incoming["prompt_path"] != current.get("prompt_path"):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a superuser can change 'prompt_path' of the chat model.",
+        )
+    current_auth = current.get("authentication_configuration") or {}
+    for auth in (data.get("authentication_configuration"),
+                 incoming.get("authentication_configuration")):
+        if not isinstance(auth, dict) or MASKED_SECRET not in auth.values():
+            continue
+        changed = sorted(k for k, v in auth.items()
+                         if v != MASKED_SECRET and current_auth.get(k) != v)
+        if changed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Enter the API key again to change {', '.join(changed)}.",
+            )
 
 
 def _prepare_llm_config(llm_config_data: dict):

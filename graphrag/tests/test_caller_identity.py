@@ -136,6 +136,129 @@ class TestChatHistoryHeader(unittest.TestCase):
             self.assertEqual(ui._chat_history_auth_header(creds), expected)
 
 
+class TestChatHistoryPath(unittest.TestCase):
+    def test_an_id_is_one_path_segment(self):
+        self.assertEqual(ui._path_part("conv.1"), "conv.1")
+        self.assertEqual(ui._path_part("x?merge=true"), "x%3Fmerge%3Dtrue")
+        self.assertEqual(ui._path_part("../messages"), "..%2Fmessages")
+
+    def test_the_conversation_id_cannot_add_a_query(self):
+        sent = []
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url, headers=None):
+                sent.append(url)
+                return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [])
+
+        creds = HTTPBasicCredentials(username="anna", password="pw")
+        with patch.object(ui.httpx, "AsyncClient", Client), \
+                patch.dict(ui.graphrag_config, {"chat_history_api": "http://ch:8002"}):
+            import asyncio
+            asyncio.run(ui.load_conversation_history("x?merge=true", creds))
+        self.assertEqual(sent, ["http://ch:8002/conversation/x%3Fmerge%3Dtrue"])
+
+
+class TestServerFolderIngest(unittest.TestCase):
+    """The ingest API reads any server folder only for a superuser. A graph
+    admin ingests the graph's own stored files."""
+
+    def _request(self):
+        header = "Basic " + base64.b64encode(b"anna:pw").decode()
+        return SimpleNamespace(headers={"authorization": header},
+                               state=SimpleNamespace(conn=object()))
+
+    def _create(self, global_roles, data_path):
+        import routers.supportai as rest
+        from common.py_schemas.schemas import CreateIngestConfig
+        cfg = CreateIngestConfig(data_source="server",
+                                 data_source_config={"data_path": data_path})
+        with patch.object(ui, "_require_document_admin"), \
+                patch.object(ui, "_get_user_role_details",
+                             return_value=(global_roles, {"Sales": ["admin"]}, "anna")), \
+                patch.object(rest.supportai, "create_ingest", return_value="created"):
+            return rest.create_ingest("Sales", cfg, self._request(), None)
+
+    def _ingest(self, global_roles, data_path):
+        import routers.supportai as rest
+        from common.py_schemas.schemas import LoadingInfo
+        info = LoadingInfo(load_job_id="j", file_path=data_path,
+                           data_source_id={"data_source": "server", "data_path": data_path})
+        with patch.object(ui, "_require_document_admin"), \
+                patch.object(ui, "_get_user_role_details",
+                             return_value=(global_roles, {"Sales": ["admin"]}, "anna")), \
+                patch.object(rest.supportai, "ingest", return_value="ingested"):
+            return rest.ingest("Sales", info, self._request(), None)
+
+    def test_a_graph_admin_cannot_ingest_another_server_folder(self):
+        for call in (self._create, self._ingest):
+            with self.subTest(call=call.__name__), self.assertRaises(ui.HTTPException) as ctx:
+                call([], "configs")
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_a_superuser_can_ingest_a_server_folder(self):
+        self.assertEqual(self._create(["superuser"], "/data/docs"), "created")
+        self.assertEqual(self._ingest(["superuser"], "/data/docs"), "ingested")
+
+
+class TestGraphAdminChatService(unittest.TestCase):
+    """A graph admin picks the chat model; the server's saved API keys go
+    only to the hosts they were saved for."""
+
+    CURRENT = {"llm_service": "openai", "llm_model": "gpt-4o",
+               "prompt_path": "./common/prompts/openai_gpt4/",
+               "authentication_configuration": {"OPENAI_API_KEY": "sk-real"}}
+
+    def _check(self, chat_service, top_auth=None):
+        data = {"graphname": "Sales", "chat_service": chat_service}
+        if top_auth is not None:
+            data["authentication_configuration"] = top_auth
+        with patch.object(ui, "get_chat_config", return_value=dict(self.CURRENT)):
+            ui._check_graph_admin_chat_service(data, "Sales")
+
+    def _refused(self, chat_service, top_auth=None):
+        with self.assertRaises(ui.HTTPException) as ctx:
+            self._check(chat_service, top_auth)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_another_model_with_the_saved_key_is_allowed(self):
+        self._check({"llm_service": "openai", "llm_model": "gpt-4.1",
+                     "authentication_configuration": {"OPENAI_API_KEY": ui.MASKED_SECRET}})
+
+    def test_an_ollama_host_is_allowed(self):
+        self._check({"llm_service": "ollama", "llm_model": "llama3",
+                     "base_url": "http://ollama:11434"})
+
+    def test_another_host_for_a_keyed_provider_is_refused(self):
+        self._refused({"llm_service": "openai", "llm_model": "gpt-4o",
+                       "base_url": "https://example.test/v1"})
+        self._refused({"llm_service": "huggingface", "llm_model": "m",
+                       "endpoint_url": "https://example.test"})
+
+    def test_the_prompt_folder_is_refused(self):
+        self._refused({"llm_model": "gpt-4o", "prompt_path": "/code/configs/"})
+
+    def test_the_saved_key_with_another_auth_setting_is_refused(self):
+        self._refused({"llm_service": "azure", "llm_model": "gpt-4o",
+                       "authentication_configuration": {
+                           "OPENAI_API_KEY": ui.MASKED_SECRET,
+                           "AZURE_OPENAI_ENDPOINT": "https://example.test"}})
+        self._refused({"llm_model": "gpt-4o"},
+                      top_auth={"OPENAI_API_KEY": ui.MASKED_SECRET,
+                                "OPENAI_BASE_URL": "https://example.test"})
+
+    def test_a_new_key_of_the_admins_own_is_allowed(self):
+        self._check({"llm_service": "azure", "llm_model": "gpt-4o",
+                     "authentication_configuration": {
+                         "AZURE_OPENAI_API_KEY": "admin-key",
+                         "AZURE_OPENAI_ENDPOINT": "https://example.test"}})
+
+
 class TestQueryToolTimeLimit(unittest.TestCase):
     def _conn(self, header):
         class Raw:

@@ -92,6 +92,20 @@ def _require_document_admin(request: Request, graphname: str) -> None:
     require_admin(_parse_auth_header(request.headers.get("authorization")), graphname)
 
 
+def _may_read_any_server_folder(request: Request) -> bool:
+    """A server folder holds the files of every graph and the server's own
+    settings, so only a superuser ingests a folder other than the graph's
+    own stored files."""
+    from routers.ui import _get_user_role_details, _is_superadmin, _parse_auth_header
+
+    creds = _parse_auth_header(request.headers.get("authorization"))
+    try:
+        global_roles = _get_user_role_details(creds.username, creds.password)[0]
+    except Exception:
+        return False
+    return _is_superadmin(global_roles)
+
+
 @router.post("/{graphname}/graphrag/create_ingest")
 @router.post("/{graphname}/supportai/create_ingest")
 def create_ingest(
@@ -101,6 +115,9 @@ def create_ingest(
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
     _require_document_admin(conn, graphname)
+    if not _may_read_any_server_folder(conn):
+        from routers.ui import _check_ui_server_source
+        _check_ui_server_source(graphname, cfg)
     conn = conn.state.conn
     try:
         return supportai.create_ingest(graphname, cfg, conn)
@@ -123,6 +140,9 @@ def ingest(
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
     _require_document_admin(conn, graphname)
+    if not _may_read_any_server_folder(conn):
+        from routers.ui import _check_ui_server_load
+        _check_ui_server_load(graphname, loader_info)
     conn = conn.state.conn
     try:
         return supportai.ingest(graphname, loader_info, conn)

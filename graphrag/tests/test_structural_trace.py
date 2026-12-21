@@ -226,6 +226,23 @@ class TestCheckBeforeRun(unittest.TestCase):
         conn.checkQuerySemantic.return_value = {"errors": []}
         self.assertEqual(check_cypher(conn, 'MATCH (n {name: "set to delete"}) RETURN n'), [])
 
+    def test_a_quote_in_a_comment_or_name_does_not_hide_a_write(self):
+        from tools.generate_cypher import writes_data
+        for cypher in (
+            'MATCH (n:Person) // "\nDETACH DELETE n\n// "\nRETURN count(n)',
+            'MATCH (n) /* \' */ SET n.x = 1 /* \' */ RETURN n',
+            'MATCH (n) WHERE n.`a"b` = 1 DELETE n RETURN n.`c"d`',
+            'MATCH (n) WHERE n.name = "unclosed DELETE n',
+        ):
+            with self.subTest(cypher=cypher):
+                self.assertTrue(writes_data(cypher))
+        for cypher in (
+            'MATCH (n) // delete nothing\nRETURN n',
+            'MATCH (n) /* SET */ WHERE n.`set` = "DELETE" RETURN n',
+        ):
+            with self.subTest(cypher=cypher):
+                self.assertFalse(writes_data(cypher))
+
     def test_null_test_run_error_gets_a_hint(self):
         from tools.generate_cypher import generate_and_run_cypher, run_error_hints
         bad = 'MATCH (i:JiraIssue)\nWHERE i.issue_key STARTS WITH "GML-" AND i.resolution IS NOT NULL\nRETURN i.issue_key AS k'

@@ -70,8 +70,12 @@ func mergeConversationHistory(convo []structs.Message) []structs.Message {
 		}
 	}
 
+	// A message can name itself or a later message as its parent: each
+	// message is taken once, so such a loop ends the branch.
 	merged := []structs.Message{}
-	for latest != nil {
+	seen := map[string]bool{}
+	for latest != nil && !seen[latest.MessageId.String()] {
+		seen[latest.MessageId.String()] = true
 		merged = append(merged, *latest)
 		if latest.ParentId == nil {
 			break

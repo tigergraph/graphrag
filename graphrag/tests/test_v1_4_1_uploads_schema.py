@@ -226,6 +226,21 @@ class TestExtractSchemaRequiresFilenames(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        roles = patch("app.routers.ui._get_user_role_details",
+                      return_value=([], {GRAPH: ["admin"]}, "testuser"))
+        self.roles = roles.start()
+        self.addCleanup(roles.stop)
+
+    @patch("app.routers.ui.auth", return_value=_ok_auth())
+    def test_a_user_who_is_not_a_graph_admin_is_refused(self, _mock_auth):
+        self.roles.return_value = (["globalobserver"], {GRAPH: ["queryreader"]}, "testuser")
+        with _ChdirTempDir():
+            resp = self.client.post(
+                f"/ui/{GRAPH}/extract_schema_from_jsonl",
+                json={"filenames": ["report.pdf"]},
+                auth=("testuser", "testpass"),
+            )
+        self.assertEqual(resp.status_code, 403, resp.text)
 
     @patch("app.routers.ui.auth", return_value=_ok_auth())
     def test_empty_filenames_returns_400(self, _mock_auth):
