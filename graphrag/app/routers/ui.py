@@ -617,6 +617,14 @@ def auth(usr: str, password: str, conn=None) -> tuple[list[str], TigerGraphConne
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication failed",
             )
+        # TigerGraph refuses the sign-in while a schema change or another
+        # catalog command runs. The user stays signed in and can retry.
+        if "lock" in msg and ("catalog" in msg or "another command" in msg):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="TigerGraph is busy with another change. Try again shortly.",
+                headers={"Retry-After": "10"},
+            )
         if "permission" not in msg and "privilege" not in msg:
             raise
         # Listing the graphs needs a global privilege. A user with roles on
@@ -2394,8 +2402,6 @@ def _install_query(conn, graphname: str, name: str) -> None:
     try:
         install_query_set(conn, [name])
         state = {"status": "done", "error": None}
-        from tools.gsql_query_tools import _run_mode
-        _run_mode.pop((graphname, name), None)
     except Exception as exc:
         logger.error("Query description: install failed for %s: %s", name, exc, exc_info=True)
         state = {"status": "failed", "error": f"The query was not installed: {concise_gsql_error(exc)}"}
@@ -5760,10 +5766,19 @@ _CHAT_ENDPOINT_KEYS = ("base_url", "endpoint_url")
 _KEYLESS_CHAT_SERVICES = {"ollama"}
 
 
+def _brings_own_key(data: dict, incoming: dict) -> bool:
+    """Whether the request carries its own API key: an authentication
+    setting with no value kept from the saved configuration."""
+    auths = [a for a in (data.get("authentication_configuration"),
+                         incoming.get("authentication_configuration"))
+             if isinstance(a, dict) and any(a.values())]
+    return bool(auths) and not any(MASKED_SECRET in a.values() for a in auths)
+
+
 def _check_graph_admin_chat_service(data: dict, graphname: str) -> None:
-    """A graph admin chooses the chat model of their graph. The server's
-    saved API keys go only to the hosts they were saved for, and the prompt
-    folder stays as a superuser set it.
+    """A graph admin chooses the chat model of their graph, on any host with
+    their own API key. The server's saved API keys go only to the hosts they
+    were saved for, and the prompt folder stays as a superuser set it.
 
     ``data`` is the request before its masked secrets are filled in."""
     incoming = data.get("chat_service")
@@ -5773,10 +5788,11 @@ def _check_graph_admin_chat_service(data: dict, graphname: str) -> None:
     service = str(incoming.get("llm_service") or current.get("llm_service") or "").lower()
     for key in _CHAT_ENDPOINT_KEYS:
         if (key in incoming and incoming[key] != current.get(key)
-                and service not in _KEYLESS_CHAT_SERVICES):
+                and service not in _KEYLESS_CHAT_SERVICES
+                and not _brings_own_key(data, incoming)):
             raise HTTPException(
                 status_code=403,
-                detail=f"Only a superuser can change '{key}' of the chat model.",
+                detail=f"Enter an API key to change '{key}' of the chat model.",
             )
     if "prompt_path" in incoming and incoming["prompt_path"] != current.get("prompt_path"):
         raise HTTPException(
@@ -6201,6 +6217,28 @@ async def save_db_config(
         raise HTTPException(status_code=500, detail=f"Failed to save GraphDB config: {str(e)}")
 
 
+# GraphRAG settings that name a service GraphRAG calls with each signed-in
+# user's credentials.
+_SERVICE_ADDRESS_KEYS = ("ecc", "chat_history_api")
+
+
+def _check_service_addresses(roles, data: dict, current: dict, carry_over: bool) -> None:
+    """Only a superuser changes the service addresses. For any other user, a
+    value that differs from ``current`` is refused; with ``carry_over``, a
+    missing value keeps the current one."""
+    if "superuser" in (roles or []):
+        return
+    for key in _SERVICE_ADDRESS_KEYS:
+        if key in data:
+            if data[key] != current.get(key):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Only a superuser can change '{key}'.",
+                )
+        elif carry_over and key in current:
+            data[key] = current[key]
+
+
 @router.post(f"{route_prefix}/config/graphrag")
 async def save_graphrag_config(
     request: Request,
@@ -6212,7 +6250,7 @@ async def save_graphrag_config(
     scope=graph saves per-graph overrides; default saves to global config.
     """
     try:
-        _require_roles(credentials, {"superuser", "globaldesigner"})
+        roles = _require_roles(credentials, {"superuser", "globaldesigner"})
         graphs = auth(credentials.username, credentials.password)[0]
         auth_header = _ecc_auth_header(credentials)
         if _ecc_jobs_running(graphs, auth_header):
@@ -6240,6 +6278,14 @@ async def save_graphrag_config(
                 else:
                     graph_server_config = {}
 
+                with open(SERVER_CONFIG, "r") as f:
+                    global_graphrag = json.load(f).get("graphrag_config") or {}
+                _check_service_addresses(
+                    roles, graphrag_config_data,
+                    {**global_graphrag, **(graph_server_config.get("graphrag_config") or {})},
+                    carry_over=False,
+                )
+
                 if graphrag_config_data:
                     graph_server_config["graphrag_config"] = graphrag_config_data
                 else:
@@ -6261,6 +6307,10 @@ async def save_graphrag_config(
                 with open(SERVER_CONFIG, "r") as f:
                     server_config = json.load(f)
 
+                _check_service_addresses(
+                    roles, graphrag_config_data, server_config.get("graphrag_config") or {},
+                    carry_over=True,
+                )
                 server_config["graphrag_config"] = graphrag_config_data
 
                 temp_file = f"{SERVER_CONFIG}.tmp"

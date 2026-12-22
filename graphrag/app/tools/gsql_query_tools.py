@@ -367,18 +367,35 @@ def read_param_types(conn, query_name: str) -> list:
     return meta.get("input") or []
 
 
-def query_states(conn, graphname: str) -> dict[str, dict]:
-    """Every query created on the graph, installed or not:
-    ``{name: {"installed": bool, "installing": bool}}``, in one call."""
-    conn.graphname = graphname
-    res = conn.getQueryInfo() or []
+def _state_rows(res) -> dict[str, dict]:
     rows = res.get("results", []) if isinstance(res, dict) else res
     out = {}
     for row in rows or []:
         if isinstance(row, dict) and row.get("name"):
             out[str(row["name"])] = {"installed": bool(row.get("installed")),
-                                     "installing": bool(row.get("installing"))}
+                                     "installing": bool(row.get("installing")),
+                                     "reads_only": row.get("graphUpdate") is False}
     return out
+
+
+def query_states(conn, graphname: str) -> dict[str, dict]:
+    """Every query created on the graph, installed or not:
+    ``{name: {"installed", "installing", "reads_only"}}``, in one call.
+    ``reads_only`` is true only when TigerGraph reports that the query does
+    not update the graph."""
+    conn.graphname = graphname
+    return _state_rows(conn.getQueryInfo() or [])
+
+
+def query_state(conn, graphname: str, name: str) -> dict:
+    """The state of one query, as in query_states; ``{}`` when it does not
+    exist."""
+    conn.graphname = graphname
+    return _state_rows(conn.getQueryInfo(queryName=name) or []).get(name) or {}
+
+
+# The reason a query that may change data is not a tool.
+WRITES_REASON = "the query can change data; only queries that read can be tools"
 
 
 _HEADER_RE = r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:DISTRIBUTED\s+)?QUERY\s+{name}\s*\("
@@ -447,6 +464,8 @@ def discover(conn, graphname: str, registered: dict[str, dict]) -> dict:
                 skipped.append({"name": name, "reason": f"its parameters could not be read: {exc}"})
                 continue
         state = evaluate_query(name, row, typed)
+        if state["ok"] and not states[name]["reads_only"]:
+            state = {"name": name, "ok": False, "reason": WRITES_REASON, "tool": None}
         if not state["ok"]:
             if name in registered:
                 state["registered"] = True
@@ -535,6 +554,9 @@ def register(conn, graphname: str, names: list[str], user: Optional[str]) -> dic
         if name not in created:
             failed.append({"name": name, "reason": "the query does not exist"})
             continue
+        if not created[name]["reads_only"]:
+            failed.append({"name": name, "reason": WRITES_REASON})
+            continue
         try:
             typed = read_param_types(conn, name)
         except Exception as exc:
@@ -589,33 +611,13 @@ def _to_query_args(params: list[dict], kwargs: dict) -> dict:
 
 
 def _query_state(conn, graphname: str, name: str) -> Optional[dict]:
-    """The query's install state; ``{}`` when it does not exist and ``None``
-    when that cannot be checked."""
+    """The query's state; ``{}`` when it does not exist and ``None`` when
+    that cannot be checked."""
     try:
-        return query_states(conn, graphname).get(name) or {}
+        return query_state(conn, graphname, name)
     except Exception as exc:
         logger.warning("Could not read the state of query %s: %s", name, exc)
         return None
-
-
-# How each registered query last ran: (graph, query) -> (installed, when
-# checked). Read from TigerGraph on the first run and again after
-# MODE_RECHECK_SECONDS, so a query installed later runs installed.
-_run_mode: dict[tuple[str, str], tuple[bool, float]] = {}
-MODE_RECHECK_SECONDS = 300
-
-
-def _installed_mode(conn, graphname: str, name: str) -> bool:
-    key = (graphname, name)
-    known = _run_mode.get(key)
-    if known and time.time() - known[1] <= MODE_RECHECK_SECONDS:
-        return known[0]
-    state = _query_state(conn, graphname, name)
-    # When the state cannot be read, or the query does not exist, the
-    # installed run reports the error.
-    installed = True if not state else bool(state.get("installed"))
-    _run_mode[key] = (installed, time.time())
-    return installed
 
 
 def _make_runner(graphname: str, tool: dict):
@@ -625,23 +627,27 @@ def _make_runner(graphname: str, tool: dict):
     def _fn(ctx, **kwargs):
         ctx.emit(f"Running registered query {name}")
         args = _to_query_args(params, kwargs)
+        # The query can change in TigerGraph after it is registered, so each
+        # run reads its state: it runs only while TigerGraph reports that it
+        # does not update the graph.
+        state = _query_state(ctx.conn, graphname, name)
+        if state is not None and state and not state["reads_only"]:
+            logger.warning("registered query %s can change data; not run", name)
+            return {"ok": False, "context": None, "citations": [],
+                    "summary": (f"Registered query {name} can change data, so it is not run. "
+                                "An admin needs to unregister it.")}
         try:
+            if not state:
+                raise RuntimeError("the state of the query could not be read"
+                                   if state is None else "the query does not exist")
             # An installed query runs installed. A query that is not
             # installed, or is still installing, runs in interpreted mode.
             # Every run has the configured query time limit, also on a
             # connection that does not send one itself.
             runner = _with_limit(ctx.conn)
-            if _installed_mode(ctx.conn, graphname, name):
-                try:
-                    result = runner.runInstalledQuery(name, params=args)
-                except Exception:
-                    _run_mode.pop((graphname, name), None)
-                    if _installed_mode(ctx.conn, graphname, name):
-                        raise
-                    result = None
+            if state["installed"]:
+                result = runner.runInstalledQuery(name, params=args)
             else:
-                result = None
-            if result is None and not _installed_mode(ctx.conn, graphname, name):
                 result = runner.runInterpretedQuery(
                     interpreted_text(ctx.conn, graphname, name), params=args)
         except Exception as exc:

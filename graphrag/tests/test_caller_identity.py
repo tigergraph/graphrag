@@ -123,6 +123,16 @@ class TestSignInWithGraphRolesOnly(unittest.TestCase):
                 ui.auth("anna", "wrong")
         self.assertEqual(ctx.exception.status_code, 401)
 
+    def test_a_busy_catalog_is_503(self):
+        busy = "Try lock timeout, failed to lock catalog. Another command is running."
+        with patch.object(ui, "TigerGraphConnection", self._conn(busy)), \
+                patch.object(ui, "_get_user_role_details") as roles:
+            with self.assertRaises(ui.HTTPException) as ctx:
+                ui.auth("anna", "pw")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("Retry-After", ctx.exception.headers)
+        roles.assert_not_called()
+
 
 class TestChatHistoryHeader(unittest.TestCase):
     def test_token_sign_in_is_sent_as_bearer(self):
@@ -261,6 +271,22 @@ class TestGraphAdminChatService(unittest.TestCase):
         self._refused({"llm_service": "huggingface", "llm_model": "m",
                        "endpoint_url": "https://example.test"})
 
+    def test_another_host_with_an_own_key_is_allowed(self):
+        self._check({"llm_service": "openai", "llm_model": "gpt-4o",
+                     "base_url": "https://models.example.test/v1",
+                     "authentication_configuration": {"OPENAI_API_KEY": "sk-own"}})
+        self._check({"llm_service": "openai", "llm_model": "gpt-4o",
+                     "base_url": "https://models.example.test/v1"},
+                    top_auth={"OPENAI_API_KEY": "sk-own"})
+
+    def test_another_host_with_the_saved_key_is_refused(self):
+        self._refused({"llm_service": "openai", "llm_model": "gpt-4o",
+                       "base_url": "https://models.example.test/v1",
+                       "authentication_configuration": {"OPENAI_API_KEY": ui.MASKED_SECRET}})
+        self._refused({"llm_service": "openai", "llm_model": "gpt-4o",
+                       "base_url": "https://models.example.test/v1",
+                       "authentication_configuration": {"OPENAI_API_KEY": ""}})
+
     def test_the_prompt_folder_is_refused(self):
         self._refused({"llm_model": "gpt-4o", "prompt_path": "/code/configs/"})
 
@@ -313,6 +339,36 @@ class TestQueryToolTimeLimit(unittest.TestCase):
         conn = SimpleNamespace()
         self.assertIs(qt._with_limit(conn), conn)
 
+
+
+class TestServiceAddresses(unittest.TestCase):
+    """Only a superuser changes the hosts GraphRAG calls with users' passwords."""
+
+    CURRENT = {"ecc": "http://graphrag-ecc:8001", "chat_history_api": "http://chat-history:8002"}
+
+    def test_a_globaldesigner_keeps_the_service_addresses(self):
+        data = {"chunker": "markdown", "ecc": self.CURRENT["ecc"]}
+        ui._check_service_addresses(["globaldesigner"], data, dict(self.CURRENT), carry_over=True)
+        self.assertEqual(data, {"chunker": "markdown", **self.CURRENT})
+
+    def test_a_globaldesigner_cannot_change_a_service_address(self):
+        for key in ("ecc", "chat_history_api"):
+            with self.subTest(key=key), self.assertRaises(ui.HTTPException) as ctx:
+                ui._check_service_addresses(["globaldesigner"], {key: "http://example.test"},
+                                            dict(self.CURRENT), carry_over=False)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_a_superuser_can_change_a_service_address(self):
+        data = {"ecc": "http://ecc.example.test:8001"}
+        ui._check_service_addresses(["superuser"], data, dict(self.CURRENT), carry_over=True)
+        self.assertEqual(data, {"ecc": "http://ecc.example.test:8001"})
+
+
+class TestEncryptionKeyRoles(unittest.TestCase):
+    def test_a_chosen_key_needs_a_superuser(self):
+        from app.routers import encryption
+        self.assertEqual(encryption._key_roles("a2V5"), {"superuser"})
+        self.assertEqual(encryption._key_roles(None), {"superuser", "globaldesigner"})
 
 if __name__ == "__main__":
     unittest.main()

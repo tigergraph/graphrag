@@ -13,7 +13,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """Admin API of the data encryption keys (superuser and globaldesigner;
-downloading a key is superuser only). Every action, also a refused one, goes
+downloading a key and choosing a new key are superuser only). Every action, also a refused one, goes
 to the audit log. Keys never appear in a response except in the download."""
 
 from __future__ import annotations
@@ -33,6 +33,14 @@ from routers.ui import _get_user_role_details, _require_roles, ui_basic_auth
 router = APIRouter(tags=["Encryption"])
 PREFIX = "/ui/encryption"
 ADMIN_ROLES = {"superuser", "globaldesigner"}
+SUPERUSER = {"superuser"}
+
+
+def _key_roles(key: Optional[str]) -> set:
+    """Who may make ``key`` the new global or graph key: a key the caller
+    knows needs a superuser, as downloading a key does. A generated key
+    needs an admin."""
+    return SUPERUSER if key else ADMIN_ROLES
 CHAT = "chat_history"
 
 Creds = Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)]
@@ -181,7 +189,7 @@ async def rotate_master(body: RotateBody, creds: Creds):
     def rotate(user):
         _require_deep_agent(graph)
         return m.rotate_master(graph, body.key, body.previous_key, user)
-    return await _run(creds, ADMIN_ROLES, "rotate_master", graph, rotate)
+    return await _run(creds, _key_roles(body.key), "rotate_master", graph, rotate)
 
 
 @router.post(PREFIX + "/key")
@@ -203,7 +211,7 @@ async def use_graph_key(body: OwnKeyBody, creds: Creds):
     def use(user):
         _require_deep_agent(graph)
         return m.use_graph_key(graph, body.key, user)
-    return await _run(creds, ADMIN_ROLES, "use_graph_key", graph, use)
+    return await _run(creds, _key_roles(body.key), "use_graph_key", graph, use)
 
 
 @router.post(PREFIX + "/global_key")
@@ -222,7 +230,7 @@ async def use_global_key(body: GraphBody, creds: Creds):
 async def download_key(creds: Creds, graphname: Optional[str] = None):
     m = data_encryption.manager()
     graph = _graph(graphname)
-    return await _run(creds, {"superuser"}, "download", graph,
+    return await _run(creds, SUPERUSER, "download", graph,
                       lambda user: m.download(graph, user))
 
 

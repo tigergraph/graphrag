@@ -182,12 +182,14 @@ function NewKeyDialog({
   confirmLabel,
   onSubmit,
   onClose,
+  allowOwn,
 }: {
   title: string;
   name: string;
   confirmLabel: string;
   onSubmit: (key: string | null) => Promise<void>;
   onClose: () => void;
+  allowOwn: boolean;
 }) {
   const [own, setOwn] = useState(false);
   const [text, setText] = useState("");
@@ -213,14 +215,18 @@ function NewKeyDialog({
         </Button>
       }
     >
-      <div className="space-y-2 text-sm text-black dark:text-white mb-3">
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input type="radio" checked={!own} onChange={() => setOwn(false)} /> Generate a new {name}
-        </label>
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input type="radio" checked={own} onChange={() => setOwn(true)} /> Use my own {name}
-        </label>
-      </div>
+      {allowOwn ? (
+        <div className="space-y-2 text-sm text-black dark:text-white mb-3">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="radio" checked={!own} onChange={() => setOwn(false)} /> Generate a new {name}
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="radio" checked={own} onChange={() => setOwn(true)} /> Use my own {name}
+          </label>
+        </div>
+      ) : (
+        <p className="text-sm text-black dark:text-white mb-3">A new {name} is generated.</p>
+      )}
       {own && <KeyInput value={text} onChange={setText} label={cap(name)} />}
       <p className="text-xs text-gray-600 dark:text-[#D9D9D9] mt-2">The stored memory stays readable.</p>
       {error && <p className="text-sm text-red-700 dark:text-red-300 mt-2">{error}</p>}
@@ -490,6 +496,7 @@ const MemoryEncryption = ({ scope, graph, showHeader = true }: Props) => {
           title={dialog.graph ? `Rotate the graph key of ${dialog.graph}` : "Rotate the global key"}
           name={dialog.graph ? "graph key" : "global key"}
           confirmLabel={dialog.graph ? "Rotate graph key" : "Rotate global key"}
+          allowOwn={isSuperuser}
           onClose={() => setDialog(null)}
           onSubmit={async (key) => {
             await call("/rotate_master", "POST", { graphname: dialog.graph || null, key });
@@ -502,6 +509,7 @@ const MemoryEncryption = ({ scope, graph, showHeader = true }: Props) => {
           title={`Use a graph key for ${dialog.graph}`}
           name="graph key"
           confirmLabel="Use graph key"
+          allowOwn={isSuperuser}
           onClose={() => setDialog(null)}
           onSubmit={async (key) => {
             await call("/graph_key", "POST", { graphname: dialog.graph, key });
