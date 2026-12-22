@@ -226,6 +226,21 @@ class TestExtractSchemaRequiresFilenames(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        roles = patch("app.routers.ui._get_user_role_details",
+                      return_value=([], {GRAPH: ["admin"]}, "testuser"))
+        self.roles = roles.start()
+        self.addCleanup(roles.stop)
+
+    @patch("app.routers.ui.auth", return_value=_ok_auth())
+    def test_a_user_who_is_not_a_graph_admin_is_refused(self, _mock_auth):
+        self.roles.return_value = (["globalobserver"], {GRAPH: ["queryreader"]}, "testuser")
+        with _ChdirTempDir():
+            resp = self.client.post(
+                f"/ui/{GRAPH}/extract_schema_from_jsonl",
+                json={"filenames": ["report.pdf"]},
+                auth=("testuser", "testpass"),
+            )
+        self.assertEqual(resp.status_code, 403, resp.text)
 
     @patch("app.routers.ui.auth", return_value=_ok_auth())
     def test_empty_filenames_returns_400(self, _mock_auth):
@@ -272,6 +287,22 @@ class TestConvertSampleFiles(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        roles = patch("app.routers.ui._get_user_role_details",
+                      return_value=([], {GRAPH: ["admin"]}, "testuser"))
+        self.roles = roles.start()
+        self.addCleanup(roles.stop)
+
+    @patch("app.routers.ui.auth", return_value=_ok_auth())
+    def test_a_user_who_is_not_a_graph_admin_is_refused(self, _mock_auth):
+        self.roles.return_value = (["globalobserver"], {GRAPH: ["queryreader"]}, "testuser")
+        with _ChdirTempDir() as tmp:
+            resp = self.client.post(
+                f"/ui/{GRAPH}/convert_sample_files",
+                files=[("files", ("report.pdf", io.BytesIO(b"x"), "application/pdf"))],
+                auth=("testuser", "testpass"),
+            )
+            self.assertEqual(resp.status_code, 403, resp.text)
+            self.assertFalse((tmp / "configs" / "graph_docs" / "uploads" / GRAPH / "report.pdf").exists())
 
     @patch("app.routers.ui.auth", return_value=_ok_auth())
     def test_writes_to_flat_layout_and_returns_saved_files(self, _mock_auth):

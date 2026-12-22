@@ -71,7 +71,7 @@
 ---
 
 ## Releases
-* **12/15/2026**: GraphRAG v2.1.0 released. Agentic answers run on a Deep Agent that remembers conversations and user preferences, graph admins can register GSQL queries as agent tools, GSQL can be chosen as the query language, and added per-graph keyword search, the Docling document parser, a Stored Files tab that ingests selected documents, and encryption of agent memory and chat history. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.1.0) for details.
+* **12/22/2026**: GraphRAG v2.1.0 released. Agentic answers run on a Deep Agent that remembers conversations and user preferences, graph admins can register GSQL queries as agent tools, GSQL can be chosen as the query language, and added per-graph keyword search, the Docling document parser, a Stored Files tab that ingests selected documents, and encryption of agent memory and chat history. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.1.0) for details.
 * **10/21/2026**: GraphRAG v2.0.4 released. Agentic answers reuse what the conversation and the graph schema already hold and plan from the graph's schema, Trace Logs show the structured queries that ran and the error of a failed answer, external MCP servers load again, and fixed planning and structured-query issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.4) for details.
 * **10/12/2026**: GraphRAG v2.0.3 released. Improved agentic answers to multi-part and follow-up questions, kept answers within the chat model's input limit, added deleting chat conversations individually, in groups, or all at once, made the Migration Assistant check a graph's schema before repairing it, and fixed document retrieval, ingestion, and contextual search issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.3) for details.
 * **8/28/2026**: GraphRAG v2.0.2 released. Added Migration Assistant data-integrity checks with targeted re-embedding of missing embeddings and re-summarization of incomplete community summaries, made agentic chat work with current and future tool-calling models automatically, and fixed rebuild, PDF extraction, and chat issues. See [Release Notes](https://github.com/tigergraph/graphrag/releases/tag/v2.0.2) for details.
@@ -457,11 +457,11 @@ All keys are kept in `configs/graph_configs/`, apart from the data in `configs/g
 - `<graph>/master.key` — the graph key of a graph that has one.
 - `<graph>/data_key.json`, `chat_history.data_key.json` — the data keys, encrypted with the global key or the graph key.
 
-Back up `configs/graph_configs/` and keep the backup apart from the data. Without the keys, the stored memory cannot be read.
+Back up `configs/graph_configs/` and keep the backup apart from the data. Without the keys, the stored memory cannot be read. The graphrag-ecc and chat-history containers mount the same `configs/` folder, and anyone who can read it, or a copy of it, can read the global key. To keep the global key out of that folder, use a mounted global key.
 
 **Mounted global key.** To keep the global key in a secret manager instead, mount it as a file and set `GRAPHRAG_ENCRYPTION_KEY_FILE` to its path. The file holds one 256-bit key in base64, or several, one per line with the current key first, or a key file downloaded from GraphRAG. GraphRAG only reads a mounted global key. In Kubernetes, mount the secret as a folder, not with `subPath`, so a changed secret reaches the container.
 
-**Managing the keys.** The **Memory Encryption** page under Setup → Server Configuration (superuser or globaldesigner; downloading a key needs superuser), for all graphs or for one graph:
+**Managing the keys.** The **Memory Encryption** page under Setup → Server Configuration (superuser or globaldesigner; downloading a key and using your own key need a superuser), for all graphs or for one graph:
 
 - **Rotate global key** / **Rotate graph key** — a GraphRAG-managed global key or graph key gets a new version, generated or your own. For a mounted global key, put the new key into the secret first, then click **Rotate global key**. If GraphRAG restarted after the secret changed, it asks for the previous global key once, and does not store it.
 - **Rotate data keys** — encrypts the stored memory again with new data keys, in the background: for all graphs and the chat history, or for one of them with the rotate icon on its row.
@@ -552,9 +552,9 @@ UPDATE DESCRIPTION OF QUERY_PARAM orders_per_month.since "First day of the perio
 
 The Describe tab writes the same description, and **Remove tool description** removes only the block. The Describe tab can also create a new query from its GSQL, with its description. With **Install the query** selected, the query is also installed in the background, which could take a few minutes; a query that is not installed can be installed later with **Install**. An installed query runs faster. A query that is not installed runs in interpreted mode. A query name can have at most 48 characters. The queries that GraphRAG installs itself are not listed and cannot become tools.
 
-**Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the graph's queries, installed or not, once and lists those with a valid block, marks the ones that are not installed, and the others with the reason they were skipped. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
+**Step 2: registration.** On the **Register** tab, a graph admin clicks **Discover queries**. GraphRAG reads the graph's queries, installed or not, once and lists those with a valid block, marks the ones that are not installed, and the others with the reason they were skipped. Only a query that TigerGraph reports as read-only can be registered. The admin selects queries and clicks **Register selected**. GraphRAG saves each tool, with its description and its parameters (types, descriptions and defaults), in `configs/graph_configs/<graph>/query_tools.json`. The agents build their tools from this file when they answer, so they make no TigerGraph call to find the tools.
 
-A tool's result is cut to its first 30,000 characters of JSON, and the agent is told so. A registered tool stays as it was saved until an admin registers it again. Discover marks a registered tool whose description or parameters changed in TigerGraph, and one whose query no longer exists. A tool whose query was dropped returns an error that says so when it runs. A tool runs its query installed when the query is installed, and in interpreted mode otherwise.
+A tool's result is cut to its first 30,000 characters of JSON, and the agent is told so. A registered tool stays as it was saved until an admin registers it again. Discover marks a registered tool whose description or parameters changed in TigerGraph, and one whose query no longer exists. A tool whose query was dropped returns an error that says so when it runs. A tool runs its query installed when the query is installed, and in interpreted mode otherwise. Before each run, GraphRAG checks that TigerGraph still reports the query as read-only; a tool whose query can now change data returns an error and is not run.
 
 **Roles.** Discover, Register, Unregister and the Describe tab need a superuser, a globaldesigner, or a user with the admin role on the graph. Any user can list the registered tools. A tool runs with the signed-in user's connection, so TigerGraph permissions apply to every call.
 
@@ -667,7 +667,7 @@ On the **Upload** tab, **Add Files or Folders** adds files or a whole folder to 
 
 Select files one by one or by state, then:
 
-- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph and is marked as outdated. Ingested and Conflict files are not loaded.
+- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph, marked as outdated. The text that a file replaces is no longer searched. Ingested and Conflict files are not loaded.
 - **Delete selected** deletes the stored files. The documents in the graph do not change.
 
 To resolve a conflict, click **Rename** under a file in conflict and enter a new name; the extension stays the same. The file then gets its own state. Deleting one of the files also resolves the conflict.
@@ -684,7 +684,7 @@ Adding files, an ingest from Stored Files, a rebuild and the Migration Assistant
 
 For examples of how to ingest documents through the backend API, refer to the **[GraphRAG Demo Notebook](./docs/notebooks/GraphRAGDemo.ipynb)**.
 
-`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
+`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. The folder must be under `configs/graph_docs/`, for example `configs/graph_docs/server/<graph>/`. A superuser can name any folder there; a graph admin can name only the graph's own stored files. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
 
 
 [Go back to top](#top)
@@ -745,8 +745,8 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `reuse_embedding` | bool | `true` | Reuse existing embeddings instead of regenerating them. |
-| `ecc` | string | `"http://graphrag-ecc:8001"` | URL of the knowledge graph build service. No change needed when using the provided Docker Compose file. |
-| `chat_history_api` | string | `"http://chat-history:8002"` | URL of the chat history service. No change needed when using the provided Docker Compose file. |
+| `ecc` | string | `"http://graphrag-ecc:8001"` | URL of the knowledge graph build service. No change needed when using the provided Docker Compose file. Only a superuser can change it. |
+| `chat_history_api` | string | `"http://chat-history:8002"` | URL of the chat history service. No change needed when using the provided Docker Compose file. Only a superuser can change it. |
 | `chunker` | string | `"semantic"` | Default document chunker. Options: `semantic`, `character`, `regex`, `markdown`, `html`, `recursive`. |
 | `extractor` | string | `"llm"` | Entity extraction method. Use `llm` (schema-aware, recommended). `graphrag` is **deprecated** and will be removed in a future release. |
 | `strict_mode` | bool | `false` | Dynamic-schema enforcement during extraction. When `true`, entities and relationships that don't match the domain schema are dropped. When `false` (default), unmatched nodes fall back to generic `Entity` vertices. |
@@ -775,7 +775,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | ↳ `long_term_memory` | bool | `true` | Keep each user's lasting preferences across conversations. |
 | ↳ `subagents` | bool | `true` | Let the agent hand focused research to its helper agents. |
 | ↳ `recursion_limit` | int | `80` | Most steps the agent may take for one question. |
-| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's installed queries with its generic installed-query tool. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
+| ↳ `allow_installed_queries` | bool | `true` | Let the agent list and run the graph's read-only installed queries with its generic installed-query tool. Queries that change data are not available to it. Queries an admin registered as tools (see [GSQL queries as agent tools](#gsql-queries-as-agent-tools)) are a separate opt-in and stay available when this is `false`. |
 | ↳ `installed_query_allowlist` | list | `["*"]` | Name patterns of the installed queries the agent may run. |
 | ↳ `max_tool_output_chars` | int | `60000` | Most characters of one tool result the agent reads. |
 | `agent_style` | string | `"planned"` | Planned / Reactive agent only. Default agentic engine style: `"planned"` (plan the whole retrieval up front) or `"reactive"` (decide each step from the last result). The chat menu can override per request. See [Chat Engines and Agents](#chat-engines-and-agents). |
@@ -807,15 +807,24 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 
 ```json
 {
-    "chat-history": {
+    "chat_config": {
         "apiPort":"8002",
         "dbPath": "chats.db",
         "dbLogPath": "db.log",
         "logPath": "requestLogs.jsonl",
-        "conversationAccessRoles": ["superuser", "globaldesigner"]
+        "conversationAccessRoles": ["superuser", "globaldesigner"],
+        "authCacheSeconds": 60
     }
 }
 ```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `apiPort` | string | `"8002"` | Port of the chat history service. |
+| `conversationAccessRoles` | list | `["superuser", "globaldesigner"]` | TigerGraph roles that can read all users' feedback and conversations. |
+| `authCacheSeconds` | int | `60` | How long, in seconds, the chat history service remembers a signed-in user that TigerGraph has verified. `0` verifies every request. |
+
+The chat history service checks every request with TigerGraph, as the user who sent it. The provided Docker Compose files do not publish its port: only GraphRAG reaches it.
 
 [Go back to top](#top)
 

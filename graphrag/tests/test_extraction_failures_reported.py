@@ -129,11 +129,12 @@ class TestCreateIngestReportsFailures(unittest.TestCase):
         )
 
     def _run(self, result):
+        # Server ingest reads folders under the documents root only.
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             TextExtractor, "process_folder", return_value=result
-        ):
+        ), patch("common.utils.graph_docs.DOCS_ROOT", tmp):
             return self.supportai.create_ingest(
-                "g", self._config(os.path.join(tmp, "uploads")), MagicMock()
+                "g", self._config(os.path.join(tmp, "server", "g")), MagicMock()
             )
 
     def test_partial_failure_returns_the_failed_files(self):
@@ -199,11 +200,11 @@ class TestPublicCreateIngestRoute(unittest.TestCase):
             # Ingest needs an admin of the graph.
             "routers.ui._get_user_role_details",
             return_value=(["superuser"], {}, "user"),
-        ):
+        ), patch("common.utils.graph_docs.DOCS_ROOT", tmp):
             resp = self.client.post(
                 "/g/supportai/create_ingest",
                 json={"data_source": "server", "file_format": "multi",
-                      "data_source_config": {"data_path": os.path.join(tmp, "uploads")}},
+                      "data_source_config": {"data_path": os.path.join(tmp, "server", "g")}},
                 auth=("user", "pass"),
             )
         self.assertEqual(resp.status_code, 400, resp.text)

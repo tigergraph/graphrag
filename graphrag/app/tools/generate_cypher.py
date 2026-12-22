@@ -65,6 +65,16 @@ def run_cypher(conn, cypher: str, timeout_ms: int = None) -> list:
 # Clauses that change data. Retrieval only reads, whatever the model writes.
 _WRITE_CLAUSE = re.compile(r"\b(CREATE|MERGE|SET|REMOVE|DELETE)\b", re.I)
 _STRING_LITERAL = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'")
+# Comments, strings and `quoted names`, read left to right as the server
+# reads them, so a quote inside a comment or a name cannot hide a clause.
+_NOT_CODE = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|`[^`]*`", re.S)
+
+
+def writes_data(cypher: str) -> bool:
+    """True when ``cypher`` has a clause that changes data."""
+    return bool(_WRITE_CLAUSE.search(_NOT_CODE.sub(" ", cypher)))
+
 
 # TigerGraph limits worth a direct hint when the check reports them.
 _HINTS = (
@@ -109,7 +119,7 @@ def check_cypher(conn, cypher: str):
     a valid query, or None when the check is not available, so the caller
     runs the query to find out.
     """
-    if _WRITE_CLAUSE.search(_STRING_LITERAL.sub('""', cypher)):
+    if writes_data(cypher):
         return ["The query changes data. Write a query that only reads (MATCH ... RETURN)."]
     try:
         result = conn.checkQuerySemantic(_interpreted(conn, cypher))

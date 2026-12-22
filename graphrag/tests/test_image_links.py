@@ -1,5 +1,6 @@
 """Image links in final answers: every engine returns links the chat UI can
-load (tg:// -> /ui/image_vertex/<graph>/<id>; S3 presigned on AWS Bedrock)."""
+load (tg:// -> /ui/image_vertex/<graph>/<id>; S3 presigned on AWS Bedrock),
+and no image from another host."""
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -16,7 +17,20 @@ class TestLinkRewrite(unittest.TestCase):
         out = image_links.resolve_image_links(TG_ANSWER, "G")
         self.assertIn(CONVERTED, out)
         self.assertNotIn("tg://", out)
-        self.assertIn("![x](https://e.com/a.png)", out)
+
+    def test_images_from_other_hosts_become_their_description(self):
+        out = image_links.resolve_image_links(TG_ANSWER, "G")
+        self.assertIn("See also x.", out)
+        self.assertNotIn("e.com", out)
+        for text in ('![a](<https://e.com/p?d=1> "t")',
+                     "![a](https://bucket.s3.amazonaws.com/k?X-Amz-Signature=1)",
+                     "![a](/ui/image_vertex/Other/img_1)"):
+            with self.subTest(text=text):
+                self.assertEqual(image_links.resolve_image_links(text, "G"), "a")
+
+    def test_a_link_that_is_not_an_image_stays(self):
+        text = "See [the report](https://e.com/report)."
+        self.assertEqual(image_links.resolve_image_links(text, "G"), text)
 
     def test_text_without_images_is_unchanged(self):
         self.assertEqual(image_links.resolve_image_links("No images.", "G"), "No images.")
@@ -30,7 +44,10 @@ class TestLinkRewrite(unittest.TestCase):
         with mock.patch("boto3.client", return_value=client):
             bedrock = AWSBedrock.__new__(AWSBedrock)
             self.assertEqual(image_links.resolve_image_links(text, "G", bedrock), "![p](https://signed/url)")
-            self.assertEqual(image_links.resolve_image_links(text, "G", object()), text)
+            client.generate_presigned_url.reset_mock()
+            # A browser cannot load s3://, so without Bedrock the image is its description.
+            self.assertEqual(image_links.resolve_image_links(text, "G", object()), "p")
+            client.generate_presigned_url.assert_not_called()
 
     def test_a_link_that_cannot_be_signed_stays(self):
         client = mock.Mock()

@@ -24,8 +24,9 @@ services:
     build:
       context: .
       dockerfile: ecc/Dockerfile
-    ports:
-      - 8001:8001
+    # Reached by GraphRAG on the compose network only.
+    expose:
+      - "8001"
     environment:
       SERVER_CONFIG: "/code/configs/server_config.json"
       LOGLEVEL: "INFO"
@@ -40,8 +41,9 @@ services:
     build:
       context: chat-history/
       dockerfile: Dockerfile
-    ports:
-      - 8002:8002
+    # Reached by GraphRAG on the compose network only.
+    expose:
+      - "8002"
     environment:
       CONFIG_FILES: "/configs/server_config.json"
       LOGLEVEL: "INFO"

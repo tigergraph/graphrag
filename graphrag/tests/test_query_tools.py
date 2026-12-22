@@ -29,18 +29,20 @@ class FakeConn:
     """getQueryDescription / getQueryMetadata / runInstalledQuery as TigerGraph
     returns them."""
 
-    def __init__(self, queries=None, installed=None, created=None, installing=None):
+    def __init__(self, queries=None, installed=None, created=None, installing=None, writes=None):
         self.queries = queries or {}
         self.installed = installed if installed is not None else set(self.queries)
         self.created = created if created is not None else set(self.queries) | self.installed
         self.installing = installing or set()
+        self.writes = writes or set()
         self.calls = []
         self.graphname = "G"
 
-    def getQueryInfo(self):
-        self.calls.append(("getQueryInfo",))
-        return [{"name": n, "installed": n in self.installed, "installing": n in self.installing}
-                for n in sorted(self.created)]
+    def getQueryInfo(self, queryName=None):
+        self.calls.append(("getQueryInfo",) if queryName is None else ("getQueryInfo", queryName))
+        return [{"name": n, "installed": n in self.installed, "installing": n in self.installing,
+                 "graphUpdate": n in self.writes}
+                for n in sorted(self.created) if queryName in (None, n)]
 
     def getQueryContent(self, name):
         self.calls.append(("getQueryContent", name))
@@ -184,7 +186,6 @@ class _StoreTest(unittest.TestCase):
         self.cwd = os.getcwd()
         os.chdir(self.tmp.name)
         qt._cache.clear()
-        qt._run_mode.clear()
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -276,16 +277,10 @@ class TestStoredList(_StoreTest):
         self.assertTrue(run[0][1].startswith("INTERPRET QUERY (INT top = 5) FOR GRAPH G"))
         self.assertEqual(run[0][2]["since"], "2024-01-01")
 
-        # The next run goes straight to interpreted mode.
-        conn.calls.clear()
-        self.assertTrue(self._run(conn)["ok"])
-        self.assertNotIn("runInstalledQuery", [c[0] for c in conn.calls])
-
-        # Once installed, a run after the recheck interval runs installed.
+        # Once installed, the next run runs installed.
         conn.installed = {"orders"}
         conn.calls.clear()
-        with mock.patch.object(qt.time, "time", return_value=time.time() + qt.MODE_RECHECK_SECONDS + 1):
-            self.assertTrue(self._run(conn)["ok"])
+        self.assertTrue(self._run(conn)["ok"])
         self.assertEqual(conn.calls[-1][0], "runInstalledQuery")
 
     def test_an_installed_query_does_not_run_interpreted(self):
@@ -294,9 +289,40 @@ class TestStoredList(_StoreTest):
         conn.calls.clear()
         self.assertTrue(self._run(conn)["ok"])
         self.assertEqual([c[0] for c in conn.calls], ["getQueryInfo", "runInstalledQuery"])
+        self.assertEqual(conn.calls[0], ("getQueryInfo", "orders"))
+
+    def test_a_query_that_can_change_data_is_not_registered(self):
+        conn = FakeConn({"orders": ORDERS}, writes={"orders"})
+        result = qt.register(conn, "G", ["orders"], "alice")
+        self.assertEqual(result["registered"], [])
+        self.assertEqual(result["failed"], [{"name": "orders", "reason": qt.WRITES_REASON}])
+        found = qt.discover(conn, "G", {})
+        self.assertEqual(found["matching"], [])
+        self.assertEqual(found["skipped"][0]["reason"], qt.WRITES_REASON)
+
+    def test_a_registered_query_that_now_changes_data_is_not_run(self):
+        for installed in ({"orders"}, set()):
+            with self.subTest(installed=bool(installed)):
+                conn = FakeConn({"orders": ORDERS}, installed=installed)
+                qt.register(conn, "G", ["orders"], "alice")
+                conn.writes = {"orders"}
+                conn.calls.clear()
+                out = self._run(conn)
+                self.assertFalse(out["ok"])
+                self.assertIn("can change data", out["summary"])
+                self.assertFalse(any(c[0].startswith("run") for c in conn.calls))
+                found = qt.discover(conn, "G", qt.load_registered("G"))
+                self.assertEqual(found["skipped"][0]["reason"],
+                                 f"registered, but {qt.WRITES_REASON}")
+
+    def test_a_query_whose_state_cannot_be_read_is_not_run(self):
+        conn = FakeConn({"orders": ORDERS})
+        qt.register(conn, "G", ["orders"], "alice")
         conn.calls.clear()
-        self.assertTrue(self._run(conn)["ok"])
-        self.assertEqual([c[0] for c in conn.calls], ["runInstalledQuery"])
+        with mock.patch.object(conn, "getQueryInfo", side_effect=Exception("timeout")):
+            out = self._run(conn)
+        self.assertFalse(out["ok"])
+        self.assertFalse(any(c[0].startswith("run") for c in conn.calls))
 
     def _run(self, conn):
         tool = qt.registered_query_tools("G")["graphrag__gsql__orders"]

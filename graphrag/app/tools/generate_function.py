@@ -35,6 +35,7 @@ from .validation_utils import (
     NoDocumentsFoundException,
     NoRegisteredFunctionsException,
     validate_function_call,
+    run_function_call,
     validate_schema,
 )
 
@@ -251,8 +252,7 @@ class GenerateFunction(BaseTool):
             return e
 
         try:
-            loc = {}
-            exec("res = conn." + parsed_func, {"conn": self.conn}, loc)
+            loc = {"res": run_function_call(self.conn, parsed_func)}
             LogWriter.info(f"request_id={req_id_cv.get()} EXIT GenerateFunction._run()")
             if "runInstalledQuery" in parsed_func:
                 query_name = parsed_func.split("(")[1].split(",")[0].strip("'")

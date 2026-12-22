@@ -188,6 +188,16 @@ const AuthenticatedImage: FC<{ src: string; alt: string }> = ({ src, alt }) => {
   return <img src={imageSrc} alt={alt} className="max-w-full h-auto rounded-md" />;
 };
 
+function isPresignedS3(src: string): boolean {
+  try {
+    const url = new URL(src);
+    return url.protocol === "https:" && url.hostname.endsWith(".amazonaws.com")
+      && url.searchParams.has("X-Amz-Signature");
+  } catch {
+    return false;
+  }
+}
+
 export const CustomChatMessage: FC<IChatbotMessageProps> = ({
   message,
 }) => {
@@ -234,8 +244,13 @@ export const CustomChatMessage: FC<IChatbotMessageProps> = ({
       if (src.startsWith('/ui/image_vertex/')) {
         return <AuthenticatedImage src={src} alt={alt || 'Image'} />;
       }
-      // For external images, use regular img tag
-      return <img src={src} alt={alt} className="max-w-full h-auto rounded-md" />;
+      // A presigned S3 link that GraphRAG made for an answer on AWS Bedrock.
+      if (isPresignedS3(src)) {
+        return <img src={src} alt={alt} referrerPolicy="no-referrer" className="max-w-full h-auto rounded-md" />;
+      }
+      // An image from any other host is not loaded: text in a document can
+      // tell the model to put data into an image link.
+      return <span>{alt}</span>;
     },
   };
 

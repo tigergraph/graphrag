@@ -5,22 +5,27 @@ import (
 	"chat-history/structs"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Get all of the conversations for a user
 // "GET /user/{userId}"
 func GetUserConversations(w http.ResponseWriter, r *http.Request) {
 	userId := r.PathValue("userId")
-	if _, code, reason, ok := auth(userId, r); !ok {
-		w.Header().Add("Content-Type", "application/json")
-		w.WriteHeader(code)
-		w.Write(reason)
+	caller, ok := verifyCaller(w, r)
+	if !ok {
+		return
+	}
+	if userId != caller.Name {
+		writeReason(w, http.StatusForbidden,
+			fmt.Sprintf("%s is not authorized to retrieve conversations for user %s", caller.Name, userId))
 		return
 	}
 
@@ -38,8 +43,8 @@ func GetUserConversations(w http.ResponseWriter, r *http.Request) {
 func GetConversation(w http.ResponseWriter, r *http.Request) {
 	conversationId := r.PathValue("conversationId")
 	merge := strings.ToLower(r.URL.Query().Get("merge")) == "true"
-	if userId, code, reason, ok := auth("", r); ok {
-		conversation := db.GetUserConversationById(userId, conversationId)
+	if caller, ok := verifyCaller(w, r); ok {
+		conversation := db.GetUserConversationById(caller.Name, conversationId)
 		if merge {
 			conversation = mergeConversationHistory(conversation)
 		}
@@ -49,10 +54,6 @@ func GetConversation(w http.ResponseWriter, r *http.Request) {
 		} else {
 			panic(err)
 		}
-	} else {
-		w.Header().Add("Content-Type", "application/json")
-		w.WriteHeader(code)
-		w.Write(reason)
 	}
 }
 
@@ -69,8 +70,12 @@ func mergeConversationHistory(convo []structs.Message) []structs.Message {
 		}
 	}
 
+	// A message can name itself or a later message as its parent: each
+	// message is taken once, so such a loop ends the branch.
 	merged := []structs.Message{}
-	for latest != nil {
+	seen := map[string]bool{}
+	for latest != nil && !seen[latest.MessageId.String()] {
+		seen[latest.MessageId.String()] = true
 		merged = append(merged, *latest)
 		if latest.ParentId == nil {
 			break
@@ -104,7 +109,8 @@ func UpdateConversation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// check if the conversation trying to be written to belongs to the user
-	if user, code, reason, ok := auth("", r); ok {
+	if caller, ok := verifyCaller(w, r); ok {
+		user := caller.Name
 		userConvos := db.GetUserConversations(user)
 		var conversation *structs.Conversation
 		for _, c := range userConvos {
@@ -136,10 +142,6 @@ func UpdateConversation(w http.ResponseWriter, r *http.Request) {
 		} else {
 			panic(err)
 		}
-	} else {
-		w.Header().Add("Content-Type", "application/json")
-		w.WriteHeader(code)
-		w.Write(reason)
 	}
 }
 
@@ -147,15 +149,12 @@ func UpdateConversation(w http.ResponseWriter, r *http.Request) {
 // "DELETE /conversation/{conversationId}"
 func DeleteConversation(w http.ResponseWriter, r *http.Request) {
 	conversationId := r.PathValue("conversationId")
-	userId, code, reason, ok := auth("", r)
+	caller, ok := verifyCaller(w, r)
 	if !ok {
-		w.Header().Add("Content-Type", "application/json")
-		w.WriteHeader(code)
-		w.Write(reason)
 		return
 	}
 
-	deleted, err := db.DeleteUserConversation(userId, conversationId)
+	deleted, err := db.DeleteUserConversation(caller.Name, conversationId)
 	if err != nil {
 		panic(err)
 	}
@@ -169,34 +168,33 @@ func DeleteConversation(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"message":"Conversation deleted successfully"}`))
 }
 
-// Basic auth helper
-func auth(userId string, r *http.Request) (string, int, []byte, bool) {
-	usr, _, ok := r.BasicAuth()
-	if !ok {
-		reason := []byte(`{"reason":"missing Authorization header"}`)
-		return usr, 401, reason, false
-	} else if userId != "" && userId != usr {
-		reason := []byte(fmt.Sprintf(`{"reason":"%s is not authorized to retrieve conversations for user %s"}`, usr, userId))
-		return usr, 403, reason, false
-	}
+// errUnauthorized: TigerGraph refused the sign-in.
+var errUnauthorized = errors.New("TigerGraph refused the sign-in")
 
-	return usr, 0, nil, true
+// executeGSQL sends a GSQL query to TigerGraph as username and password.
+func executeGSQL(hostname, username, password, query, gsPort string) (string, error) {
+	credentials := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+	return executeGSQLAs(hostname, "Basic "+credentials, query, gsPort)
 }
 
-// executeGSQL sends a GSQL query to TigerGraph with basic authentication and returns the response.
-// TigerGraph 4 serves GSQL at /gsql/v1/statements; TigerGraph 3 at /gsqlserver/gsql/file.
-func executeGSQL(hostname, username, password, query, gsPort string) (string, error) {
+// executeGSQLAs sends a GSQL query to TigerGraph with the given Authorization
+// header (Basic or Bearer) and returns the response. TigerGraph 4 serves GSQL
+// at /gsql/v1/statements; TigerGraph 3 at /gsqlserver/gsql/file.
+func executeGSQLAs(hostname, authorization, query, gsPort string) (string, error) {
 	base := fmt.Sprintf("%s:%s", hostname, gsPort)
 	if strings.Contains(hostname, "tgcloud") {
 		base = fmt.Sprintf("%s:443", hostname)
 	}
-	body, status, err := postGSQL(base+"/gsql/v1/statements", "text/plain", query, username, password)
+	body, status, err := postGSQL(base+"/gsql/v1/statements", "text/plain", query, authorization)
 	if err == nil && status == http.StatusNotFound {
 		body, status, err = postGSQL(base+"/gsqlserver/gsql/file", "application/x-www-form-urlencoded",
-			url.QueryEscape(query), username, password)
+			url.QueryEscape(query), authorization)
 	}
 	if err != nil {
 		return "", err
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return "", errUnauthorized
 	}
 	if status != http.StatusOK {
 		return "", fmt.Errorf("GSQL request failed with status %d", status)
@@ -204,15 +202,14 @@ func executeGSQL(hostname, username, password, query, gsPort string) (string, er
 	return body, nil
 }
 
-func postGSQL(requestURL, contentType, data, username, password string) (string, int, error) {
+func postGSQL(requestURL, contentType, data, authorization string) (string, int, error) {
 	req, err := http.NewRequest("POST", requestURL, strings.NewReader(data))
 	if err != nil {
 		return "", 0, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	auth := fmt.Sprintf("%s:%s", username, password)
-	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
-	resp, err := (&http.Client{}).Do(req)
+	req.Header.Set("Authorization", authorization)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return "", 0, err
 	}
@@ -259,29 +256,14 @@ func parseUserRoles(userInfo string, userName string) []string {
 
 // GetFeedback retrieves feedback data for conversations
 // "Get /get_feedback"
-func GetFeedback(hostname, gsPort string, conversationAccessRoles []string) http.HandlerFunc {
+func GetFeedback(conversationAccessRoles []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		usr, pass, ok := r.BasicAuth()
+		caller, ok := verifyCaller(w, r)
 		if !ok {
-			w.Header().Add("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"reason":"missing Authorization header"}`))
 			return
 		}
-
-		// Verify if the user has the required role
-		userInfo, err := executeGSQL(hostname, usr, pass, "SHOW USER", gsPort)
-		if err != nil {
-			reason := []byte(`{"reason":"failed to retrieve feedback data"}`)
-			w.Header().Add("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			w.Write(reason)
-			return
-		}
-
-		// Parse and check roles
-		userRoles := parseUserRoles(userInfo, usr)
-		if !hasAdminAccess(userRoles, conversationAccessRoles) {
+		usr := caller.Name
+		if !hasAdminAccess(caller.Roles, conversationAccessRoles) {
 			// Fetch chat history messages for this specific user
 			conversations := db.GetUserConversations(usr)
 
@@ -332,18 +314,12 @@ func GetFeedback(hostname, gsPort string, conversationAccessRoles []string) http
 
 // requireAdmin checks that the caller has one of the conversation access
 // roles. It writes the error response and returns false otherwise.
-func requireAdmin(w http.ResponseWriter, r *http.Request, hostname, gsPort string, adminRoles []string) bool {
-	usr, pass, ok := r.BasicAuth()
+func requireAdmin(w http.ResponseWriter, r *http.Request, adminRoles []string) bool {
+	caller, ok := verifyCaller(w, r)
 	if !ok {
-		writeReason(w, http.StatusUnauthorized, "missing Authorization header")
 		return false
 	}
-	userInfo, err := executeGSQL(hostname, usr, pass, "SHOW USER", gsPort)
-	if err != nil {
-		writeReason(w, http.StatusUnauthorized, "failed to verify the user")
-		return false
-	}
-	if !hasAdminAccess(parseUserRoles(userInfo, usr), adminRoles) {
+	if !hasAdminAccess(caller.Roles, adminRoles) {
 		writeReason(w, http.StatusForbidden, "insufficient permissions")
 		return false
 	}
@@ -360,9 +336,9 @@ func writeReason(w http.ResponseWriter, code int, reason string) {
 // ListMessages returns the stored text of messages, for the GraphRAG
 // encryption job.
 // "GET /messages?after=<id>&limit=<n>"
-func ListMessages(hostname, gsPort string, adminRoles []string) http.HandlerFunc {
+func ListMessages(adminRoles []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !requireAdmin(w, r, hostname, gsPort, adminRoles) {
+		if !requireAdmin(w, r, adminRoles) {
 			return
 		}
 		var after uint64
@@ -392,9 +368,9 @@ func ListMessages(hostname, gsPort string, adminRoles []string) http.HandlerFunc
 
 // SetMessages replaces the content and comment of messages.
 // "POST /messages"
-func SetMessages(hostname, gsPort string, adminRoles []string) http.HandlerFunc {
+func SetMessages(adminRoles []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !requireAdmin(w, r, hostname, gsPort, adminRoles) {
+		if !requireAdmin(w, r, adminRoles) {
 			return
 		}
 		var updates []db.MessageText
@@ -413,9 +389,9 @@ func SetMessages(hostname, gsPort string, adminRoles []string) http.HandlerFunc 
 
 // DeleteMessageList deletes messages by message id.
 // "POST /messages/delete"
-func DeleteMessageList(hostname, gsPort string, adminRoles []string) http.HandlerFunc {
+func DeleteMessageList(adminRoles []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !requireAdmin(w, r, hostname, gsPort, adminRoles) {
+		if !requireAdmin(w, r, adminRoles) {
 			return
 		}
 		var body struct {

@@ -593,6 +593,8 @@ def create_ingest(
             data_path = ingest_config.data_source_config.get("data_path", None)
             if data_path is None:
                 raise Exception("Data path not provided for server processing")
+            if not graph_docs.in_docs_root(data_path):
+                raise ValueError(f"Server folders must be under {graph_docs.DOCS_ROOT}/.")
             temp_folder = os.path.join(os.path.dirname(data_path), "ingestion_temp", graphname)
         if filenames is not None:
             # Paths under the source folder, such as reports/2023/q1.pdf.
@@ -967,7 +969,9 @@ def ingest(
 
                 # Read from temporary folder containing JSONL files (one per input file)
                 data_path = ingest_config.get("data_path")
-                if not data_path or not os.path.exists(data_path):
+                if not graph_docs.in_docs_root(data_path):
+                    raise ValueError(f"Server folders must be under {graph_docs.DOCS_ROOT}/.")
+                if not os.path.exists(data_path):
                     raise Exception(f"Data path not found: {data_path}")
                 # Get all JSONL files from temp folder, subfolders included, or
                 # only the selected ones; each is named by its relative path.
