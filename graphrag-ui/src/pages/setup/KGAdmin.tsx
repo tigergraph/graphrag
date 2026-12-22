@@ -741,6 +741,7 @@ const KGAdmin = () => {
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshMessage, setRefreshMessage] = useState("");
+  const [removeReplaced, setRemoveReplaced] = useState(false);
   const [isRebuildRunning, setIsRebuildRunning] = useState(false);
   const isRebuildRunningRef = useRef(false);
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
@@ -1436,7 +1437,12 @@ const KGAdmin = () => {
             ? statusData.warnings
             : [];
           const usageLine = describeRunUsage(statusData.usage);
-          const usageText = usageLine ? `\n${usageLine}` : "";
+          const removed = statusData.removed_versions;
+          const removedLine =
+            removed && (removed.chunks > 0 || removed.entities > 0 || removed.images > 0)
+              ? `\nRemoved ${removed.chunks} chunk${removed.chunks === 1 ? "" : "s"}, ${removed.images ?? 0} image${removed.images === 1 ? "" : "s"} and ${removed.entities} entit${removed.entities === 1 ? "y" : "ies"} of replaced document versions.`
+              : "";
+          const usageText = removedLine + (usageLine ? `\n${usageLine}` : "");
           if (warnings.length > 0) {
             setRefreshMessage(
               `⚠️ Rebuild for "${graphName}" completed with warnings: ${warnings.join(" ")}${usageText}`
@@ -1524,10 +1530,13 @@ const KGAdmin = () => {
 
       setRefreshMessage("Submitting rebuild request...");
 
-      const response = await fetch(`/ui/${refreshGraphName}/rebuild_graph`, {
-        method: "POST",
-        headers: { Authorization: creds! },
-      });
+      const response = await fetch(
+        `/ui/${refreshGraphName}/rebuild_graph${removeReplaced ? "?remove_replaced=true" : ""}`,
+        {
+          method: "POST",
+          headers: { Authorization: creds! },
+        }
+      );
 
       if (!response.ok) {
         const errorData = await response.json();
@@ -3027,6 +3036,22 @@ const KGAdmin = () => {
                   </SelectContent>
                 </Select>
               </div>
+
+              <label className="flex items-start gap-2 text-sm text-black dark:text-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={removeReplaced}
+                  onChange={(e) => setRemoveReplaced(e.target.checked)}
+                  disabled={isRefreshing || isRebuildRunning || isCheckingStatus}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-300 dark:border-gray-600"
+                />
+                <span>
+                  Remove replaced document versions
+                  <span className="block text-xs text-gray-500 dark:text-gray-400">
+                    Earlier versions of replaced documents are removed from search results.
+                  </span>
+                </span>
+              </label>
 
               <div className="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4">
                 <p className="text-sm text-yellow-800 dark:text-yellow-200 font-medium">

@@ -3307,6 +3307,7 @@ async def forceupdate(
     graphname: ValidGraphName,
     creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
     bg_tasks: BackgroundTasks,
+    remove_replaced: bool = False,
 ):
     """
     Force update/refresh of a GraphRAG knowledge graph.
@@ -3319,6 +3320,9 @@ async def forceupdate(
     2. Type Processing
     3. Entity Processing (resolution)
     4. Community Processing (detection & summarization)
+
+    With ``remove_replaced``, the rebuild also removes the chunks and images
+    of replaced document versions, and the entities only they mention.
     """
     # Check if another graph is already rebuilding
     currently_rebuilding = get_rebuilding_graph()
@@ -3354,6 +3358,8 @@ async def forceupdate(
 
     ecc_base = graphrag_config.get("ecc", "http://graphrag-ecc:8001")
     ecc_update_url = f"{ecc_base}/{graphname}/graphrag/consistency_update"
+    if remove_replaced:
+        ecc_update_url += "?remove_replaced=true"
     ecc_status_url = f"{ecc_base}/{graphname}/graphrag/rebuild_status"
 
     LogWriter.info(f"Sending ECC rebuild request to: {ecc_update_url}")
@@ -4764,27 +4770,10 @@ def _skip_reason(f) -> str:
     return _SKIP_REASONS.get(f.state, "Not loaded.")
 
 
-def _graph_document_rows(conn, has_versions: bool) -> dict:
-    """``{doc_id: {"source_checksum": str, "outdated": bool}}`` for all
-    Documents of the graph, outdated ones included."""
-    select = (
-        f"{graph_docs.CHECKSUM_ATTR},{graph_docs.OUTDATED_ATTR}" if has_versions else "epoch_added"
-    )
-    rows = conn.getVertices("Document", select=select) or []
-    out = {}
-    for row in rows:
-        attrs = row.get("attributes") or {}
-        out[str(row.get("v_id", "")).lower()] = {
-            graph_docs.CHECKSUM_ATTR: attrs.get(graph_docs.CHECKSUM_ATTR) or "",
-            graph_docs.OUTDATED_ATTR: bool(attrs.get(graph_docs.OUTDATED_ATTR)),
-        }
-    return out
-
-
 def _kept_files_with_states(graphname: str, conn):
     has_versions = supportai.graph_has_document_versions(conn)
     files = graph_docs.list_kept_files(graphname)
-    graph_docs.assign_states(files, _graph_document_rows(conn, has_versions), has_versions)
+    graph_docs.assign_states(files, supportai.graph_document_rows(conn, has_versions), has_versions)
     return files, has_versions
 
 
@@ -4858,33 +4847,19 @@ def ingest_documents(
     return {**result, "usage": usage.summary()}
 
 
-def _delete_document_chunks(conn, doc_id: str) -> int:
-    """Delete the chunks of a document (each DocumentChunk and its Content;
-    their edges go with them) and return how many there were."""
-    edges = conn.getEdges("Document", quote(str(doc_id), safe=""), edgeType="HAS_CHILD",
-                          targetVertexType="DocumentChunk") or []
-    ids = sorted({str(e.get("to_id")) for e in edges if e.get("to_id")})
-    for i in range(0, len(ids), 500):
-        batch = ids[i:i + 500]
-        conn.delVerticesById("DocumentChunk", batch)
-        conn.delVerticesById("Content", batch)
-    if ids:
-        LogWriter.info(f"Deleted {len(ids)} chunk(s) of document {doc_id} before it is processed again")
-    return len(ids)
-
-
 def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
     """Load selected kept files into the graph.
 
     Body: ``{"files": [{"source": "uploads", "name": "a.pdf"}], "override": false}``
 
     Files that are not converted yet are converted first. A not_ingested file
-    always loads. With ``override``, a changed or not_verified file loads its
-    content again and its Document is marked for processing again, and an
-    older_version file loads as a new Document that supersedes the old one
-    (the old Document is kept and marked outdated). Ingested and conflict
-    files never load. The document content is loaded only; a rebuild
-    processes it.
+    always loads. With ``override``, a changed or not_verified file loads as
+    a new version of its document, and an older_version file loads under its
+    current id. The version it replaces is kept, marked outdated, and stays
+    searchable until a rebuild has processed the new version. Override needs
+    the document versions the Migration Assistant sets up. Ingested and
+    conflict files never load. The document content is loaded only; a
+    rebuild processes it.
     """
     _require_document_admin(creds[1], graphname)
     selected = _selected_files(graphname, payload)
@@ -4940,10 +4915,10 @@ def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
             elif f.state == graph_docs.NOT_INGESTED:
                 to_load.append(f)
             elif f.state in graph_docs.OVERRIDE_STATES and override:
-                if f.state == graph_docs.OLDER_VERSION and not has_versions:
+                if not has_versions:
                     skipped.append({
                         "source": f.source, "name": f.name, "state": f.state,
-                        "reason": "Update the graph in the Migration Assistant to replace older versions.",
+                        "reason": "Set up document versions in the Migration Assistant to replace documents.",
                     })
                 else:
                     to_load.append(f)
@@ -4977,30 +4952,16 @@ def _ingest_documents(graphname: str, creds, payload: dict) -> dict:
                     failed.append({"source": f.source, "name": f.name,
                                    "error": r.get("error") or "The file could not be loaded."})
 
-        # 4. Mark overridden documents for processing again, and record
-        #    superseded older versions. The chunks of the replaced text are
-        #    deleted first: processing writes "<doc>_chunk_<i>" for the new
-        #    text only, so a shorter new version would leave the old tail,
-        #    and a superseded older version would still be searched.
+        # 4. Record the older versions that the files replace. New versions
+        #    of changed files were recorded when they loaded.
         now = int(time.time())
-        removed_chunks = 0
         for f in loaded:
-            if f.state in (graph_docs.CHANGED, graph_docs.NOT_VERIFIED):
-                for did in f.doc_ids:
-                    removed_chunks += _delete_document_chunks(conn, did)
-                    conn.upsertVertex("Document", did, {"epoch_processing": 0, "epoch_processed": 0})
-            elif f.state == graph_docs.OLDER_VERSION and f.legacy_id:
-                new_id = graph_docs.doc_id(f.name)
-                removed_chunks += _delete_document_chunks(conn, f.legacy_id)
-                conn.upsertVertex("Document", f.legacy_id, {graph_docs.OUTDATED_ATTR: True})
+            if f.state == graph_docs.OLDER_VERSION and f.legacy_id:
+                conn.upsertVertex("Document", f.legacy_id, graph_docs.replaced_attrs(now))
                 conn.upsertEdge(
-                    "Document", f.legacy_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
-                    {"epoch_added": now},
+                    "Document", f.legacy_id, graph_docs.SUPERSEDED_BY, "Document",
+                    graph_docs.doc_id(f.name), {"epoch_added": now},
                 )
-
-        if removed_chunks:
-            from supportai.keyword_index import invalidate_keyword_index
-            invalidate_keyword_index(graphname)
 
         return {
             "graphname": graphname,

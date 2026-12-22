@@ -25,6 +25,7 @@ from common.utils import run_usage
 from aiochannel import Channel, ChannelClosed
 from graphrag import workers
 from graphrag import util  # after workers: util and workers import each other
+from graphrag.replaced_versions import remove_replaced_versions
 from graphrag.util import (
     COMMUNITY_QUERIES,
     community_desc_progress,
@@ -736,7 +737,8 @@ async def summarize_communities(
         )
 
 
-async def run(graphname: str, conn: AsyncTigerGraphConnection, progress=None):
+async def run(graphname: str, conn: AsyncTigerGraphConnection, progress=None,
+              remove_replaced: bool = False):
     """
     Set up GraphRAG:
         - Install necessary queries.
@@ -751,6 +753,10 @@ async def run(graphname: str, conn: AsyncTigerGraphConnection, progress=None):
     each user-visible sub-phase; ECC's ``run_with_tracking`` wires it
     to the task's ``stage`` field so the UI rebuild dialog can show
     where the job is.
+
+    With *remove_replaced*, the chunks and images of replaced document
+    versions and the entities only they mention are removed after the
+    documents are processed, before communities are detected.
     """
 
     def _report(msg: str, current=None, total=None, clear_progress=False) -> None:
@@ -865,6 +871,16 @@ async def run(graphname: str, conn: AsyncTigerGraphConnection, progress=None):
     await upsert_chan.join()
     init_end = time.perf_counter()
     logger.info("Doc Processing End")
+
+    if remove_replaced:
+        _report("Removing replaced document versions", clear_progress=True)
+        try:
+            run_summary["removed_versions"] = await remove_replaced_versions(conn)
+        except Exception as e:
+            logger.error(f"Removing replaced document versions failed: {e}")
+            run_summary["warnings"].append(
+                "Replaced document versions could not be removed; they stay searchable."
+            )
 
     # Type Resolution — IS_HEAD_OF / HAS_TAIL writes happen inline in
     # the per-relationship extract step (workers.py); no post-processing

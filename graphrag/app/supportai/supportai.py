@@ -3,6 +3,8 @@ import json
 import uuid
 import logging
 import boto3
+import shutil
+import tempfile
 import time
 import re
 import pyTigerGraph as tg
@@ -686,6 +688,62 @@ def graph_has_document_versions(conn) -> bool:
     return all(name in attrs for name, _ in _VERSION_ATTRS) and has_edge
 
 
+def graph_document_rows(conn, has_versions: bool) -> dict:
+    """``{doc_id: {"source_checksum": str, "outdated": bool}}`` for all
+    Documents of the graph, outdated ones included."""
+    select = (
+        f"{graph_docs.CHECKSUM_ATTR},{graph_docs.OUTDATED_ATTR}" if has_versions else "epoch_added"
+    )
+    rows = conn.getVertices("Document", select=select) or []
+    out = {}
+    for row in rows:
+        attrs = row.get("attributes") or {}
+        out[str(row.get("v_id", "")).lower()] = {
+            graph_docs.CHECKSUM_ATTR: attrs.get(graph_docs.CHECKSUM_ATTR) or "",
+            graph_docs.OUTDATED_ATTR: bool(attrs.get(graph_docs.OUTDATED_ATTR)),
+        }
+    return out
+
+
+def _write_version_copy(src: str, dst: str, id_map: dict) -> None:
+    """Copy the converted file ``src`` to ``dst`` with the document ids
+    changed by ``id_map``."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, encoding="utf-8") as f_in, open(dst, "w", encoding="utf-8") as f_out:
+        for line in f_in:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                f_out.write(line if line.endswith("\n") else line + "\n")
+                continue
+            f_out.write(json.dumps(graph_docs.rewrite_record(rec, id_map), ensure_ascii=False) + "\n")
+
+
+def record_versions(conn, plan: dict, rows: dict) -> list[dict]:
+    """After ``plan`` (see graph_docs.plan_versions) loaded: mark each
+    replaced version outdated with a SUPERSEDED_BY edge to its new version;
+    a replaced version that was never processed is not processed. A new version that already existed as an outdated version becomes
+    current again and is processed again. Returns the replacements."""
+    from urllib.parse import quote
+
+    now = int(time.time())
+    replaced = []
+    for did, (new_id, old_id) in plan.items():
+        if rows.get(new_id, {}).get(graph_docs.OUTDATED_ATTR):
+            conn.delEdges("Document", quote(new_id, safe=""), graph_docs.SUPERSEDED_BY)
+            conn.upsertVertex("Document", new_id, {
+                graph_docs.OUTDATED_ATTR: False, "epoch_processing": 0, "epoch_processed": 0,
+            })
+        if old_id and old_id != new_id:
+            conn.upsertVertex("Document", old_id, graph_docs.replaced_attrs(now))
+            conn.upsertEdge("Document", old_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
+                            {"epoch_added": now})
+            replaced.append({"doc_id": did, "version": new_id, "replaces": old_id})
+    return replaced
+
+
 def document_versions_schema_gsql(graphname: str, doc_attrs=(), has_superseded: bool = False):
     """GSQL that adds what the graph lacks of the Document checksum and
     outdated attributes and the SUPERSEDED_BY edge type, or ``None`` when it
@@ -964,6 +1022,7 @@ def ingest(
                 "summary": processed_files
             }
         elif ingest_config.get("data_source") == "server":
+            version_dir = None
             try:
                 data_source_id = ingest_config.get("data_source_id", "DocumentContent")
 
@@ -992,6 +1051,28 @@ def ingest(
                 # Ensure loading job exists — recreate if missing (e.g. after schema drop)
                 _ensure_loading_jobs(conn, graphname, loader_info.load_job_id)
 
+                # New content for a document already in the graph loads as a
+                # new version, from a copy of the converted file with the
+                # version's id. Graphs without document versions load each
+                # document under its own id.
+                version_rows: dict = {}
+                plans: dict = {}
+                load_paths: dict = {}
+                if graph_has_document_versions(conn):
+                    version_rows = graph_document_rows(conn, True)
+                    for name in jsonl_files:
+                        src = os.path.join(data_path, *name.split("/"))
+                        plan = graph_docs.plan_versions(
+                            graph_docs.converted_documents(src) or {}, version_rows)
+                        plans[name] = plan
+                        id_map = {d: new for d, (new, _old) in plan.items() if new != d}
+                        if id_map:
+                            if version_dir is None:
+                                version_dir = tempfile.mkdtemp(prefix="graphrag_versions_")
+                            dst = os.path.join(version_dir, *name.split("/"))
+                            _write_version_copy(src, dst, id_map)
+                            load_paths[name] = dst
+
                 # A dropped/aborted connection during a load is transient — the
                 # same file loads on retry — so we run a first pass over all
                 # files, then retry the connection-failed ones after a short
@@ -1009,7 +1090,8 @@ def ingest(
                 def _load_one(jsonl_filename: str) -> dict:
                     """Run the loading job for one file; return its result dict.
                     Raises on failure so the caller can classify and retry."""
-                    jsonl_file = os.path.join(data_path, *jsonl_filename.split("/"))
+                    jsonl_file = load_paths.get(jsonl_filename) or os.path.join(
+                        data_path, *jsonl_filename.split("/"))
                     load_result = conn.runLoadingJobWithFile(jsonl_file, data_source_id, loader_info.load_job_id)
                     logger.info(f"Loading job raw result for {jsonl_filename}: {load_result}")
                     valid_lines = rejected_lines = doc_count = 0
@@ -1089,13 +1171,24 @@ def ingest(
                 total_doc_count = sum(
                     r.get('document_count', 0) for r in ingested_files if r.get('status') == 'success'
                 )
+                new_versions: list = []
+                for r in ingested_files:
+                    plan = plans.get(r["jsonl_file"])
+                    if r.get("status") == "success" and plan:
+                        new_versions += record_versions(conn, plan, version_rows)
+                if new_versions:
+                    logger.info(f"Loaded {len(new_versions)} new document version(s): "
+                                + ", ".join(v["version"] for v in new_versions))
                 # Keep temp files for potential re-ingestion (faster, no need to re-process PDFs/images)
                 # Files will be cleaned up when user deletes source files via delete endpoints
                 logger.info(f"Ingestion complete. Temp files preserved at: {data_path}")
                     
             except Exception as e:
                 raise Exception(f"Error during server markdown extraction and TigerGraph loading: {e}")
-            failed_files = [r["jsonl_file"] for r in ingested_files if r.get("status") != "success"]
+            finally:
+                if version_dir:
+                    shutil.rmtree(version_dir, ignore_errors=True)
+            failed_files =[r["jsonl_file"] for r in ingested_files if r.get("status") != "success"]
             n_ok = len(jsonl_files) - len(failed_files)
             if failed_files:
                 # Bounded retry exhausted — surface the shortfall so the caller
@@ -1114,6 +1207,7 @@ def ingest(
                 "document_count": total_doc_count,
                 "failed_files": failed_files,
                 "ingested_files": ingested_files,
+                "new_versions": new_versions,
             }
         else:
             raise Exception("Data source and file format combination not implemented")

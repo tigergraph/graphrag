@@ -390,7 +390,11 @@ def graphrag_update(
     credentials: Annotated[HTTPBase, Depends(security)],
     bg_tasks: BackgroundTasks,
     response: Response,
+    remove_replaced: bool = False,
 ):
+    """Start a rebuild. With ``remove_replaced``, the rebuild also removes
+    the chunks and images of replaced document versions, and the entities
+    only they mention."""
     if method != SupportAIMethod.SUPPORTAI and method != SupportAIMethod.GRAPHRAG:
         response.status_code = status.HTTP_404_NOT_FOUND
         return f"{method} is not a valid method. {SupportAIMethod.SUPPORTAI} or {SupportAIMethod.GRAPHRAG}"
@@ -400,6 +404,7 @@ def graphrag_update(
     ecc = (
         graphrag_config.get("ecc", "http://graphrag-ecc:8001")
         + f"/{graphname}/{method}/consistency_update"
+        + ("?remove_replaced=true" if remove_replaced else "")
     )
     LogWriter.info(f"Sending ECC request to: {ecc}")
     bg_tasks.add_task(

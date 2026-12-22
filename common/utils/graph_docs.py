@@ -22,6 +22,12 @@ file. The conversion writes it into each converted record, and the loading
 job stores it on the Document. A file's state compares the checksum of the
 file on disk with the Document's, so it is known without converting the
 file, and a file changed on disk is converted again before it is loaded.
+
+New content for a document already in the graph loads as a new version: a
+Document whose id is the document id with ``@`` and the first 8 characters
+of the new checksum (``q1.pdf@3f9a1c2b``). The earlier version stays, marked
+``outdated``, with a ``SUPERSEDED_BY`` edge to the new one. A rebuild removes
+the chunks of earlier versions once the new version has chunks of its own.
 """
 
 from __future__ import annotations
@@ -182,6 +188,96 @@ def doc_id(file_name: str) -> str:
     in lowercase. A file at the top of the graph's folder has its file name
     with the extension as id."""
     return doc_id_text(file_name).lower()
+
+
+VERSION_SEP = "@"
+_VERSION_SUFFIX = re.compile(r"@[0-9a-f]{8}$")
+
+
+def version_id(base_id: str, checksum: str) -> str:
+    """Id of a later version of the document ``base_id``, from the checksum
+    of its new content. The same content always gets the same id."""
+    return f"{str(base_id).lower()}{VERSION_SEP}{str(checksum).lower()[:8]}"
+
+
+def base_doc_id(did: str) -> str:
+    """The document id a version id belongs to: ``did`` without its version
+    suffix, or ``did`` itself for a first version."""
+    did = str(did).lower()
+    return _VERSION_SUFFIX.sub("", did)
+
+
+def replaced_attrs(now: int) -> dict:
+    """Document attributes that mark a version replaced, for upsertVertex.
+    A version that was never processed is marked processed, so a rebuild
+    does not extract text that a newer version already replaces."""
+    return {OUTDATED_ATTR: True, "epoch_processed": (now, "max")}
+
+
+def current_versions(graph_docs: dict) -> dict:
+    """``{document id: id of its current version}`` for the documents of the
+    graph that have one. The current version is the version not marked
+    outdated; a later version wins over the first if both are not outdated."""
+    out: dict = {}
+    for did in sorted(graph_docs):
+        if graph_docs[did].get(OUTDATED_ATTR):
+            continue
+        base = base_doc_id(did)
+        if base not in out or out[base] == base:
+            out[base] = did
+    return out
+
+
+def plan_versions(documents: dict, graph_docs: dict) -> dict:
+    """How to load ``documents`` (``{doc_id: checksum}``) into a graph whose
+    Documents are ``graph_docs`` (see assign_states).
+
+    Returns ``{doc_id: (id to load as, id of the version it replaces or
+    None)}``. A document with no version in the graph loads under its own
+    id. Content the current version already has loads onto that version.
+    Other content loads as a new version that replaces the current one.
+    """
+    current = current_versions(graph_docs)
+    known = {base_doc_id(d) for d in graph_docs}
+    out: dict = {}
+    for did, checksum in documents.items():
+        did = str(did).lower()
+        cur = current.get(did)
+        if cur is not None:
+            stored = graph_docs[cur].get(CHECKSUM_ATTR) or ""
+            if stored and stored == checksum:
+                out[did] = (cur, None)
+            else:
+                out[did] = (version_id(did, checksum), cur)
+        elif did in known:
+            # Only outdated versions are left: load a new version beside them.
+            out[did] = (version_id(did, checksum), None)
+        else:
+            out[did] = (did, None)
+    return out
+
+
+def rewrite_record(rec: dict, id_map: dict) -> dict:
+    """``rec``, a record of a converted file, with its document id changed
+    by ``id_map`` (``{doc_id: new id}``, lowercase ids). The images of a
+    document and the references to them in its text follow the new id."""
+    rec = dict(rec)
+    did = str(rec.get("doc_id") or "").lower()
+    parent = str(rec.get("parent_doc") or "").lower()
+    if did in id_map:
+        rec["doc_id"] = id_map[did]
+    elif parent in id_map and did.startswith(parent + "_image_"):
+        rec["doc_id"] = id_map[parent] + did[len(parent):]
+    if parent in id_map:
+        rec["parent_doc"] = id_map[parent]
+    content = rec.get("content")
+    if isinstance(content, str) and did in id_map and "tg://" in content:
+        rec["content"] = re.sub(
+            r"tg://" + re.escape(did) + r"_image_",
+            lambda _m: f"tg://{id_map[did]}_image_",
+            content, flags=re.IGNORECASE,
+        )
+    return rec
 
 
 def legacy_doc_id(file_name: str) -> Optional[str]:
@@ -407,6 +503,7 @@ def assign_states(files: list[KeptFile], graph_docs: dict, has_checksum: bool) -
     says whether the graph's Document type has the checksum attribute.
     """
     conflicts = id_conflicts(files)
+    current_ids = current_versions(graph_docs)
     for f in files:
         f.conflict_with = conflicts.get((f.source, f.name), [])
         f.legacy_id = None
@@ -415,7 +512,10 @@ def assign_states(files: list[KeptFile], graph_docs: dict, has_checksum: bool) -
             continue
         states = []
         for did in f.doc_ids:
-            doc = graph_docs.get(did)
+            # A document whose versions are all outdated counts as not
+            # ingested: none of its content is searched.
+            cur = current_ids.get(did)
+            doc = graph_docs.get(cur) if cur is not None else None
             if doc is None:
                 legacy = legacy_doc_id(f.name)
                 old = (graph_docs.get(legacy) if legacy is not None
