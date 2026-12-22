@@ -13,6 +13,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import hashlib
+import inspect
 import os
 
 os.environ["ECC"] = "true"
@@ -293,6 +294,7 @@ def rebuild_status(
             "error": task_info.get("error"),
             "warnings": task_info.get("warnings"),
             "communities_incomplete": task_info.get("communities_incomplete"),
+            "removed_versions": task_info.get("removed_versions"),
             "usage": task_info.get("usage"),
         }
     
@@ -333,8 +335,9 @@ def _set_stage(
         info.pop("progress_pct", None)
 
 
-async def run_with_tracking(task_key: str, run_func, graphname: str, conn):
-    """Wrapper to track running tasks"""
+async def run_with_tracking(task_key: str, run_func, graphname: str, conn, run_kwargs=None):
+    """Wrapper to track running tasks. ``run_kwargs`` go to ``run_func``
+    when it takes them."""
     try:
         running_tasks[task_key] = {
             "status": "running",
@@ -392,10 +395,9 @@ async def run_with_tracking(task_key: str, run_func, graphname: str, conn):
             LogWriter.warning(f"GraphRAG config reload had issues: {graphrag_result['message']}")
         
         # Now run the actual job with fresh config. Pass a progress
-        # callback so sub-phases can surface in the UI rebuild dialog.
-        # ``run_func`` may ignore the kwarg (the supportai legacy path
-        # does); the call falls back to the no-progress signature on
-        # ``TypeError``.
+        # callback so sub-phases can surface in the UI rebuild dialog, and
+        # the options, to a ``run_func`` that takes them (the supportai
+        # legacy path takes neither).
         def progress_cb(msg, current=None, total=None, clear_progress=False):
             _set_stage(
                 task_key,
@@ -405,11 +407,11 @@ async def run_with_tracking(task_key: str, run_func, graphname: str, conn):
                 clear_progress=clear_progress,
             )
 
+        params = inspect.signature(run_func).parameters
+        kwargs = {**(run_kwargs or {}), "progress": progress_cb}
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
         with run_usage.track_run(run_usage.REBUILD, graphname) as usage:
-            try:
-                result = await run_func(graphname, conn, progress=progress_cb)
-            except TypeError:
-                result = await run_func(graphname, conn)
+            result = await run_func(graphname, conn, **kwargs)
         completion = {"status": "completed", "completed_at": time.time(),
                       "usage": usage.summary()}
         # Carry any partial-success info (e.g. community summaries left
@@ -421,6 +423,8 @@ async def run_with_tracking(task_key: str, run_func, graphname: str, conn):
                 completion["warnings"] = warnings
             if result.get("communities_incomplete"):
                 completion["communities_incomplete"] = result["communities_incomplete"]
+            if result.get("removed_versions"):
+                completion["removed_versions"] = result["removed_versions"]
         running_tasks[task_key] = completion
         LogWriter.info(f"Completed ECC task: {task_key}")
     except Exception as e:
@@ -448,7 +452,11 @@ def consistency_update(
     background: BackgroundTasks,
     response: Response,
     credentials = Depends(auth_credentials),
+    remove_replaced: bool = False,
 ):
+    """Start a rebuild. With ``remove_replaced``, the rebuild also removes
+    the chunks and images of replaced document versions, and the entities
+    only they mention."""
     db_result = reload_db_config()
     if db_result["status"] == "success":
         LogWriter.info(
@@ -498,7 +506,8 @@ def consistency_update(
             background.add_task(run_with_tracking, task_key, supportai.run, graphname, conn)
             ecc_status = f"SupportAI initialization on {graphname} {time.ctime()}"       
         case SupportAIMethod.GRAPHRAG:
-            background.add_task(run_with_tracking, task_key, graphrag.run, graphname, conn)
+            background.add_task(run_with_tracking, task_key, graphrag.run, graphname, conn,
+                                {"remove_replaced": remove_replaced})
             ecc_status = f"GraphRAG initialization on {conn.graphname} {time.ctime()}"
         case _:
             response.status_code = status.HTTP_404_NOT_FOUND

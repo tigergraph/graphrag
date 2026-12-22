@@ -380,7 +380,7 @@ Upgrading GraphRAG does not change graphs that already exist: their installed qu
 - **Edge connections** — connections the schema lacks between documents, entities, domain vertex types and communities. **Repair** adds them before it repairs the queries, and installs again the queries that the schema change removes. Search on the graph is unavailable until this finishes.
 - **Prompt overrides** — saved custom prompts in a format the current release no longer uses.
 - **Data health** — vertices missing embeddings and communities missing summaries, each with its own regenerate action.
-- **Document versions** — whether the graph records a checksum of each document's source file and which documents a newer one replaces. **Set up** adds this to the graph; [Stored Files](#stored-files) needs it to compare files with the graph and to replace older versions.
+- **Document versions** — whether the graph records a checksum of each document's source file and which documents a newer one replaces. **Set up** adds this to the graph; [Stored Files](#stored-files) needs it to compare files with the graph and to replace documents.
 - **Chunk section paths and summaries** — whether chunks store their section path and summary in their own fields. **Store separately** updates a graph created before 2.1.0: it changes the graph schema, installs the graph's queries again (search on the graph is unavailable until this finishes) and moves each chunk's section path out of its text. **Generate summaries** creates summaries for chunks without one, with one model request per chunk.
 
 A graph created with a version earlier than 1.4 can't be repaired in place; the Migration Assistant reports this and does not offer **Repair**. Create a new graph and ingest its documents again.
@@ -667,12 +667,14 @@ On the **Upload** tab, **Add Files or Folders** adds files or a whole folder to 
 
 Select files one by one or by state, then:
 
-- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads the new content of Changed and Not verified files, and replaces Older version files: the earlier document stays in the graph, marked as outdated. The text that a file replaces is no longer searched. Ingested and Conflict files are not loaded.
+- **Ingest selected** loads the files that are not ingested. With **Override documents already in the graph**, it also loads Changed and Not verified files as a new version of their document, and Older version files under their current name. The earlier version stays in the graph and in search results until a rebuild removes it. If no rebuild has processed the earlier version yet, rebuilds skip it. Override needs document versions, which the Migration Assistant sets up (see [Upgrade an Existing Graph](#upgrade-an-existing-graph)). Ingested and Conflict files are not loaded.
 - **Delete selected** deletes the stored files. The documents in the graph do not change.
 
 To resolve a conflict, click **Rename** under a file in conflict and enter a new name; the extension stays the same. The file then gets its own state. Deleting one of the files also resolves the conflict.
 
 Ingest loads the document content only. Rebuild the knowledge graph to process the new and changed documents.
+
+In the **Rebuild Knowledge Graph** dialog, **Remove replaced document versions** also removes the chunks and images of earlier document versions whose new version is processed, and the entities found only in them. The earlier documents stay in the graph. The option is off by default. A later rebuild with the option removes them, also when there are no new documents to process.
 
 Stored files are kept on the server in `configs/graph_docs/uploads/<graph>/` and `configs/graph_docs/downloads/<graph>/`, so they stay when the containers are recreated. To add files without the UI, put them in another folder under `configs/graph_docs/` with one subfolder per graph, such as `configs/graph_docs/server/<graph>/`. Stored Files lists them with the folder name as their source, together with the files in its subfolders. A file's document id is its path below the graph's folder, with the folders joined by `__`: `corpus/2023/q1.pdf` gets the id `corpus__2023__q1.pdf`, and a file at the top of the folder has its file name as id.
 
@@ -684,7 +686,7 @@ Adding files, an ingest from Stored Files, a rebuild and the Migration Assistant
 
 For examples of how to ingest documents through the backend API, refer to the **[GraphRAG Demo Notebook](./docs/notebooks/GraphRAGDemo.ipynb)**.
 
-`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. The folder must be under `configs/graph_docs/`, for example `configs/graph_docs/server/<graph>/`. A superuser can name any folder there; a graph admin can name only the graph's own stored files. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them.
+`POST /{graph}/graphrag/create_ingest` and `POST /{graph}/graphrag/ingest` need an admin of the graph, as in the UI. With `"data_source": "server"`, `data_source_config.data_path` is a folder on the GraphRAG server that is visible to the graphrag container; its files are converted and then loaded by `ingest`. The folder must be under `configs/graph_docs/`, for example `configs/graph_docs/server/<graph>/`. A superuser can name any folder there; a graph admin can name only the graph's own stored files. A document that is already in the graph with other content loads as a new version, as with **Override** in Stored Files. Ingest does not process the documents; call `GET /{graph}/graphrag/forceupdate` or rebuild the knowledge graph to process them. Add `?remove_replaced=true` to also remove replaced document versions.
 
 
 [Go back to top](#top)

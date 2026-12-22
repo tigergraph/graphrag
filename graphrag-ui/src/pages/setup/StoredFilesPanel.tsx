@@ -267,12 +267,15 @@ const StoredFilesPanel: React.FC<StoredFilesPanelProps> = ({
       const lines: string[] = [];
       if (nContent > 0)
         lines.push(
-          `${plural(nContent, "document gets", "documents get")} ${nContent === 1 ? "its" : "their"} new content.`
+          `${plural(nContent, "document gets", "documents get")} a new version.`
         );
       if (nOlderLoadable > 0)
         lines.push(
-          `${plural(nOlderLoadable, "older version is", "older versions are")} replaced. The earlier ${nOlderLoadable === 1 ? "document is" : "documents are"} kept and marked as outdated.`
+          `${plural(nOlderLoadable, "older version is", "older versions are")} replaced.`
         );
+      lines.push(
+        "Earlier versions stay searchable until a rebuild with Remove replaced document versions removes them."
+      );
       if (nNew > 0)
         lines.push(
           `${plural(nNew, "new document is", "new documents are")} added.`

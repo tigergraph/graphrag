@@ -21,12 +21,16 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from common.utils import graph_docs as gd
 from common.utils.text_extractors import TextExtractor
 
 G = "Docs"
+
+
+# A replaced version is marked outdated, and processed so a rebuild skips it.
+_REPLACED = {"outdated": True, "epoch_processed": (ANY, "max")}
 
 
 class _InTempDir:
@@ -251,6 +255,26 @@ class TestStates(unittest.TestCase):
             graph = {"same.md": {"source_checksum": "", "outdated": False}}
             self.assertEqual(self._states(graph, has_checksum=False)[("uploads", "same.md")].state, gd.NOT_VERIFIED)
 
+    def test_a_file_is_compared_with_the_current_version_of_its_document(self):
+        v2 = gd.content_checksum("v2")
+        with _InTempDir():
+            _keep("uploads", "notes.md", "v2")
+            graph = {
+                "notes.md": {"source_checksum": gd.content_checksum("v1"), "outdated": True},
+                gd.version_id("notes.md", v2): {"source_checksum": v2, "outdated": False},
+            }
+            self.assertEqual(self._states(graph)[("uploads", "notes.md")].state, gd.INGESTED)
+            # Another size: a quick rewrite of the same size can keep the modification time.
+            Path(gd.kept_file_path(G, "uploads", "notes.md")).write_text("v3 edited")
+            self.assertEqual(self._states(graph)[("uploads", "notes.md")].state, gd.CHANGED)
+
+    def test_a_document_with_only_outdated_versions_is_not_ingested(self):
+        with _InTempDir():
+            _keep("uploads", "notes.md", "v1")
+            graph = {"notes.md": {"source_checksum": gd.content_checksum("v1"), "outdated": True}}
+            self.assertEqual(self._states(graph)[("uploads", "notes.md")].state, gd.NOT_INGESTED)
+
+
     def test_files_with_the_same_document_id_conflict(self):
         with _InTempDir():
             _keep("uploads", "Report.pdf", "a")
@@ -275,6 +299,69 @@ class TestStates(unittest.TestCase):
             self.assertEqual(conflicts["Notes.md"], ["notes.md"])
             self.assertNotIn("new.md", conflicts)
 
+
+class TestVersions(unittest.TestCase):
+    """New content for a document in the graph loads as a new version."""
+
+    def test_a_replaced_version_is_marked_processed(self):
+        self.assertEqual(gd.replaced_attrs(1700000000),
+                         {"outdated": True, "epoch_processed": (1700000000, "max")})
+
+    def test_version_ids(self):
+        vid = gd.version_id("Notes.md", "3F9A1C2B" + "0" * 56)
+        self.assertEqual(vid, "notes.md@3f9a1c2b")
+        self.assertEqual(gd.base_doc_id(vid), "notes.md")
+        self.assertEqual(gd.base_doc_id("notes.md"), "notes.md")
+        # Only "@" and 8 hex characters at the end make a version suffix.
+        self.assertEqual(gd.base_doc_id("me@example.com"), "me@example.com")
+
+    def test_current_versions_skip_outdated_and_prefer_a_later_version(self):
+        graph = {
+            "a.md": {"outdated": True}, "a.md@11111111": {"outdated": False},
+            "b.md": {"outdated": False},
+            "c.md": {"outdated": False}, "c.md@22222222": {"outdated": False},
+            "d.md": {"outdated": True},
+        }
+        self.assertEqual(gd.current_versions(graph),
+                         {"a.md": "a.md@11111111", "b.md": "b.md", "c.md": "c.md@22222222"})
+
+    def test_plan_versions(self):
+        same, new = "a" * 64, "b" * 64
+        graph = {
+            "same.md": {"source_checksum": same, "outdated": False},
+            "edited.md": {"source_checksum": same, "outdated": False},
+            "kept.md": {"source_checksum": same, "outdated": True},
+            "kept.md@" + same[:8]: {"source_checksum": same, "outdated": False},
+            "gone.md": {"source_checksum": same, "outdated": True},
+            "plain.md": {"source_checksum": "", "outdated": False},
+        }
+        plan = gd.plan_versions({
+            "new.md": new, "same.md": same, "edited.md": new, "kept.md": same,
+            "gone.md": new, "plain.md": new,
+        }, graph)
+        self.assertEqual(plan, {
+            "new.md": ("new.md", None),
+            "same.md": ("same.md", None),
+            "edited.md": ("edited.md@bbbbbbbb", "edited.md"),
+            "kept.md": ("kept.md@aaaaaaaa", None),
+            "gone.md": ("gone.md@bbbbbbbb", None),
+            "plain.md": ("plain.md@bbbbbbbb", "plain.md"),
+        })
+
+    def test_rewrite_moves_the_document_its_images_and_their_links(self):
+        id_map = {"reports__q1.pdf": "reports__q1.pdf@bbbbbbbb"}
+        doc = {"doc_id": "Reports__Q1.pdf", "doc_type": "markdown",
+               "content": "Intro ![chart](tg://reports__q1.pdf_image_1) end"}
+        img = {"doc_id": "reports__q1.pdf_image_1", "doc_type": "image",
+               "parent_doc": "Reports__Q1.pdf", "image_data": "..."}
+        other = {"doc_id": "other.md", "content": "![x](tg://reports__q1.pdf_image_1)"}
+        self.assertEqual(gd.rewrite_record(doc, id_map)["doc_id"], "reports__q1.pdf@bbbbbbbb")
+        self.assertEqual(gd.rewrite_record(doc, id_map)["content"],
+                         "Intro ![chart](tg://reports__q1.pdf@bbbbbbbb_image_1) end")
+        moved = gd.rewrite_record(img, id_map)
+        self.assertEqual((moved["doc_id"], moved["parent_doc"]),
+                         ("reports__q1.pdf@bbbbbbbb_image_1", "reports__q1.pdf@bbbbbbbb"))
+        self.assertEqual(gd.rewrite_record(other, id_map), other)
 
 class TestConvertedNameClash(unittest.TestCase):
     def test_a_file_and_its_jsonl_name_clash(self):
@@ -642,7 +729,7 @@ class TestDocumentRoutes(unittest.TestCase):
             conn.upsertVertex.assert_not_called()
             conn.upsertEdge.assert_not_called()
 
-    def test_override_reloads_changed_and_supersedes_older_versions(self):
+    def test_override_loads_changed_files_and_supersedes_older_versions(self):
         with _InTempDir():
             self._keep_all()
             conn = self._conn(self._graph())
@@ -651,46 +738,37 @@ class TestDocumentRoutes(unittest.TestCase):
                 sorted(f["name"] for f in body["loaded"]), ["edited.md", "new.md", "plain.html"]
             )
             self.assertEqual([f["name"] for f in body["skipped"]], ["same.md"])
-            conn.upsertVertex.assert_any_call(
-                "Document", "edited.md", {"epoch_processing": 0, "epoch_processed": 0}
-            )
-            conn.upsertVertex.assert_any_call("Document", "plain", {"outdated": True})
+            conn.upsertVertex.assert_called_once_with("Document", "plain", _REPLACED)
             args = conn.upsertEdge.call_args[0]
             self.assertEqual(args[:5], ("Document", "plain", "SUPERSEDED_BY", "Document", "plain.html"))
 
-    def test_override_deletes_the_chunks_of_the_replaced_text(self):
+    def test_override_keeps_the_replaced_versions(self):
         with _InTempDir():
             self._keep_all()
             conn = self._conn(self._graph())
-            chunks = {"edited.md": ["edited.md_chunk_0", "edited.md_chunk_1", "edited.md_chunk_2"],
-                      "plain": ["plain_chunk_0"]}
-            conn.getEdges.side_effect = lambda src_type, src_id, edgeType="", targetVertexType="", **kw: [
-                {"to_id": c} for c in chunks.get(src_id, [])]
             with patch("supportai.keyword_index.invalidate_keyword_index") as invalidate:
                 self._ingest(conn, override=True)
-            deleted = {(c.args[0], tuple(c.args[1])) for c in conn.delVerticesById.call_args_list}
-            self.assertEqual(deleted, {
-                ("DocumentChunk", tuple(chunks["edited.md"])), ("Content", tuple(chunks["edited.md"])),
-                ("DocumentChunk", ("plain_chunk_0",)), ("Content", ("plain_chunk_0",)),
-            })
-            # new.md had no chunks; same.md was skipped.
-            asked = sorted(c.args[1] for c in conn.getEdges.call_args_list)
-            self.assertEqual(asked, ["edited.md", "plain"])
-            invalidate.assert_called_once_with(G)
+            conn.delVerticesById.assert_not_called()
+            conn.getEdges.assert_not_called()
+            invalidate.assert_not_called()
 
-    def test_older_version_needs_the_schema_to_be_replaced(self):
+    def test_override_needs_document_versions(self):
         with _InTempDir():
             _keep("uploads", "plain.html", "plain")
-            conn = self._conn({"plain": {}}, with_versions=False)
+            _keep("uploads", "same.md", "same")
+            conn = self._conn({"plain": {}, "same.md": {}}, with_versions=False)
             def fake_ingest(graphname, info, _conn):
                 return {"ingested_files": []}
             with patch("app.routers.ui.supportai.ingest", side_effect=fake_ingest):
                 body = self._call(
                     "post", f"/ui/{G}/documents/ingest", (["superuser"], {}, "u"), conn,
-                    json={"override": True, "files": [{"source": "uploads", "name": "plain.html"}]},
+                    json={"override": True, "files": [{"source": "uploads", "name": "plain.html"},
+                                                      {"source": "uploads", "name": "same.md"}]},
                 ).json()
             self.assertEqual(body["loaded"], [])
-            self.assertIn("Migration Assistant", body["skipped"][0]["reason"])
+            self.assertEqual(sorted(f["state"] for f in body["skipped"]), ["not_verified", "older_version"])
+            for f in body["skipped"]:
+                self.assertIn("Migration Assistant", f["reason"])
 
     def test_delete_removes_kept_and_converted_files_only(self):
         with _InTempDir():
@@ -726,6 +804,102 @@ class TestDocumentRoutes(unittest.TestCase):
             )
             self.assertEqual(resp.status_code, 409, resp.text)
             self.assertIn("x.txt.jsonl (same as x.txt)", resp.json()["detail"])
+
+
+class TestIngestLoadsNewVersions(unittest.TestCase):
+    """Server ingest, as Stored Files and the API run it: new content for a
+    document in the graph loads as a new version, and nothing is deleted."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import app.main  # noqa: F401  (puts the app modules on the path)
+            import supportai.supportai as core
+            from common.py_schemas.schemas import LoadingInfo
+        except ImportError as exc:
+            raise unittest.SkipTest(f"app environment unavailable: {exc}")
+        cls.core, cls.LoadingInfo = core, LoadingInfo
+
+    def _conn(self, docs, with_versions=True):
+        conn = MagicMock()
+        conn.getSchema.return_value = _schema(with_versions)
+        conn.getVertices.return_value = [{"v_id": k, "attributes": v} for k, v in docs.items()]
+        loaded = {}
+
+        def load(path, _source, _job):
+            with open(path) as f:
+                loaded[os.path.basename(path)] = [json.loads(line) for line in f if line.strip()]
+            return []
+        conn.runLoadingJobWithFile.side_effect = load
+        return conn, loaded
+
+    def _ingest(self, conn, names):
+        info = self.LoadingInfo(
+            load_job_id="load_documents_content_json_with_images", file_path="in_temp_storage",
+            data_source_id={"data_source": "server", "data_source_id": "DocumentContent",
+                            "data_path": gd.converted_dir(G, "uploads"),
+                            "files": [gd.converted_name(n) for n in names]})
+        with patch.object(self.core, "_ensure_loading_jobs"):
+            return self.core.ingest(G, info, conn)
+
+    def _keep_notes(self, text):
+        _keep("uploads", "notes.md", text, records=[
+            {"doc_id": "notes.md", "doc_type": "markdown",
+             "content": text + " ![c](tg://notes.md_image_1)"},
+            {"doc_id": "notes.md_image_1", "doc_type": "image", "parent_doc": "notes.md",
+             "image_data": "x", "content": ""},
+        ])
+        return gd.content_checksum(text)
+
+    def test_changed_content_loads_as_a_new_version(self):
+        with _InTempDir():
+            v2 = self._keep_notes("v2")
+            _keep("uploads", "new.md", "new")
+            conn, loaded = self._conn({
+                "notes.md": {"source_checksum": gd.content_checksum("v1"), "outdated": False}})
+            res = self._ingest(conn, ["notes.md", "new.md"])
+            new_id = gd.version_id("notes.md", v2)
+            doc, img = loaded["notes.md.jsonl"]
+            self.assertEqual(doc["doc_id"], new_id)
+            self.assertIn(f"tg://{new_id}_image_1", doc["content"])
+            self.assertEqual((img["doc_id"], img["parent_doc"]), (f"{new_id}_image_1", new_id))
+            self.assertEqual(loaded["new.md.jsonl"][0]["doc_id"], "new.md")
+            conn.upsertVertex.assert_called_once_with("Document", "notes.md", _REPLACED)
+            self.assertEqual(conn.upsertEdge.call_args[0][:5],
+                             ("Document", "notes.md", "SUPERSEDED_BY", "Document", new_id))
+            self.assertEqual(res["new_versions"],
+                             [{"doc_id": "notes.md", "version": new_id, "replaces": "notes.md"}])
+            conn.delVerticesById.assert_not_called()
+            # The converted file keeps the document's own id.
+            with open(gd.converted_path(G, "uploads", "notes.md")) as f:
+                self.assertEqual(json.loads(f.readline())["doc_id"], "notes.md")
+
+    def test_an_earlier_version_comes_back_and_is_processed_again(self):
+        with _InTempDir():
+            v1 = self._keep_notes("v1")
+            v2 = gd.content_checksum("v2")
+            old_id, cur_id = gd.version_id("notes.md", v1), gd.version_id("notes.md", v2)
+            conn, loaded = self._conn({
+                "notes.md": {"source_checksum": gd.content_checksum("v0"), "outdated": True},
+                old_id: {"source_checksum": v1, "outdated": True},
+                cur_id: {"source_checksum": v2, "outdated": False},
+            })
+            self._ingest(conn, ["notes.md"])
+            self.assertEqual(loaded["notes.md.jsonl"][0]["doc_id"], old_id)
+            conn.upsertVertex.assert_any_call("Document", old_id, {
+                "outdated": False, "epoch_processing": 0, "epoch_processed": 0})
+            conn.upsertVertex.assert_any_call("Document", cur_id, _REPLACED)
+            self.assertEqual(conn.delEdges.call_args[0][2], "SUPERSEDED_BY")
+
+    def test_graph_without_document_versions_loads_under_the_own_id(self):
+        with _InTempDir():
+            self._keep_notes("v2")
+            conn, loaded = self._conn({"notes.md": {}}, with_versions=False)
+            res = self._ingest(conn, ["notes.md"])
+            self.assertEqual(loaded["notes.md.jsonl"][0]["doc_id"], "notes.md")
+            conn.getVertices.assert_not_called()
+            conn.upsertVertex.assert_not_called()
+            self.assertEqual(res["new_versions"], [])
 
 
 if __name__ == "__main__":
