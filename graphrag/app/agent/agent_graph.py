@@ -12,7 +12,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import boto3
 import os
 import re
 import json
@@ -39,14 +38,16 @@ from supportai.retrievers import (HybridRetriever, SimilarityRetriever,
                                   SiblingRetriever, CommunityRetriever)
 from tools import MapQuestionToSchemaException
 from typing_extensions import TypedDict
-from common.utils.query_results import is_empty_result
+from common.utils.query_results import cap_result, is_empty_result
 from common.utils.user_messages import NO_ANSWER
 from tools.generate_cypher import CYPHER_MAX_ATTEMPTS, generate_and_run_cypher
+from tools.generate_gsql import generate_and_run_gsql
+from tools.gsql_text import DEFAULT_QUERY_NAME, wrap_created
 
 from common.logs.log import req_id_cv
 from common.metrics.prometheus_metrics import metrics as pmetrics
 from common.py_schemas import GraphRAGResponse, MapQuestionToSchemaResponse
-from common.llm_services.aws_bedrock_service import AWSBedrock
+from common.utils.image_links import resolve_image_links
 from common.config import get_graphrag_config
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ class TigerGraphAgentGraph:
         enable_human_in_loop=False,
         q: Q = None,
         supportai_retriever="auto",
+        gsql_gen_tool=None,
     ):
         self.workflow = StateGraph(GraphState)
         self.llm_provider = llm_provider
@@ -106,6 +108,8 @@ class TigerGraphAgentGraph:
         self.mq2s = mq2s_tool
         self.gen_func = gen_func_tool
         self.cypher_gen = cypher_gen_tool
+        # Used in place of cypher_gen when the deployment does not use openCypher.
+        self.gsql_gen = None if cypher_gen_tool else gsql_gen_tool
         self.enable_human_in_loop = enable_human_in_loop
         self.q = q
 
@@ -394,6 +398,44 @@ class TigerGraphAgentGraph:
             state["error_history"].append({"error_message": error_msg, "error_step": "generate_cypher"})
 
         state["lookup_source"] = "cypher"
+        return state
+
+    def generate_gsql(self, state):
+        """
+        Run the agent GSQL generator: generate, check and run a read-only
+        query body (see ``generate_and_run_gsql``).
+        """
+        self.emit_progress("Generating the query to answer your question")
+        attempts: list = []
+        cfg = getattr(self, "_graphrag_cfg", None) or {}
+        stats: dict = {}
+        body, result = generate_and_run_gsql(
+            self.gsql_gen, self.db_connection, state["question"],
+            cfg.get("cypher_max_attempts", CYPHER_MAX_ATTEMPTS), attempts, stats,
+        )
+        logger.info(f"request_id={req_id_cv.get()} generate_gsql used "
+                       f"{stats.get('checks', 0)} checks and {stats.get('runs', 0)} runs")
+        if body is not None and result is not None:
+            state["context"] = {
+                "result": cap_result(result)[0],
+                "gsql": body,
+                "reasoning": "The following GSQL query was executed to answer the question. {}".format(
+                    wrap_created(self.db_connection.graphname, DEFAULT_QUERY_NAME, body)
+                ),
+            }
+        else:
+            last = attempts[-1] if attempts else {}
+            state["context"] = {
+                "error": True,
+                "gsql": body or last.get("query"),
+                "result": last.get("error") or last.get("outcome") or "",
+            }
+            if "error_history" not in state or state["error_history"] is None:
+                state["error_history"] = []
+            error_msg = last.get("error") or last.get("outcome") or "LLM failed to produce a valid GSQL query"
+            state["error_history"].append({"error_message": error_msg, "error_step": "generate_gsql"})
+
+        state["lookup_source"] = "gsql"
         return state
 
     def hybrid_search(self, state):
@@ -746,11 +788,12 @@ class TigerGraphAgentGraph:
 
             answer = step.generate_answer(state["question"], state["context"]["result"])
 
-        elif state["lookup_source"] == "cypher":
+        elif state["lookup_source"] in ("cypher", "gsql"):
             logger.debug_pii(
                 f"""request_id={req_id_cv.get()} Got result: {state["context"]["result"]}"""
             )
-            answer = step.generate_answer(state["question"], state["context"]["result"], state["context"]["cypher"])
+            query = state["context"].get("cypher") or state["context"].get("gsql") or ""
+            answer = step.generate_answer(state["question"], state["context"]["result"], query)
 
         elif state["lookup_source"] == "history":
             logger.debug_pii(
@@ -763,14 +806,10 @@ class TigerGraphAgentGraph:
         )
 
         try:
-            # Replace S3 URLs with presigned URLs (for AWS Bedrock BDA processing)
-            if isinstance(self.llm_provider, AWSBedrock):
-                answer.generated_answer = self.replace_s3_urls_with_presigned(answer.generated_answer)
-            
-            # Convert [IMAGE_REF:image_id] to markdown images for React UI
-            # This converts internal image references to URLs that the UI can display
-            answer.generated_answer = self.convert_image_refs_to_markdown(answer.generated_answer)
-            
+            answer.generated_answer = resolve_image_links(
+                answer.generated_answer, self.db_connection.graphname, self.llm_provider
+            )
+
             resp = GraphRAGResponse(
                 natural_language_response=answer.generated_answer,
                 answered_question=True,
@@ -787,90 +826,6 @@ class TigerGraphAgentGraph:
         state["answer"] = resp
 
         return state
-
-    def replace_s3_urls_with_presigned(self, content, expires_in=3600):
-        """
-        Recursively detects S3 URLs in content (string, list, or dict) 
-        and replaces them with presigned URLs.
-
-        Args:
-            content (Any): String, dict, or list containing potential S3 URLs.
-            expires_in (int): Expiration time for the presigned URL in seconds.
-
-        Returns:
-            Any: Content with S3 URLs replaced by presigned URLs (same type as input).
-        """
-
-        s3_url_pattern = r'\(s3://([^/]+)/([^\)]+)\)'
-        s3 = boto3.client('s3')
-
-        def presign(match):
-            bucket, key = match.group(1), match.group(2)
-            try:
-                url = s3.generate_presigned_url(
-                    'get_object',
-                    Params={'Bucket': bucket, 'Key': key},
-                    ExpiresIn=expires_in
-                )
-                return f"({url})"
-            except Exception as e:
-                logger.error(f"Failed to presign S3 url for s3://{bucket}/{key}: {e}")
-                return f"({match.group(0)})"
-
-        def process(value):
-            if isinstance(value, str):
-                return re.sub(s3_url_pattern, presign, value)
-            elif isinstance(value, list):
-                return [process(v) for v in value]
-            elif isinstance(value, dict):
-                return {k: process(v) for k, v in value.items()}
-            else:
-                return value
-
-        return process(content)
-
-    def convert_image_refs_to_markdown(self, text):
-        """
-        Convert tg:// protocol URLs to actual API endpoint URLs for images stored in TigerGraph.
-        
-        Creates relative URLs pointing to the /ui/image_vertex/ endpoint which serves images 
-        from TigerGraph. The endpoint uses standard HTTP Basic Authentication (same pattern as 
-        other endpoints), so credentials are handled via HTTP headers, not URL parameters.
-        
-        PATH_PREFIX is automatically handled by FastAPI router configuration.
-        
-        Format: ![description](tg://image_id) → ![description](/ui/image_vertex/{graphname}/{image_id})
-        
-        Args:
-            text (str): The text containing markdown images with tg:// protocol.
-            
-        Returns:
-            str: The text with tg:// URLs converted to endpoint URLs.
-        """
-        if not isinstance(text, str):
-            return text
-            
-        if "(tg://" not in text:
-            return text
-        
-        # Get graphname from connection
-        graphname = self.db_connection.graphname
-        
-        # Replace tg://image_id with actual endpoint URL and count
-        # Preserves the image description from markdown
-        # Note: Authentication is handled via HTTP Basic Auth headers (standard FastAPI pattern)
-        # PATH_PREFIX is already applied at router level in main.py, so use relative URL
-        converted, count = re.subn(
-            r'!\[([^\]]*)\]\(tg://([^\)]+)\)',
-            rf'![\1](/ui/image_vertex/{graphname}/\2)',
-            text
-        )
-        
-        if count > 0:
-            logger.info(f"Converted {count} tg:// image reference(s) to endpoint URLs")
-            return converted
-        else:
-            return text
 
     def rewrite_question(self, state):
         """
@@ -953,7 +908,8 @@ class TigerGraphAgentGraph:
                     return "supportai_not_useful"
                 elif state["lookup_source"] == "inquiryai":
                     return "inquiryai_not_useful"
-                elif state["lookup_source"] == "cypher":
+                elif state["lookup_source"] in ("cypher", "gsql"):
+                    # The query step (openCypher or GSQL) answered but not usefully.
                     return "cypher_not_useful"
 
     def check_state_for_generation_error(self, state):
@@ -995,23 +951,30 @@ class TigerGraphAgentGraph:
         self.workflow.add_node("apologize", self.apologize)
         self.workflow.add_node("greet", self.greet)
 
-        if self.cypher_gen:
-            self.workflow.add_node("generate_cypher", self.generate_cypher)
+        # The query step after generate_function: openCypher, or GSQL when
+        # the deployment does not use openCypher.
+        query_node = ("generate_cypher" if self.cypher_gen
+                      else "generate_gsql" if self.gsql_gen else None)
+        if query_node:
+            self.workflow.add_node(
+                query_node,
+                self.generate_cypher if query_node == "generate_cypher" else self.generate_gsql,
+            )
             self.workflow.add_conditional_edges(
                 "generate_function",
                 self.check_state_for_generation_error,
-                {"error": "generate_cypher", "success": "generate_answer"},
+                {"error": query_node, "success": "generate_answer"},
             )
 
             if self.supportai_enabled:
                 self.workflow.add_conditional_edges(
-                    "generate_cypher",
+                    query_node,
                     self.check_state_for_generation_error,
                     {"error": "supportai", "success": "generate_answer"},
                 )
             else:
                 self.workflow.add_conditional_edges(
-                    "generate_cypher",
+                    query_node,
                     self.check_state_for_generation_error,
                     {"error": "apologize", "success": "generate_answer"},
                 )
@@ -1024,7 +987,7 @@ class TigerGraphAgentGraph:
                     {
                         "hallucination": "rewrite_question",
                         "grounded": END,
-                        "inquiryai_not_useful": "generate_cypher",
+                        "inquiryai_not_useful": query_node,
                         "cypher_not_useful": "supportai",
                         "supportai_not_useful": "map_question_to_schema",
                     },
@@ -1036,7 +999,7 @@ class TigerGraphAgentGraph:
                     {
                         "hallucination": "rewrite_question",
                         "grounded": END,
-                        "inquiryai_not_useful": "generate_cypher",
+                        "inquiryai_not_useful": query_node,
                         "cypher_not_useful": "apologize",
                     },
                 )

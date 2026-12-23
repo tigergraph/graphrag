@@ -3,12 +3,18 @@ import json
 import uuid
 import logging
 import boto3
+import shutil
+import tempfile
 import time
 import re
 import pyTigerGraph as tg
 from pyTigerGraph import TigerGraphConnection
 
 from common.config import embedding_dimension
+from common.db.retriever_render import TEMPLATED_RETRIEVERS, render_retriever_body
+from common.db.schema_utils import gsql_output_error
+from common.utils.step_log import log_step
+from common.utils.chunk_context import schema_change_gsql as chunk_context_schema_gsql
 from common.py_schemas.schemas import (
     # GraphRAGResponse,
     CreateIngestConfig,
@@ -17,6 +23,7 @@ from common.py_schemas.schemas import (
     # SupportAIMethod,
     # SupportAIQuestion,
 )
+from common.utils import graph_docs
 from common.utils.text_extractors import (
     ExtractionError,
     TextExtractor,
@@ -25,18 +32,125 @@ from common.utils.text_extractors import (
 )
 logger = logging.getLogger(__name__)
 
-def init_supportai(conn: TigerGraphConnection, graphname: str) -> tuple[dict, dict]:
+_VECTOR_QUERY_FILES = [
+    "common/gsql/supportai/retrievers/Content_Similarity_Vector_Search.gsql",
+    "common/gsql/supportai/retrievers/Chunk_Sibling_Vector_Search.gsql",
+    "common/gsql/supportai/retrievers/GraphRAG_Community_Vector_Search.gsql",
+    "common/gsql/supportai/retrievers/GraphRAG_Hybrid_Vector_Search.gsql",
+]
+
+
+def supportai_query_files(vector: bool) -> list[str]:
+    """The GraphRAG query files a graph needs; ``vector`` adds the vector
+    search retrievers."""
+    from common.db.query_sets import SUPPORTAI_INIT_QUERIES, with_gsql
+    files = with_gsql(SUPPORTAI_INIT_QUERIES + [
+        "common/gsql/supportai/retrievers/GraphRAG_Hybrid_Search_Display",
+        "common/gsql/supportai/retrievers/GraphRAG_Community_Search_Display",
+    ])
+    return files + (list(_VECTOR_QUERY_FILES) if vector else [])
+
+
+def create_and_install_queries(conn, graphname: str, files: list[str], domain_vts=(),
+                               domain_edges=(), include_entity: bool = True,
+                               chunk_context: bool = False) -> dict:
+    """Create each query, then install all of them in one batch.
+
+    The templated retrievers are rendered for the given domain types. Each
+    query is created separately, so the log names a query that does not
+    compile; one install then compiles the set together, which is much
+    faster than installing one query at a time. Returns ``{"created",
+    "errors", "installed"}``.
+    """
+    from common.db.query_install import install_query_set
+
+    created, errors = [], []
+    with log_step(logger, graphname, f"query create ({len(files)} queries)"):
+        for filename in files:
+            q_name = os.path.splitext(os.path.basename(filename))[0]
+            with open(filename, "r") as f:
+                q_body = f.read()
+            if q_name in TEMPLATED_RETRIEVERS:
+                q_body = render_retriever_body(
+                    q_body, domain_vts=list(domain_vts), domain_edges=list(domain_edges),
+                    include_entity=include_entity, chunk_context=chunk_context,
+                )
+            try:
+                out = conn.gsql(f"USE GRAPH {graphname}\nBEGIN\n{q_body}\nEND\n")
+                err = gsql_output_error(out) if isinstance(out, str) else None
+            except Exception as e:
+                err = str(e)
+            if err:
+                logger.error(f"Query {q_name} did not compile on {graphname}: {err[:400]}")
+                errors.append({"query": q_name, "phase": "create", "error": err[:400]})
+            else:
+                created.append(q_name)
+    installed = []
+    if created:
+        with log_step(logger, graphname, f"query install ({len(created)} queries, one batch)"):
+            try:
+                install_query_set(conn, created)
+                installed = created
+            except Exception as e:
+                logger.error(f"Query install failed on {graphname}: {e}")
+                errors.append({"query": None, "phase": "install", "error": str(e)[:400]})
+    return {"created": created, "errors": errors, "installed": installed}
+
+
+def _install_vector_utility_queries(graphname: str) -> None:
+    # Pre-install the per-graph utility vector queries (get_topk_similar,
+    # get_topk_closest, etc.) so the first chat request doesn't pay the
+    # install cost. ``TigerGraphEmbeddingStore.__init__`` runs the install
+    # when bound to a graph whose schema has ``Dimension=``; it is a no-op
+    # when the queries already exist.
+    try:
+        from common.config import get_embedding_store
+        get_embedding_store(graphname)
+        logger.info(f"Per-graph vector utility queries ready for {graphname}")
+    except Exception as exc:
+        # Non-fatal — the chat path installs them on first use.
+        logger.warning(f"Could not pre-install vector utility queries for {graphname}: {exc}")
+
+
+def install_graph_queries(conn, graphname: str, domain_vts=(), domain_edges=(),
+                          include_entity: bool = True) -> dict:
+    """Create and install every GraphRAG query for the graph's final schema,
+    in one batch. Graph setup calls it after the GraphRAG schema, the
+    domain types and the edge pairs exist."""
+    schema_text = conn.gsql(f"USE GRAPH {graphname}\n ls")
+    vector = "- embedding(Dimension=" in schema_text
+    chunk_context = bool(re.search(r"- VERTEX DocumentChunk\([^)]*\bheading_path STRING", schema_text))
+    files = supportai_query_files(vector)
+    if domain_vts or domain_edges:
+        # A graph with a domain schema also gets every templated retriever
+        # rendered for it, including the non-vector ones.
+        from common.db.retriever_render import TEMPLATED_RETRIEVERS, _RETRIEVER_DIR
+        names = {os.path.splitext(os.path.basename(f))[0] for f in files}
+        files += [os.path.join(str(_RETRIEVER_DIR), f"{q}.gsql")
+                  for q in TEMPLATED_RETRIEVERS if q not in names]
+    result = create_and_install_queries(
+        conn, graphname, files, domain_vts, domain_edges, include_entity, chunk_context,
+    )
+    _install_vector_utility_queries(graphname)
+    return result
+
+
+def init_supportai(conn: TigerGraphConnection, graphname: str,
+                   install_queries: bool = True) -> tuple[dict, dict]:
+    """Create the GraphRAG schema, indexes and loading jobs on the graph.
+
+    With ``install_queries`` (the default) it then creates and installs the
+    GraphRAG queries. Setup with a domain schema passes False and calls
+    :func:`install_graph_queries` after the domain schema exists, so the
+    queries are installed once, against the final schema.
+    """
     # need to open the file using the absolute path
     ver = conn.getVer().split(".")
     logger.info(f"TigerGraph version: {ver}")
 
     current_schema = conn.gsql("""USE GRAPH {}\n ls""".format(graphname))
-
-    from common.db.query_sets import SUPPORTAI_INIT_QUERIES, with_gsql
-    supportai_queries = with_gsql(SUPPORTAI_INIT_QUERIES + [
-        "common/gsql/supportai/retrievers/GraphRAG_Hybrid_Search_Display",
-        "common/gsql/supportai/retrievers/GraphRAG_Community_Search_Display",
-    ])
+    schema_started = time.time()
+    logger.info(f"setup step start: GraphRAG schema (graph={graphname})")
 
     logger.info(f"Checking if schema needs to be created")
     if "- VERTEX EntityType" in current_schema:
@@ -65,6 +179,26 @@ def init_supportai(conn: TigerGraphConnection, graphname: str) -> tuple[dict, di
             )
         )
 
+    # The document checksum, outdated flag and SUPERSEDED_BY edge live in
+    # their own job so graphs created before them stay compatible; the
+    # Migration Assistant adds them.
+    doc_attrs, has_superseded = document_schema_state(conn)
+    versions_gsql = document_versions_schema_gsql(graphname, doc_attrs, has_superseded)
+    if versions_gsql is None:
+        schema_res += " Document version schema already exists, skipped."
+    else:
+        schema_res += " " + conn.gsql(versions_gsql)
+
+    # The chunk heading path and summary live in their own job so graphs
+    # created before them stay compatible; the Migration Assistant adds them.
+    chunk_context = True
+    if re.search(r"- VERTEX DocumentChunk\([^)]*\bheading_path STRING", current_schema):
+        schema_res += " Chunk context schema already exists, skipped."
+    else:
+        out = conn.gsql(chunk_context_schema_gsql(graphname))
+        schema_res += " " + out
+        chunk_context = gsql_output_error(out) is None
+
     logger.info(f"Checking if embedding schema needs to be created")
     if "- embedding(Dimension=" in current_schema:
         schema_res+=" Embeddding schema already exists, skipped."
@@ -91,12 +225,6 @@ def init_supportai(conn: TigerGraphConnection, graphname: str) -> tuple[dict, di
             )
             logger.info(f"Done installing GDS library with status {q_res}")
 
-            supportai_queries.extend([
-                "common/gsql/supportai/retrievers/Content_Similarity_Vector_Search.gsql",
-                "common/gsql/supportai/retrievers/Chunk_Sibling_Vector_Search.gsql",
-                "common/gsql/supportai/retrievers/GraphRAG_Community_Vector_Search.gsql",
-                "common/gsql/supportai/retrievers/GraphRAG_Hybrid_Vector_Search.gsql",
-            ])
         else:
             raise Exception(f"Vector feature is not supported by the current TigerGraph version: {ver}")
 
@@ -113,58 +241,17 @@ def init_supportai(conn: TigerGraphConnection, graphname: str) -> tuple[dict, di
             )
         )
 
-    logger.info(f"Checking if loading job needs to be created")
-    if "- CREATE LOADING JOB load_documents_content_json {" not in current_schema:
-        supportai_queries.extend([
-            "common/gsql/supportai/SupportAI_InitialLoadJSON.gsql",
-        ])
+    logger.info(f"Checking if loading jobs need to be created")
+    for load_job_id in _LOADING_JOB_GSQL_FILES:
+        _ensure_loading_jobs(conn, graphname, load_job_id)
 
-    if "- CREATE LOADING JOB load_documents_content_json_with_images {" not in current_schema:
-        supportai_queries.extend([
-            "common/gsql/supportai/SupportAI_InitialLoadJSON_WithImages.gsql",
-        ])
+    logger.info(f"setup step done: GraphRAG schema (graph={graphname}) in {time.time() - schema_started:.1f}s")
 
-    logger.info(f"Creating supportai queries")
-    for filename in supportai_queries:
-        logger.info(f"Creating supportai query {filename}")
-        with open(f"{filename}", "r") as f:
-            q_body = f.read()
-        q_name, extension = os.path.splitext(os.path.basename(filename))
-        q_res = conn.gsql(
-            """USE GRAPH {}\nBEGIN\n{}\nEND\n""".format(
-                conn.graphname, q_body
-            )
-        )
-        logger.info(f"Done creating supportai query {q_name} with status {q_res}")
-
-    logger.info(f"Installing supportai queries all together")
-    query_res = conn.gsql(
-        """USE GRAPH {}\nINSTALL QUERY ALL\n""".format(
-            conn.graphname
-        )
-    )
-    logger.info(f"Done installing supportai query all with status {query_res}")
-
-    # Pre-install the per-graph utility vector queries (get_topk_similar,
-    # get_topk_closest, etc.) so the first chat request doesn't pay the
-    # install cost. ``TigerGraphEmbeddingStore.__init__`` runs the
-    # install when bound to a graph whose schema has ``Dimension=``;
-    # the embedding-store wrapper itself is idempotent and the install
-    # is a no-op when the queries already exist.
-    try:
-        from common.config import get_embedding_store
-        get_embedding_store(graphname)
-        logger.info(
-            f"Per-graph vector utility queries ready for {graphname}"
-        )
-    except Exception as exc:
-        # Non-fatal — the chat path will install them on first use as
-        # before; just log so the operator sees the slip.
-        logger.warning(
-            f"Could not pre-install vector utility queries for "
-            f"{graphname}: {exc}"
-        )
-
+    if not install_queries:
+        return schema_res, index_res, "deferred"
+    result = install_graph_queries(conn, graphname)
+    query_res = (f"created {len(result['created'])}, installed {len(result['installed'])}"
+                 + (f", errors: {result['errors']}" if result["errors"] else ""))
     return schema_res, index_res, query_res
 
 
@@ -372,6 +459,7 @@ def create_ingest(
         with open(file_path) as f:
             ingest_template = f.read()
         ingest_template = ingest_template.replace("@uuid@", str(uuid.uuid4().hex))
+        ingest_template = document_loading_job(ingest_template, document_schema_state(conn)[0])
         separator = ingest_config.get("separator", "|")
         header = ingest_config.get("header", "true")
         eol = ingest_config.get("eol", "\n")
@@ -497,19 +585,31 @@ def create_ingest(
         except Exception as e:
             raise Exception(f"Error during Amazon BDA preprocessing: {e}")
     elif ingest_config.data_source.lower() == "server":
-        data_path = ingest_config.data_source_config.get("data_path", None)
-        if data_path is None:
-            raise Exception("Data path not provided for server processing")
+        source = ingest_config.data_source_config.get("source")
+        filenames = ingest_config.data_source_config.get("filenames")
+        if source:
+            # A graph's own kept files (uploads, downloads or another source folder).
+            data_path = graph_docs.source_dir(graphname, source)
+            temp_folder = graph_docs.converted_dir(graphname, source)
+        else:
+            data_path = ingest_config.data_source_config.get("data_path", None)
+            if data_path is None:
+                raise Exception("Data path not provided for server processing")
+            if not graph_docs.in_docs_root(data_path):
+                raise ValueError(f"Server folders must be under {graph_docs.DOCS_ROOT}/.")
+            temp_folder = os.path.join(os.path.dirname(data_path), "ingestion_temp", graphname)
+        if filenames is not None:
+            # Paths under the source folder, such as reports/2023/q1.pdf.
+            filenames = [graph_docs.safe_rel_path(n) for n in filenames]
         try:
-            #create temp folder
-            base_dir = os.path.dirname(data_path) 
-            temp_folder = os.path.join(base_dir, "ingestion_temp", graphname)
+            os.makedirs(temp_folder, exist_ok=True)
             # Process files and save immediately to temp folder (memory efficient)
             extractor = TextExtractor()
             server_processing_result = extractor.process_folder(
-                data_path, 
+                data_path,
                 graphname=graphname,
-                temp_folder=temp_folder  # Extractor saves files as it processes
+                temp_folder=temp_folder,  # Extractor saves files as it processes
+                filenames=filenames,
             )
             if server_processing_result.get("statusCode") != 200:
                 raise Exception(f"Server folder processing failed: {server_processing_result}")
@@ -522,6 +622,9 @@ def create_ingest(
             logger.info(f"Server folder processing completed: {server_processing_result.get('message')}")
 
             res_ingest_config["data_path"] = temp_folder
+            if filenames is not None:
+                # Ingest loads only the converted files of these files.
+                res_ingest_config["files"] = [graph_docs.converted_name(n) for n in filenames]
             res_ingest_config["file_count"] = doc_count
             res_ingest_config["data_source_id"] = "DocumentContent"
             # Use a placeholder path to indicate temp storage
@@ -562,20 +665,221 @@ _LOADING_JOB_GSQL_FILES = {
 }
 
 
-def _ensure_loading_jobs(conn: TigerGraphConnection, graphname: str, load_job_id: str) -> None:
-    """Check that the required loading job exists; recreate it if missing."""
-    current_schema = conn.gsql(f"USE GRAPH {graphname}\n ls")
-    marker = f"- CREATE LOADING JOB {load_job_id} {{"
-    if marker in current_schema:
-        return
+DOCUMENT_VERSIONS_SCHEMA_JOB = "add_document_versions"
+# Document attributes the version schema adds, in this order on new graphs.
+_VERSION_ATTRS = ((graph_docs.CHECKSUM_ATTR, "STRING"), (graph_docs.OUTDATED_ATTR, "BOOL"))
+_CHECKSUM_VALUE = f'$"{graph_docs.CHECKSUM_ATTR}"'
 
+
+def document_schema_state(conn) -> tuple[list, bool]:
+    """The Document attribute names in schema order, and whether the graph
+    has the SUPERSEDED_BY edge type."""
+    schema = conn.getSchema(force=True) or {}
+    doc = next((v for v in schema.get("VertexTypes", []) if v.get("Name") == "Document"), None)
+    attrs = [a.get("AttributeName") for a in (doc or {}).get("Attributes", []) or []]
+    edges = {e.get("Name") for e in schema.get("EdgeTypes", []) or []}
+    return attrs, graph_docs.SUPERSEDED_BY in edges
+
+
+def graph_has_document_versions(conn) -> bool:
+    """True if the graph has the Document checksum and outdated attributes
+    and the SUPERSEDED_BY edge type."""
+    attrs, has_edge = document_schema_state(conn)
+    return all(name in attrs for name, _ in _VERSION_ATTRS) and has_edge
+
+
+def graph_document_rows(conn, has_versions: bool) -> dict:
+    """``{doc_id: {"source_checksum": str, "outdated": bool}}`` for all
+    Documents of the graph, outdated ones included."""
+    select = (
+        f"{graph_docs.CHECKSUM_ATTR},{graph_docs.OUTDATED_ATTR}" if has_versions else "epoch_added"
+    )
+    rows = conn.getVertices("Document", select=select) or []
+    out = {}
+    for row in rows:
+        attrs = row.get("attributes") or {}
+        out[str(row.get("v_id", "")).lower()] = {
+            graph_docs.CHECKSUM_ATTR: attrs.get(graph_docs.CHECKSUM_ATTR) or "",
+            graph_docs.OUTDATED_ATTR: bool(attrs.get(graph_docs.OUTDATED_ATTR)),
+        }
+    return out
+
+
+def _write_version_copy(src: str, dst: str, id_map: dict) -> None:
+    """Copy the converted file ``src`` to ``dst`` with the document ids
+    changed by ``id_map``."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, encoding="utf-8") as f_in, open(dst, "w", encoding="utf-8") as f_out:
+        for line in f_in:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                f_out.write(line if line.endswith("\n") else line + "\n")
+                continue
+            f_out.write(json.dumps(graph_docs.rewrite_record(rec, id_map), ensure_ascii=False) + "\n")
+
+
+def record_versions(conn, plan: dict, rows: dict) -> list[dict]:
+    """After ``plan`` (see graph_docs.plan_versions) loaded: mark each
+    replaced version outdated with a SUPERSEDED_BY edge to its new version;
+    a replaced version that was never processed is not processed. A new version that already existed as an outdated version becomes
+    current again and is processed again. Returns the replacements."""
+    from urllib.parse import quote
+
+    now = int(time.time())
+    replaced = []
+    for did, (new_id, old_id) in plan.items():
+        if rows.get(new_id, {}).get(graph_docs.OUTDATED_ATTR):
+            conn.delEdges("Document", quote(new_id, safe=""), graph_docs.SUPERSEDED_BY)
+            conn.upsertVertex("Document", new_id, {
+                graph_docs.OUTDATED_ATTR: False, "epoch_processing": 0, "epoch_processed": 0,
+            })
+        if old_id and old_id != new_id:
+            conn.upsertVertex("Document", old_id, graph_docs.replaced_attrs(now))
+            conn.upsertEdge("Document", old_id, graph_docs.SUPERSEDED_BY, "Document", new_id,
+                            {"epoch_added": now})
+            replaced.append({"doc_id": did, "version": new_id, "replaces": old_id})
+    return replaced
+
+
+def document_versions_schema_gsql(graphname: str, doc_attrs=(), has_superseded: bool = False):
+    """GSQL that adds what the graph lacks of the Document checksum and
+    outdated attributes and the SUPERSEDED_BY edge type, or ``None`` when it
+    has them all. The job is dropped after it runs. A graph set up before the
+    checksum became ``source_checksum`` keeps its old attribute unused."""
+    missing = [f"{name} {kind}" for name, kind in _VERSION_ATTRS if name not in doc_attrs]
+    lines = []
+    if missing:
+        lines.append(f"ALTER VERTEX Document ADD ATTRIBUTE ({', '.join(missing)});")
+    if not has_superseded:
+        lines.append(
+            f"ADD DIRECTED EDGE {graph_docs.SUPERSEDED_BY}(FROM Document, TO Document, "
+            'epoch_added UINT) WITH REVERSE_EDGE="reverse_SUPERSEDED_BY";'
+        )
+    if not lines:
+        return None
+    body = "\n    ".join(lines)
+    return (
+        f"USE GRAPH {graphname}\n"
+        f"CREATE SCHEMA_CHANGE JOB {DOCUMENT_VERSIONS_SCHEMA_JOB} {{\n    {body}\n}}\n"
+        f"RUN SCHEMA_CHANGE JOB {DOCUMENT_VERSIONS_SCHEMA_JOB}\n"
+        f"DROP JOB {DOCUMENT_VERSIONS_SCHEMA_JOB}"
+    )
+
+
+_DOCUMENT_VALUES = "TO VERTEX Document VALUES("
+
+
+def _document_values_span(text: str):
+    """``(start, end, args)`` of the Document VALUES list in a loading job:
+    ``text[start:end]`` holds the arguments, split at top-level commas."""
+    start = text.find(_DOCUMENT_VALUES)
+    if start < 0:
+        return None
+    start += len(_DOCUMENT_VALUES)
+    depth, quote, args, cur = 0, None, [], []
+    for i in range(start, len(text)):
+        ch = text[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                args.append("".join(cur).strip())
+                return start, i, args
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    return None
+
+
+def _document_value(attr: str, loads_checksum: bool) -> str:
+    if attr == "epoch_added":
+        return "gsql_current_time_epoch(0)"
+    if attr == graph_docs.CHECKSUM_ATTR and loads_checksum:
+        return _CHECKSUM_VALUE
+    return "_"
+
+
+def document_loading_job(text: str, doc_attrs) -> str:
+    """Fit the Document values of a loading job to the graph's Document
+    attributes, which differ by graph (positional VALUES must match them).
+    The load time goes to ``epoch_added``; a job whose template loads the
+    checksum (converted files) fills ``source_checksum``; every other
+    attribute keeps its value."""
+    span = _document_values_span(text)
+    if span is None:
+        return text
+    start, end, args = span
+    loads_checksum = any(graph_docs.CHECKSUM_ATTR in a for a in args[1:])
+    values = [args[0]] + [_document_value(a, loads_checksum) for a in doc_attrs]
+    return text[:start] + ", ".join(values) + text[end:]
+
+
+def _loading_job_text(current_schema: str, load_job_id: str) -> str | None:
+    """The body of a loading job in ``ls`` output, or None if absent."""
+    marker = f"- CREATE LOADING JOB {load_job_id} {{"
+    start = current_schema.find(marker)
+    if start < 0:
+        return None
+    end = current_schema.find("}", start)
+    return current_schema[start: end if end > 0 else None]
+
+
+def _loading_job_fits(job_text: str, doc_attrs, wants_checksum: bool) -> bool:
+    """True if an installed job's Document values match the graph's
+    Document attributes (``ls`` prints ``gsql_current_time_epoch("0")``)."""
+    span = _document_values_span(job_text)
+    if span is None:
+        return True
+    args = span[2][1:]
+    if len(args) != len(doc_attrs):
+        return False
+    for attr, arg in zip(doc_attrs, args):
+        want = _document_value(attr, wants_checksum)
+        if want == "_":
+            if arg != "_":
+                return False
+        elif want == _CHECKSUM_VALUE:
+            if graph_docs.CHECKSUM_ATTR not in arg:
+                return False
+        elif "gsql_current_time_epoch" not in arg:
+            return False
+    return True
+
+
+def _ensure_loading_jobs(conn: TigerGraphConnection, graphname: str, load_job_id: str) -> None:
+    """Check that the required loading job exists and fits the graph's
+    Document schema; create it again if it is missing or does not fit."""
+    current_schema = conn.gsql(f"USE GRAPH {graphname}\n ls")
     gsql_file = _LOADING_JOB_GSQL_FILES.get(load_job_id)
     if not gsql_file:
+        if _loading_job_text(current_schema, load_job_id) is not None:
+            return
         raise Exception(f"Loading job '{load_job_id}' not found and no GSQL template available to recreate it")
 
-    logger.info(f"Loading job '{load_job_id}' missing — recreating from {gsql_file}")
     with open(gsql_file, "r") as f:
-        q_body = f.read()
+        template = f.read()
+    doc_attrs, _ = document_schema_state(conn)
+    span = _document_values_span(template)
+    wants_checksum = bool(span) and any(graph_docs.CHECKSUM_ATTR in a for a in span[2][1:])
+    existing = _loading_job_text(current_schema, load_job_id)
+    if existing is not None and _loading_job_fits(existing, doc_attrs, wants_checksum):
+        return
+    if existing is not None:
+        logger.info(f"Loading job '{load_job_id}' does not fit the Document schema — creating it again")
+        conn.gsql(f"USE GRAPH {graphname}\nDROP JOB {load_job_id}")
+    else:
+        logger.info(f"Loading job '{load_job_id}' missing — recreating from {gsql_file}")
+    q_body = document_loading_job(template, doc_attrs)
     result = conn.gsql(f"USE GRAPH {graphname}\nBEGIN\n{q_body}\nEND\n")
     logger.info(f"Loading job creation result: {result}")
     if isinstance(result, str) and ("error" in result.lower() or "failed" in result.lower()):
@@ -718,15 +1022,27 @@ def ingest(
                 "summary": processed_files
             }
         elif ingest_config.get("data_source") == "server":
+            version_dir = None
             try:
                 data_source_id = ingest_config.get("data_source_id", "DocumentContent")
 
                 # Read from temporary folder containing JSONL files (one per input file)
                 data_path = ingest_config.get("data_path")
-                if not data_path or not os.path.exists(data_path):
+                if not graph_docs.in_docs_root(data_path):
+                    raise ValueError(f"Server folders must be under {graph_docs.DOCS_ROOT}/.")
+                if not os.path.exists(data_path):
                     raise Exception(f"Data path not found: {data_path}")
-                # Get all JSONL files from temp folder
-                jsonl_files = [f for f in os.listdir(data_path) if f.endswith('.jsonl')]
+                # Get all JSONL files from temp folder, subfolders included, or
+                # only the selected ones; each is named by its relative path.
+                jsonl_files = sorted(
+                    os.path.relpath(os.path.join(root, f), data_path).replace(os.sep, "/")
+                    for root, _dirs, names in os.walk(data_path)
+                    for f in names if f.endswith('.jsonl')
+                )
+                selected = ingest_config.get("files")
+                if selected is not None:
+                    wanted = set(selected)
+                    jsonl_files = [f for f in jsonl_files if f in wanted]
                 if not jsonl_files:
                     logger.error(f"No JSONL files found in: {data_path}")
                     raise Exception("No readable documents were found to ingest.")
@@ -734,6 +1050,28 @@ def ingest(
 
                 # Ensure loading job exists — recreate if missing (e.g. after schema drop)
                 _ensure_loading_jobs(conn, graphname, loader_info.load_job_id)
+
+                # New content for a document already in the graph loads as a
+                # new version, from a copy of the converted file with the
+                # version's id. Graphs without document versions load each
+                # document under its own id.
+                version_rows: dict = {}
+                plans: dict = {}
+                load_paths: dict = {}
+                if graph_has_document_versions(conn):
+                    version_rows = graph_document_rows(conn, True)
+                    for name in jsonl_files:
+                        src = os.path.join(data_path, *name.split("/"))
+                        plan = graph_docs.plan_versions(
+                            graph_docs.converted_documents(src) or {}, version_rows)
+                        plans[name] = plan
+                        id_map = {d: new for d, (new, _old) in plan.items() if new != d}
+                        if id_map:
+                            if version_dir is None:
+                                version_dir = tempfile.mkdtemp(prefix="graphrag_versions_")
+                            dst = os.path.join(version_dir, *name.split("/"))
+                            _write_version_copy(src, dst, id_map)
+                            load_paths[name] = dst
 
                 # A dropped/aborted connection during a load is transient — the
                 # same file loads on retry — so we run a first pass over all
@@ -752,7 +1090,8 @@ def ingest(
                 def _load_one(jsonl_filename: str) -> dict:
                     """Run the loading job for one file; return its result dict.
                     Raises on failure so the caller can classify and retry."""
-                    jsonl_file = os.path.join(data_path, jsonl_filename)
+                    jsonl_file = load_paths.get(jsonl_filename) or os.path.join(
+                        data_path, *jsonl_filename.split("/"))
                     load_result = conn.runLoadingJobWithFile(jsonl_file, data_source_id, loader_info.load_job_id)
                     logger.info(f"Loading job raw result for {jsonl_filename}: {load_result}")
                     valid_lines = rejected_lines = doc_count = 0
@@ -832,13 +1171,24 @@ def ingest(
                 total_doc_count = sum(
                     r.get('document_count', 0) for r in ingested_files if r.get('status') == 'success'
                 )
+                new_versions: list = []
+                for r in ingested_files:
+                    plan = plans.get(r["jsonl_file"])
+                    if r.get("status") == "success" and plan:
+                        new_versions += record_versions(conn, plan, version_rows)
+                if new_versions:
+                    logger.info(f"Loaded {len(new_versions)} new document version(s): "
+                                + ", ".join(v["version"] for v in new_versions))
                 # Keep temp files for potential re-ingestion (faster, no need to re-process PDFs/images)
                 # Files will be cleaned up when user deletes source files via delete endpoints
                 logger.info(f"Ingestion complete. Temp files preserved at: {data_path}")
                     
             except Exception as e:
                 raise Exception(f"Error during server markdown extraction and TigerGraph loading: {e}")
-            failed_files = [r["jsonl_file"] for r in ingested_files if r.get("status") != "success"]
+            finally:
+                if version_dir:
+                    shutil.rmtree(version_dir, ignore_errors=True)
+            failed_files =[r["jsonl_file"] for r in ingested_files if r.get("status") != "success"]
             n_ok = len(jsonl_files) - len(failed_files)
             if failed_files:
                 # Bounded retry exhausted — surface the shortfall so the caller
@@ -857,6 +1207,7 @@ def ingest(
                 "document_count": total_doc_count,
                 "failed_files": failed_files,
                 "ingested_files": ingested_files,
+                "new_versions": new_versions,
             }
         else:
             raise Exception("Data source and file format combination not implemented")

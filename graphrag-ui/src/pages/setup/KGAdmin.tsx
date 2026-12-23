@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TagInput, TypeHint } from "@/components/ui/tag-input";
-import { Database, Loader2, RefreshCw, Upload, Wrench } from "lucide-react";
+import { Database, FileCode, Loader2, RefreshCw, Search, Upload, Wrench } from "lucide-react";
 import { pauseIdleTimer, resumeIdleTimer, pingIdleTimer } from "@/hooks/useIdleTimeout";
 import {
   Dialog,
@@ -22,8 +22,10 @@ import {
 import { useConfirm } from "@/hooks/useConfirm";
 import { useAlert } from "@/hooks/useAlert";
 import { resolveUploadConflicts } from "@/utils/uploadConflicts";
+import { describeRunUsage } from "@/utils/runUsage";
 import { useNavigate } from "react-router-dom";
 import IngestGraph from "./IngestGraph";
+import QueryToolsDialog from "./QueryToolsDialog";
 
 // Same trick used in Login.tsx — Chrome / Safari on macOS clip the
 // underscore descender inside ``<input>`` even when CSS says there is
@@ -68,6 +70,21 @@ const KGAdmin = () => {
   const [refreshDialogOpen, setRefreshDialogOpen] = useState(false);
   const [ingestDialogOpen, setIngestDialogOpen] = useState(false);
   const [migrationDialogOpen, setMigrationDialogOpen] = useState(false);
+  const [registerDialogOpen, setRegisterDialogOpen] = useState(false);
+
+  // Keyword search state
+  const [keywordDialogOpen, setKeywordDialogOpen] = useState(false);
+  const [keywordGraph, setKeywordGraph] = useState("");
+  const [keywordStatus, setKeywordStatus] = useState<{
+    enabled: boolean;
+    built: boolean;
+    chunks: number;
+    terms: number;
+    built_at: number | null;
+    build_seconds: number | null;
+  } | null>(null);
+  const [keywordBusy, setKeywordBusy] = useState(false);
+  const [keywordMessage, setKeywordMessage] = useState("");
 
   // Migration Assistant state
   const [migrationGraph, setMigrationGraph] = useState("");
@@ -80,7 +97,7 @@ const KGAdmin = () => {
     };
     needs_repair?: boolean;
     repairable?: boolean;
-    schema?: { compatible: boolean; check_failed: boolean };
+    schema?: { compatible: boolean; check_failed: boolean; missing_pairs?: string[] };
     embeddings?: {
       by_type: Record<string, { total: number; missing: number }>;
       total_missing: number;
@@ -88,12 +105,18 @@ const KGAdmin = () => {
     embeddings_incomplete?: boolean;
     community_summaries?: { total: number; needs_resummarize: number };
     community_summaries_incomplete?: boolean;
+    document_versions_missing?: boolean;
+    chunk_context?: { schema_ready: boolean; total: number; with_summary: number };
+    chunk_context_missing?: boolean;
   } | null>(null);
   const [migrationChecking, setMigrationChecking] = useState(false);
   const [migrationApplying, setMigrationApplying] = useState(false);
-  // "" | "regenerate_embeddings" | "regenerate_summaries" — which regen is running
+  // Which data action is running: "" | "regenerate_embeddings" |
+  // "regenerate_summaries" | "chunk_context" | "regenerate_chunk_summaries"
   const [migrationRegenerating, setMigrationRegenerating] = useState("");
+  const [migrationSettingUpVersions, setMigrationSettingUpVersions] = useState(false);
   const [migrationMessage, setMigrationMessage] = useState("");
+
   // Reset states when dialogs close
   const handleInitializeDialogChange = (open: boolean) => {
     if (!open && isConfirmDialogOpen) {
@@ -167,11 +190,16 @@ const KGAdmin = () => {
       } else if (
         !data.needs_repair &&
         !data.embeddings_incomplete &&
-        !data.community_summaries_incomplete
+        !data.community_summaries_incomplete &&
+        !data.document_versions_missing &&
+        !data.chunk_context_missing
       ) {
         setMigrationMessage("✅ Graph is up to date — no repairs needed.");
       } else {
         const parts: string[] = [];
+        const pairs = data.schema?.missing_pairs?.length || 0;
+        if (pairs)
+          parts.push(`${pairs} missing edge connection(s) in the schema`);
         const out = data.queries?.outdated?.length || 0;
         const miss = data.queries?.not_installed?.length || 0;
         if (out || miss)
@@ -184,6 +212,10 @@ const KGAdmin = () => {
           parts.push(
             `${data.community_summaries?.needs_resummarize ?? 0} communities need re-summarization`
           );
+        if (data.document_versions_missing)
+          parts.push("document versions not set up");
+        if (data.chunk_context_missing)
+          parts.push("chunk section paths and summaries are not stored separately");
         setMigrationMessage(`Found: ${parts.join("; ")}.`);
       }
     } catch (err: any) {
@@ -246,8 +278,10 @@ const KGAdmin = () => {
         );
         return;
       }
+      const pairsAdded = data.edge_pairs_added?.length || 0;
       setMigrationMessage(
-        `✅ Repaired ${reinst} outdated; installed ${newInst} new query(s).`
+        (pairsAdded ? `✅ Added ${pairsAdded} edge connection(s); ` : "✅ ") +
+        `Repaired ${reinst} outdated; installed ${newInst} new query(s).`
       );
       // Re-run the check so the user sees the now-clean state.
       await runMigrationCheck(migrationGraph);
@@ -298,6 +332,170 @@ const KGAdmin = () => {
       setMigrationMessage(`Regenerate failed: ${err.message || err}`);
     } finally {
       setMigrationRegenerating("");
+    }
+  };
+
+  // Set up document versions on the graph: a schema change plus a
+  // reinstall of its queries, so it is confirmed first.
+  const runDocumentVersionsSetup = async () => {
+    if (!migrationGraph) return;
+    const auth = sessionStorage.getItem("auth");
+    if (!auth) {
+      setMigrationMessage("Not authenticated.");
+      return;
+    }
+    const ok = await confirm(
+      `Set up document versions on "${migrationGraph}"? ` +
+        "The graph schema changes and its queries are installed again; " +
+        "search on this graph is unavailable until that finishes, which can take several minutes."
+    );
+    if (!ok) return;
+    setMigrationSettingUpVersions(true);
+    setMigrationMessage("Setting up document versions…");
+    try {
+      const resp = await fetch(
+        `/ui/${migrationGraph}/migration/document_versions`,
+        {
+          method: "POST",
+          headers: { Authorization: auth },
+        }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setMigrationMessage(
+          `❌ Set up failed: ${data.detail || resp.statusText}`
+        );
+        return;
+      }
+      const errs: Array<{ query?: string; error?: string }> = Array.isArray(
+        data.query_errors
+      )
+        ? data.query_errors
+        : [];
+      // Re-run the check so the row reflects the new state, then report.
+      await runMigrationCheck(migrationGraph);
+      if (errs.length > 0) {
+        const shown = errs
+          .slice(0, 3)
+          .map((e) => `• ${e.query ? e.query + ": " : ""}${e.error || ""}`)
+          .join("\n");
+        const more = errs.length > 3 ? `\n…and ${errs.length - 3} more.` : "";
+        setMigrationMessage(
+          `⚠️ Document versions are set up, but ${errs.length} query(s) could not be installed again:\n${shown}${more}`
+        );
+      } else {
+        setMigrationMessage("✅ Document versions are set up.");
+      }
+    } catch (err: unknown) {
+      setMigrationMessage(
+        `❌ Set up failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setMigrationSettingUpVersions(false);
+    }
+  };
+
+  // Store chunk section paths and summaries in their own fields, or
+  // generate summaries for chunks without one.
+  const runChunkContext = async (
+    action: "chunk_context" | "regenerate_chunk_summaries"
+  ) => {
+    const auth = sessionStorage.getItem("auth");
+    if (!auth) {
+      setMigrationMessage("Not authenticated.");
+      return;
+    }
+    const total = migrationStatus?.chunk_context?.total ?? 0;
+    const pending = total - (migrationStatus?.chunk_context?.with_summary ?? 0);
+    const ok = await confirm(
+      action === "chunk_context"
+        ? `Store section paths and summaries separately for "${migrationGraph}"? The graph schema changes and its queries are installed again; search on this graph is unavailable until that finishes, which can take several minutes.`
+        : `Generate summaries for ${pending.toLocaleString()} chunks of "${migrationGraph}"? This makes one model request per chunk.`
+    );
+    if (!ok) return;
+    setMigrationRegenerating(action);
+    setMigrationMessage(
+      action === "chunk_context"
+        ? "Storing section paths and summaries separately… This can take several minutes."
+        : "Generating chunk summaries…"
+    );
+    try {
+      const resp = await fetch(`/ui/${migrationGraph}/migration/${action}`, {
+        method: "POST",
+        headers: { Authorization: auth },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.error) {
+        setMigrationMessage(`❌ ${data.detail || data.error || resp.statusText}`);
+        return;
+      }
+      if (action === "chunk_context") {
+        const notMatched = data.not_matched ?? 0;
+        setMigrationMessage(
+          `✅ Section paths and summaries are stored separately. Moved the section path of ${data.moved ?? 0} chunks.` +
+            (notMatched ? ` ${notMatched} chunks kept their section path in the text.` : "") +
+            (data.query_errors?.length ? ` ⚠️ ${data.query_errors.length} queries could not be installed; run Repair.` : "")
+        );
+      } else {
+        const skipped = data.skipped ?? 0;
+        const usageLine = describeRunUsage(data.usage);
+        setMigrationMessage(
+          `✅ Summarized ${data.summarized ?? 0} chunks` + (skipped ? `; ${skipped} skipped.` : ".") +
+            (usageLine ? `\n${usageLine}` : "")
+        );
+      }
+      await runMigrationCheck(migrationGraph);
+    } catch (err: any) {
+      setMigrationMessage(`❌ ${err.message || err}`);
+    } finally {
+      setMigrationRegenerating("");
+    }
+  };
+
+  const loadKeywordStatus = async (graph: string) => {
+    const auth = sessionStorage.getItem("auth");
+    if (!auth || !graph) return;
+    try {
+      const resp = await fetch(`/ui/${graph}/keyword_index`, {
+        headers: { Authorization: auth },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setKeywordMessage(`Could not read keyword search status: ${data.detail || resp.statusText}`);
+        return;
+      }
+      setKeywordStatus(data);
+    } catch (err: any) {
+      setKeywordMessage(`Could not read keyword search status: ${err.message || err}`);
+    }
+  };
+
+  const updateKeywordSearch = async (enabled: boolean) => {
+    const auth = sessionStorage.getItem("auth");
+    if (!auth || !keywordGraph) return;
+    setKeywordBusy(true);
+    setKeywordMessage(enabled ? "Building the keyword index…" : "Turning off keyword search…");
+    try {
+      const resp = await fetch(`/ui/${keywordGraph}/keyword_index`, {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setKeywordMessage(`❌ ${data.detail || resp.statusText}`);
+        return;
+      }
+      setKeywordStatus(data);
+      setKeywordMessage(
+        enabled
+          ? `✅ Keyword search is on. Indexed ${data.chunks} chunks.`
+          : "✅ Keyword search is off."
+      );
+    } catch (err: any) {
+      setKeywordMessage(`❌ ${err.message || err}`);
+    } finally {
+      setKeywordBusy(false);
     }
   };
 
@@ -543,6 +741,7 @@ const KGAdmin = () => {
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshMessage, setRefreshMessage] = useState("");
+  const [removeReplaced, setRemoveReplaced] = useState(false);
   const [isRebuildRunning, setIsRebuildRunning] = useState(false);
   const isRebuildRunningRef = useRef(false);
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
@@ -1237,12 +1436,19 @@ const KGAdmin = () => {
           const warnings = Array.isArray(statusData.warnings)
             ? statusData.warnings
             : [];
+          const usageLine = describeRunUsage(statusData.usage);
+          const removed = statusData.removed_versions;
+          const removedLine =
+            removed && (removed.chunks > 0 || removed.entities > 0 || removed.images > 0)
+              ? `\nRemoved ${removed.chunks} chunk${removed.chunks === 1 ? "" : "s"}, ${removed.images ?? 0} image${removed.images === 1 ? "" : "s"} and ${removed.entities} entit${removed.entities === 1 ? "y" : "ies"} of replaced document versions.`
+              : "";
+          const usageText = removedLine + (usageLine ? `\n${usageLine}` : "");
           if (warnings.length > 0) {
             setRefreshMessage(
-              `⚠️ Rebuild for "${graphName}" completed with warnings: ${warnings.join(" ")}`
+              `⚠️ Rebuild for "${graphName}" completed with warnings: ${warnings.join(" ")}${usageText}`
             );
           } else {
-            setRefreshMessage(`✅ Rebuild completed successfully for "${graphName}".`);
+            setRefreshMessage(`✅ Rebuild completed successfully for "${graphName}".${usageText}`);
           }
           setPollingActive(false);
           setRebuildProgress(null);
@@ -1324,10 +1530,13 @@ const KGAdmin = () => {
 
       setRefreshMessage("Submitting rebuild request...");
 
-      const response = await fetch(`/ui/${refreshGraphName}/rebuild_graph`, {
-        method: "POST",
-        headers: { Authorization: creds! },
-      });
+      const response = await fetch(
+        `/ui/${refreshGraphName}/rebuild_graph${removeReplaced ? "?remove_replaced=true" : ""}`,
+        {
+          method: "POST",
+          headers: { Authorization: creds! },
+        }
+      );
 
       if (!response.ok) {
         const errorData = await response.json();
@@ -1395,7 +1604,7 @@ const KGAdmin = () => {
         {/* Card Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {/* Initialize Card */}
-          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-white dark:bg-shadeA flex flex-col h-full">
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-gray-100 dark:bg-shadeA flex flex-col h-full">
             <div className="mb-4">
               <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
                 <Database className="h-6 w-6 text-tigerOrange" />
@@ -1419,7 +1628,7 @@ const KGAdmin = () => {
           </div>
 
           {/* Ingest Card */}
-          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-white dark:bg-shadeA flex flex-col h-full">
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-gray-100 dark:bg-shadeA flex flex-col h-full">
             <div className="mb-4">
               <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
                 <Upload className="h-6 w-6 text-tigerOrange" />
@@ -1443,7 +1652,7 @@ const KGAdmin = () => {
           </div>
 
           {/* Rebuild Card */}
-          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-white dark:bg-shadeA flex flex-col h-full">
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-gray-100 dark:bg-shadeA flex flex-col h-full">
             <div className="mb-4">
               <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
                 <RefreshCw className="h-6 w-6 text-tigerOrange" />
@@ -1467,7 +1676,7 @@ const KGAdmin = () => {
           </div>
 
           {/* Migration Assistant Card */}
-          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-white dark:bg-shadeA flex flex-col h-full">
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-gray-100 dark:bg-shadeA flex flex-col h-full">
             <div className="mb-4">
               <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
                 <Wrench className="h-6 w-6 text-tigerOrange" />
@@ -1494,12 +1703,65 @@ const KGAdmin = () => {
             </div>
           </div>
 
+          {/* Keyword Search Card */}
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-gray-100 dark:bg-shadeA flex flex-col h-full">
+            <div className="mb-4">
+              <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
+                <Search className="h-6 w-6 text-tigerOrange" />
+              </div>
+              <h2 className="text-lg font-semibold mb-2 text-black dark:text-white">
+                Keyword Search
+              </h2>
+              <p className="text-sm text-gray-600 dark:text-[#D9D9D9] mb-4">
+                Find passages by the exact words in a question, such as names, codes, numbers and table labels.
+              </p>
+            </div>
+            <div className="mt-auto pt-4 border-t border-gray-300 dark:border-[#3D3D3D]">
+              <Button
+                onClick={() => {
+                  setKeywordMessage("");
+                  setKeywordStatus(null);
+                  setKeywordDialogOpen(true);
+                  if (keywordGraph) loadKeywordStatus(keywordGraph);
+                }}
+                className="gradient w-full text-white"
+              >
+                <Search className="h-4 w-4 mr-2" />
+                Manage Keyword Search
+              </Button>
+            </div>
+          </div>
+
+          {/* Query Tools Card */}
+          <div className="border border-gray-300 dark:border-[#3D3D3D] rounded-lg p-6 bg-white dark:bg-shadeA flex flex-col h-full">
+            <div className="mb-4">
+              <div className="w-12 h-12 rounded-full bg-tigerOrange/10 flex items-center justify-center mb-4">
+                <FileCode className="h-6 w-6 text-tigerOrange" />
+              </div>
+              <h2 className="text-lg font-semibold mb-2 text-black dark:text-white">
+                Query Tools
+              </h2>
+              <p className="text-sm text-gray-600 dark:text-[#D9D9D9] mb-4">
+                Describe queries, then choose which ones the chat agent can use as tools.
+              </p>
+            </div>
+            <div className="mt-auto pt-4 border-t border-gray-300 dark:border-[#3D3D3D]">
+              <Button
+                onClick={() => setRegisterDialogOpen(true)}
+                className="gradient w-full text-white"
+              >
+                <FileCode className="h-4 w-4 mr-2" />
+                Manage Query Tools
+              </Button>
+            </div>
+          </div>
+
         </div>
 
         {/* Initialize Dialog */}
         <Dialog open={initializeDialogOpen} onOpenChange={handleInitializeDialogChange}>
           <DialogContent
-            className="sm:max-w-[760px] max-h-[90vh] overflow-y-auto bg-white dark:bg-background border-gray-300 dark:border-[#3D3D3D]"
+            className="sm:max-w-[760px] max-h-[90vh] overflow-y-auto bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D]"
             onInteractOutside={(e) => e.preventDefault()}
           >
             <DialogHeader>
@@ -1523,7 +1785,7 @@ const KGAdmin = () => {
                   <div
                     className={
                       "flex h-11 w-full items-center rounded-md border border-input " +
-                      "bg-background dark:border-[#3D3D3D] dark:bg-shadeA " +
+                      "bg-background dark:border-[#3D3D3D] dark:bg-background " +
                       "px-3 text-sm focus-within:ring-2 focus-within:ring-ring " +
                       "focus-within:ring-offset-2 ring-offset-background"
                     }
@@ -1581,7 +1843,7 @@ const KGAdmin = () => {
                       : availableGraphs;
                     if (filtered.length === 0) return null;
                     return (
-                      <div className="absolute top-full left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-md border border-gray-300 dark:border-[#3D3D3D] bg-white dark:bg-shadeA shadow-md z-50">
+                      <div className="absolute top-full left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-md border border-gray-300 dark:border-[#3D3D3D] bg-popover text-popover-foreground shadow-md z-50">
                         {filtered.map((g) => (
                           <button
                             key={g}
@@ -1590,7 +1852,7 @@ const KGAdmin = () => {
                               setGraphName(g);
                               setGraphNameDropdownOpen(false);
                             }}
-                            className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-800 text-black dark:text-white"
+                            className="w-full text-left px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground text-black dark:text-white"
                           >
                             {g}
                           </button>
@@ -1854,7 +2116,7 @@ const KGAdmin = () => {
                                   >
                                     {collapsedVertices.has(vIdx) ? "▶" : "▼"}
                                   </button>
-                                  <div className="flex-1 flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-shadeA px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
+                                  <div className="flex-1 flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-background px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
                                     <input
                                       type="text"
                                       placeholder="VertexName"
@@ -1900,7 +2162,7 @@ const KGAdmin = () => {
                                   </button>
                                 </div>
                                 {!collapsedVertices.has(vIdx) && (<>
-                                <div className="flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-shadeA px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
+                                <div className="flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-background px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
                                   <input
                                     type="text"
                                     placeholder="Description (1 sentence)"
@@ -1972,7 +2234,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="flex-1 h-7 text-xs font-mono dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="flex-1 h-7 text-xs font-mono dark:border-[#3D3D3D] dark:bg-background"
                                     />
                                     <select
                                       value={a.type}
@@ -1999,7 +2261,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="h-7 text-xs border rounded px-1 dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="h-7 text-xs border rounded px-1 dark:border-[#3D3D3D] dark:bg-background"
                                     >
                                       {PRIMITIVE_TYPES.map((t) => (
                                         <option key={t} value={t}>
@@ -2138,7 +2400,7 @@ const KGAdmin = () => {
                                   >
                                     {collapsedEdges.has(eIdx) ? "▶" : "▼"}
                                   </button>
-                                  <div className="flex-1 flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-shadeA px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
+                                  <div className="flex-1 flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-background px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
                                     <input
                                       type="text"
                                       placeholder="EDGE_NAME"
@@ -2187,7 +2449,7 @@ const KGAdmin = () => {
                                   </button>
                                 </div>
                                 {!collapsedEdges.has(eIdx) && (<>
-                                <div className="flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-shadeA px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
+                                <div className="flex h-7 items-center rounded-md border border-input bg-background dark:border-[#3D3D3D] dark:bg-background px-3 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ring-offset-background">
                                   <input
                                     type="text"
                                     placeholder="Description (1 sentence)"
@@ -2241,7 +2503,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="flex-1 h-7 text-xs dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="flex-1 h-7 text-xs dark:border-[#3D3D3D] dark:bg-background"
                                     />
                                     <span className="text-xs text-gray-500">→</span>
                                     <Input
@@ -2269,7 +2531,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="flex-1 h-7 text-xs dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="flex-1 h-7 text-xs dark:border-[#3D3D3D] dark:bg-background"
                                     />
                                     <button
                                       type="button"
@@ -2371,7 +2633,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="flex-1 h-7 text-xs font-mono dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="flex-1 h-7 text-xs font-mono dark:border-[#3D3D3D] dark:bg-background"
                                     />
                                     <select
                                       value={a.type}
@@ -2398,7 +2660,7 @@ const KGAdmin = () => {
                                         )
                                       }
                                       disabled={isInitializing || isExtractingSchema}
-                                      className="h-7 text-xs border rounded px-1 dark:border-[#3D3D3D] dark:bg-shadeA"
+                                      className="h-7 text-xs border rounded px-1 dark:border-[#3D3D3D] dark:bg-background"
                                     >
                                       {PRIMITIVE_TYPES.map((t) => (
                                         <option key={t} value={t}>
@@ -2496,7 +2758,7 @@ const KGAdmin = () => {
                       onChange={(e) => setPasteGsql(e.target.value)}
                       disabled={isInitializing || isExtractingSchema}
                       rows={20}
-                      className="w-full text-xs font-mono p-3 border rounded dark:border-[#3D3D3D] dark:bg-shadeA leading-snug"
+                      className="w-full text-xs font-mono p-3 border rounded dark:border-[#3D3D3D] dark:bg-background leading-snug"
                       spellCheck={false}
                       style={{ tabSize: 2 }}
                     />
@@ -2591,7 +2853,7 @@ const KGAdmin = () => {
           }}
         >
           <DialogContent
-            className="sm:max-w-[760px] max-h-[90vh] overflow-y-auto bg-white dark:bg-background border-gray-300 dark:border-[#3D3D3D]"
+            className="sm:max-w-[760px] max-h-[90vh] overflow-y-auto bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D]"
             onInteractOutside={(e) => e.preventDefault()}
           >
             <DialogHeader>
@@ -2631,7 +2893,7 @@ const KGAdmin = () => {
                             }))
                           }
                           placeholder="One-sentence description"
-                          className="dark:border-[#3D3D3D] dark:bg-shadeA"
+                          className="dark:border-[#3D3D3D] dark:bg-background"
                         />
                       </div>
                     ))}
@@ -2666,7 +2928,7 @@ const KGAdmin = () => {
                             }))
                           }
                           placeholder="One-sentence description"
-                          className="dark:border-[#3D3D3D] dark:bg-shadeA"
+                          className="dark:border-[#3D3D3D] dark:bg-background"
                         />
                       </div>
                     ))}
@@ -2704,7 +2966,7 @@ const KGAdmin = () => {
           }}
         >
           <DialogContent
-            className="sm:max-w-[760px] bg-white dark:bg-background border-gray-300 dark:border-[#3D3D3D] max-h-[80vh] overflow-y-auto"
+            className="w-[95vw] sm:max-w-[min(95vw,72rem)] bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D] max-h-[85vh] overflow-y-auto"
             onInteractOutside={(e) => e.preventDefault()}
           >
             <DialogHeader>
@@ -2729,7 +2991,7 @@ const KGAdmin = () => {
         {/* Rebuild Dialog */}
         <Dialog open={refreshDialogOpen} onOpenChange={handleRefreshDialogChange}>
           <DialogContent
-            className="sm:max-w-[500px] bg-white dark:bg-background border-gray-300 dark:border-[#3D3D3D]"
+            className="sm:max-w-[500px] bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D]"
             onInteractOutside={(e) => e.preventDefault()}
           >
             <DialogHeader>
@@ -2754,7 +3016,7 @@ const KGAdmin = () => {
                   disabled={isRefreshing || isRebuildRunning || isCheckingStatus}
                 >
                   <SelectTrigger
-                    className="dark:border-[#3D3D3D] dark:bg-shadeA"
+                    className="dark:border-[#3D3D3D] dark:bg-background"
                     disabled={isRefreshing || isRebuildRunning || isCheckingStatus}
                   >
                     <SelectValue placeholder="Select a graph" />
@@ -2775,6 +3037,22 @@ const KGAdmin = () => {
                 </Select>
               </div>
 
+              <label className="flex items-start gap-2 text-sm text-black dark:text-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={removeReplaced}
+                  onChange={(e) => setRemoveReplaced(e.target.checked)}
+                  disabled={isRefreshing || isRebuildRunning || isCheckingStatus}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-300 dark:border-gray-600"
+                />
+                <span>
+                  Remove replaced document versions
+                  <span className="block text-xs text-gray-500 dark:text-gray-400">
+                    Earlier versions of replaced documents are removed from search results.
+                  </span>
+                </span>
+              </label>
+
               <div className="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4">
                 <p className="text-sm text-yellow-800 dark:text-yellow-200 font-medium">
                   ⚠️ Warning
@@ -2786,7 +3064,7 @@ const KGAdmin = () => {
               </div>
 
               {refreshMessage && (
-                <div className={`p-3 rounded-lg text-sm ${
+                <div className={`p-3 rounded-lg text-sm whitespace-pre-line ${
                   refreshMessage.includes("✅")
                     ? "bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-300"
                     : refreshMessage.includes("with warnings")
@@ -2862,10 +3140,135 @@ const KGAdmin = () => {
           </DialogContent>
         </Dialog>
 
-        {/* Migration Assistant Dialog */}
-        <Dialog open={migrationDialogOpen} onOpenChange={setMigrationDialogOpen}>
+        {/* Keyword Search Dialog */}
+        <Dialog open={keywordDialogOpen} onOpenChange={setKeywordDialogOpen}>
           <DialogContent
-            className="sm:max-w-[640px] max-h-[85vh] overflow-y-auto bg-white dark:bg-background border-gray-300 dark:border-[#3D3D3D]"
+            className="sm:max-w-[560px] bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D]"
+            onInteractOutside={(e) => e.preventDefault()}
+          >
+            <DialogHeader>
+              <DialogTitle className="text-black dark:text-white">
+                Keyword Search
+              </DialogTitle>
+              <DialogDescription className="text-gray-600 dark:text-[#D9D9D9]">
+                When keyword search is on for a graph, document search also returns the passages that
+                contain the question&apos;s exact words, and the chat agent can search by keyword.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="py-4 space-y-4">
+              <div>
+                <label className="block text-sm font-medium mb-2 text-black dark:text-white">
+                  Graph
+                </label>
+                <Select
+                  value={keywordGraph}
+                  onValueChange={(v) => {
+                    setKeywordGraph(v);
+                    setKeywordStatus(null);
+                    setKeywordMessage("");
+                    loadKeywordStatus(v);
+                  }}
+                  disabled={keywordBusy}
+                >
+                  <SelectTrigger className="dark:border-[#3D3D3D] dark:bg-background" disabled={keywordBusy}>
+                    <SelectValue placeholder="Pick a graph" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {availableGraphs.length > 0 ? (
+                      availableGraphs.map((g) => (
+                        <SelectItem key={g} value={g}>
+                          {g}
+                        </SelectItem>
+                      ))
+                    ) : (
+                      <SelectItem value="no-graphs" disabled>
+                        No graphs available
+                      </SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {keywordStatus && (
+                <div
+                  className={`p-3 rounded border text-sm ${
+                    keywordStatus.enabled
+                      ? "bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800"
+                      : "bg-gray-50 dark:bg-shadeA border-gray-200 dark:border-[#3D3D3D]"
+                  }`}
+                >
+                  <div className="font-medium text-black dark:text-white">
+                    {keywordStatus.enabled ? "On" : "Off"}
+                  </div>
+                  {keywordStatus.built && (
+                    <div className="text-gray-600 dark:text-[#D9D9D9] mt-1">
+                      {keywordStatus.chunks.toLocaleString()} chunks indexed
+                      {keywordStatus.built_at
+                        ? ` · built ${new Date(keywordStatus.built_at * 1000).toLocaleString()}`
+                        : ""}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {keywordMessage && (
+                <div
+                  className={`p-3 rounded-lg text-sm ${
+                    keywordMessage.includes("❌")
+                      ? "bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300"
+                      : keywordMessage.includes("✅")
+                      ? "bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-300"
+                      : "bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300"
+                  }`}
+                >
+                  {keywordMessage}
+                </div>
+              )}
+            </div>
+
+            <DialogFooter className="gap-2">
+              {keywordStatus?.enabled && (
+                <Button
+                  variant="outline"
+                  onClick={() => updateKeywordSearch(false)}
+                  disabled={!keywordGraph || keywordBusy}
+                  className="dark:border-[#3D3D3D]"
+                >
+                  Turn Off
+                </Button>
+              )}
+              <Button
+                onClick={() => updateKeywordSearch(true)}
+                disabled={!keywordGraph || !keywordStatus || keywordBusy || isRebuildRunning}
+                className="gradient text-white"
+              >
+                {keywordBusy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    Working…
+                  </>
+                ) : keywordStatus?.enabled ? (
+                  "Rebuild Index"
+                ) : (
+                  "Turn On"
+                )}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Migration Assistant Dialog */}
+        <Dialog
+          open={migrationDialogOpen}
+          onOpenChange={(open) => {
+            // Keep the dialog open while the confirm prompt is showing.
+            if (!open && isConfirmDialogOpen) return;
+            setMigrationDialogOpen(open);
+          }}
+        >
+          <DialogContent
+            className="sm:max-w-[640px] max-h-[85vh] overflow-y-auto bg-gray-100 dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D]"
             onInteractOutside={(e) => e.preventDefault()}
           >
             <DialogHeader>
@@ -2890,11 +3293,11 @@ const KGAdmin = () => {
                     setMigrationStatus(null);
                     setMigrationMessage("");
                   }}
-                  disabled={migrationChecking || migrationApplying || isRebuildRunning}
+                  disabled={migrationChecking || migrationApplying || migrationSettingUpVersions || isRebuildRunning}
                 >
                   <SelectTrigger
-                    className="dark:border-[#3D3D3D] dark:bg-shadeA"
-                    disabled={migrationChecking || migrationApplying || isRebuildRunning}
+                    className="dark:border-[#3D3D3D] dark:bg-background"
+                    disabled={migrationChecking || migrationApplying || migrationSettingUpVersions || isRebuildRunning}
                   >
                     <SelectValue placeholder="Pick a graph" />
                   </SelectTrigger>
@@ -2915,7 +3318,7 @@ const KGAdmin = () => {
                 <div className="mt-3">
                   <Button
                     onClick={() => runMigrationCheck(migrationGraph)}
-                    disabled={!migrationGraph || migrationChecking || migrationApplying || isRebuildRunning}
+                    disabled={!migrationGraph || migrationChecking || migrationApplying || migrationSettingUpVersions || isRebuildRunning}
                     className="gradient text-white"
                   >
                     {migrationChecking ? (
@@ -2942,6 +3345,16 @@ const KGAdmin = () => {
 
               {migrationStatus && (
                 <div className="space-y-2 text-sm">
+                  {(migrationStatus.schema?.missing_pairs?.length ?? 0) > 0 && (
+                    <div className="p-3 rounded bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800">
+                      <div className="font-medium text-yellow-800 dark:text-yellow-200">
+                        Missing edge connections ({migrationStatus.schema!.missing_pairs!.length}) — Repair adds them:
+                      </div>
+                      <div className="text-yellow-700 dark:text-yellow-300 mt-1 font-mono text-xs">
+                        {migrationStatus.schema!.missing_pairs!.join(", ")}
+                      </div>
+                    </div>
+                  )}
                   {(migrationStatus.queries?.outdated?.length ?? 0) > 0 && (
                     <div className="p-3 rounded bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800">
                       <div className="font-medium text-yellow-800 dark:text-yellow-200">
@@ -3060,6 +3473,100 @@ const KGAdmin = () => {
                         </div>
                       </div>
                     )}
+
+                  {/* Schema health: document versions */}
+                  {migrationStatus.document_versions_missing && (
+                    <div className="p-3 rounded border bg-yellow-50 dark:bg-yellow-900/20 border-yellow-200 dark:border-yellow-800">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-medium text-black dark:text-white">
+                          Document versions — not set up
+                        </div>
+                        <Button
+                          onClick={runDocumentVersionsSetup}
+                          disabled={
+                            migrationSettingUpVersions ||
+                            !!migrationRegenerating ||
+                            migrationApplying ||
+                            migrationChecking ||
+                            isRebuildRunning
+                          }
+                          className="gradient text-white h-7 text-xs whitespace-nowrap"
+                        >
+                          {migrationSettingUpVersions ? (
+                            <>
+                              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                              Setting up…
+                            </>
+                          ) : (
+                            "Set up"
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {/* Data-integrity health: chunk section paths and summaries */}
+                  {migrationStatus.chunk_context &&
+                    (migrationStatus.chunk_context.total ?? 0) > 0 && (
+                      <div
+                        className={`p-3 rounded border ${
+                          migrationStatus.chunk_context_missing
+                            ? "bg-yellow-50 dark:bg-yellow-900/20 border-yellow-200 dark:border-yellow-800"
+                            : "bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-medium text-black dark:text-white">
+                            {migrationStatus.chunk_context_missing
+                              ? "Chunk section paths and summaries — not stored separately"
+                              : `Chunk summaries — ${migrationStatus.chunk_context.with_summary}/${migrationStatus.chunk_context.total} chunks`}
+                          </div>
+                          {migrationStatus.chunk_context_missing ? (
+                            <Button
+                              onClick={() => runChunkContext("chunk_context")}
+                              disabled={
+                                !!migrationRegenerating ||
+                                migrationApplying ||
+                                migrationChecking ||
+                                isRebuildRunning
+                              }
+                              className="gradient text-white h-7 text-xs whitespace-nowrap"
+                            >
+                              {migrationRegenerating === "chunk_context" ? (
+                                <>
+                                  <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                                  Updating…
+                                </>
+                              ) : (
+                                "Store separately"
+                              )}
+                            </Button>
+                          ) : (
+                            migrationStatus.chunk_context.with_summary <
+                              migrationStatus.chunk_context.total && (
+                              <Button
+                                onClick={() => runChunkContext("regenerate_chunk_summaries")}
+                                disabled={
+                                  !!migrationRegenerating ||
+                                  migrationApplying ||
+                                  migrationChecking ||
+                                  isRebuildRunning
+                                }
+                                className="gradient text-white h-7 text-xs whitespace-nowrap"
+                              >
+                                {migrationRegenerating === "regenerate_chunk_summaries" ? (
+                                  <>
+                                    <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                                    Generating…
+                                  </>
+                                ) : (
+                                  "Generate summaries"
+                                )}
+                              </Button>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -3084,15 +3591,15 @@ const KGAdmin = () => {
               <Button
                 onClick={() => setMigrationDialogOpen(false)}
                 variant="outline"
-                disabled={migrationApplying}
-                className="dark:border-[#3D3D3D] dark:bg-shadeA dark:text-white"
+                disabled={migrationApplying || migrationSettingUpVersions}
+                className="dark:border-[#3D3D3D]"
               >
                 Close
               </Button>
               {migrationStatus?.needs_repair && migrationStatus?.repairable && (
                 <Button
                   onClick={runMigrationApply}
-                  disabled={migrationApplying || migrationChecking || isRebuildRunning}
+                  disabled={migrationApplying || migrationSettingUpVersions || migrationChecking || isRebuildRunning}
                   className="gradient text-white"
                 >
                   {migrationApplying ? (
@@ -3111,6 +3618,13 @@ const KGAdmin = () => {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+
+        <QueryToolsDialog
+          open={registerDialogOpen}
+          onOpenChange={setRegisterDialogOpen}
+          graphs={availableGraphs}
+        />
+
       </div>
       {confirmDialog}
       {alertDialog}

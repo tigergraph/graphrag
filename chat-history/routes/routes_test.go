@@ -248,6 +248,23 @@ func TestMergeMessageHistory(t *testing.T) {
 	}
 }
 
+func TestMergeMessageHistoryEndsAtParentLoop(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	self := structs.Message{MessageId: a, ParentId: &a}
+	self.ID = 1
+	if merged := mergeConversationHistory([]structs.Message{self}); len(merged) != 1 {
+		t.Fatalf("a message that is its own parent gives %d messages, want 1", len(merged))
+	}
+
+	first := structs.Message{MessageId: a, ParentId: &b}
+	first.ID = 1
+	second := structs.Message{MessageId: b, ParentId: &a}
+	second.ID = 2
+	if merged := mergeConversationHistory([]structs.Message{first, second}); len(merged) != 2 {
+		t.Fatalf("two messages that name each other give %d messages, want 2", len(merged))
+	}
+}
+
 func TestGetConversation_SplitMessageHistory(t *testing.T) {
 	// setup
 	splitConvo := createSplitConvo()
@@ -585,7 +602,7 @@ func TestGetFeedback(t *testing.T) {
 
 		// Record the response
 		rr := httptest.NewRecorder()
-		handler := http.HandlerFunc(GetFeedback(cfg.TgDbConfig.Hostname, cfg.TgDbConfig.GsPort, cfg.ChatDbConfig.ConversationAccessRoles))
+		handler := http.HandlerFunc(GetFeedback(cfg.ChatDbConfig.ConversationAccessRoles))
 
 		// Serve the request
 		handler.ServeHTTP(rr, req)

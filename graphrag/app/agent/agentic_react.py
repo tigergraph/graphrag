@@ -51,12 +51,17 @@ _TOOL_LABELS = {
     "graphrag__hybrid_search": "Searching the documents",
     "graphrag__contextual_search": "Searching the documents",
     "graphrag__similarity_search": "Searching the documents",
+    "graphrag__keyword_search": "Searching the documents",
     "graphrag__community_search": "Searching community summaries",
 }
 
 
 def _tool_label(name: str) -> str:
-    return _TOOL_LABELS.get(name, "Gathering information")
+    if name in _TOOL_LABELS:
+        return _TOOL_LABELS[name]
+    if (name or "").startswith("graphrag__gsql__"):
+        return f"Running registered query {name[len('graphrag__gsql__'):]}"
+    return "Gathering information"
 
 def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
     """Run the free tool-calling loop for one question and return a response."""
@@ -75,6 +80,9 @@ def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
     # Customizable system prompt (fixed rules + user "Additional Instructions");
     # the default lives in base_llm.
     system_prompt = llm.agentic_agent_prompt
+    from tools.gsql_query_tools import REACT_RULES, has_registered_tools
+    if has_registered_tools(ctx):
+        system_prompt += REACT_RULES
     # The terminal turn returns a structured {generated_answer, citation}
     # object, so the trace records the selected citations and the chat gets a
     # clean answer. Inject the output contract + format instructions here; the

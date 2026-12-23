@@ -44,6 +44,7 @@ from common.py_schemas.schemas import (  # SupportAIInitConfig,; SupportAIMethod
     SupportAIMethod,
     SupportAIQuestion,
 )
+from common.utils import graph_docs
 from common.utils.text_extractors import ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,39 @@ def initialize(
     }
 
 
+def _require_document_admin(request: Request, graphname: str) -> None:
+    """Only an admin of the graph (or a superuser or globaldesigner) can
+    ingest its documents."""
+    from routers.ui import _parse_auth_header
+    from routers.ui import _require_document_admin as require_admin
+
+    require_admin(_parse_auth_header(request.headers.get("authorization")), graphname)
+
+
+def _is_superuser(request: Request) -> bool:
+    from routers.ui import _get_user_role_details, _is_superadmin, _parse_auth_header
+
+    creds = _parse_auth_header(request.headers.get("authorization"))
+    try:
+        global_roles = _get_user_role_details(creds.username, creds.password)[0]
+    except Exception:
+        return False
+    return _is_superadmin(global_roles)
+
+
+def _check_server_folder(source, path) -> None:
+    """A superuser's ``server`` ingest reads any folder below
+    ``configs/graph_docs/``, and no other. A graph admin's reads only the
+    graph's own stored files."""
+    if source != "server":
+        return
+    if path and not graph_docs.in_docs_root(path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Server folders must be under {graph_docs.DOCS_ROOT}/.",
+        )
+
+
 @router.post("/{graphname}/graphrag/create_ingest")
 @router.post("/{graphname}/supportai/create_ingest")
 def create_ingest(
@@ -91,6 +125,13 @@ def create_ingest(
     conn: Request,
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
+    _require_document_admin(conn, graphname)
+    if _is_superuser(conn):
+        _check_server_folder((cfg.data_source or "").lower(),
+                             (cfg.data_source_config or {}).get("data_path"))
+    else:
+        from routers.ui import _check_ui_server_source
+        _check_ui_server_source(graphname, cfg)
     conn = conn.state.conn
     try:
         return supportai.create_ingest(graphname, cfg, conn)
@@ -112,6 +153,14 @@ def ingest(
     conn: Request,
     credentials: Annotated[HTTPBase, Depends(security)],
 ):
+    _require_document_admin(conn, graphname)
+    if _is_superuser(conn):
+        ds = loader_info.data_source_id
+        if isinstance(ds, dict):
+            _check_server_folder(ds.get("data_source"), ds.get("data_path") or "")
+    else:
+        from routers.ui import _check_ui_server_load
+        _check_ui_server_load(graphname, loader_info)
     conn = conn.state.conn
     try:
         return supportai.ingest(graphname, loader_info, conn)
@@ -341,7 +390,11 @@ def graphrag_update(
     credentials: Annotated[HTTPBase, Depends(security)],
     bg_tasks: BackgroundTasks,
     response: Response,
+    remove_replaced: bool = False,
 ):
+    """Start a rebuild. With ``remove_replaced``, the rebuild also removes
+    the chunks and images of replaced document versions, and the entities
+    only they mention."""
     if method != SupportAIMethod.SUPPORTAI and method != SupportAIMethod.GRAPHRAG:
         response.status_code = status.HTTP_404_NOT_FOUND
         return f"{method} is not a valid method. {SupportAIMethod.SUPPORTAI} or {SupportAIMethod.GRAPHRAG}"
@@ -351,6 +404,7 @@ def graphrag_update(
     ecc = (
         graphrag_config.get("ecc", "http://graphrag-ecc:8001")
         + f"/{graphname}/{method}/consistency_update"
+        + ("?remove_replaced=true" if remove_replaced else "")
     )
     LogWriter.info(f"Sending ECC request to: {ecc}")
     bg_tasks.add_task(

@@ -1,4 +1,4 @@
-FROM node:23.7-slim
+FROM node:24.24.0-trixie-slim
 WORKDIR /app
 
 ENV PNPM_HOME="/pnpm"

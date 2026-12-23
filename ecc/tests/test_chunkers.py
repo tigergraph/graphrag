@@ -122,7 +122,7 @@ This framework provides a robust foundation for building enterprise-grade RAG ap
         # Create markdown chunker directly
         chunker = markdown_chunker.MarkdownChunker(
             chunk_size=300,
-            chunk_overlap=30
+            overlap_size=30
         )
         
         chunks = chunker.chunk(self.sample_text)
@@ -167,8 +167,8 @@ This framework provides a robust foundation for building enterprise-grade RAG ap
         self.assertIsInstance(chunks, list)
         self.assertTrue(len(chunks) > 1)
 
-    @patch('app.ecc_util.graphrag_config')
-    @patch('app.ecc_util.embedding_service')
+    @patch('app.ecc_util.get_graphrag_config')
+    @patch('app.ecc_util.get_embedding_service')
     def test_semantic_chunker(self, mock_embedding_service, mock_graphrag_config):
         """Test semantic chunking through the utility function"""
         print("\n" + "="*60)
@@ -176,16 +176,13 @@ This framework provides a robust foundation for building enterprise-grade RAG ap
         print("="*60)
         
         # Mock the configuration
-        mock_graphrag_config.get.side_effect = lambda key, default=None: {
+        mock_graphrag_config.return_value = {
             "chunker": "semantic",
             "chunker_config": {
                 "method": "percentile",
                 "threshold": 0.95
             }
-        }.get(key, default)
-        
-        # Mock the embedding service
-        mock_embedding_service.embeddings = Mock()
+        }
         
         # Mock the semantic chunker to avoid actual API calls
         with patch('app.ecc_util.semantic_chunker.SemanticChunker') as mock_semantic_class:
@@ -225,40 +222,24 @@ This framework provides a robust foundation for building enterprise-grade RAG ap
         for chunker_type in chunker_types:
             print(f"\n--- Testing {chunker_type.upper()} chunker ---")
             
-            try:
-                # Mock the configuration for each chunker type
-                with patch('app.ecc_util.graphrag_config') as mock_config:
-                    mock_config.get.side_effect = lambda key, default=None: {
-                        "chunker": chunker_type,
-                        "chunker_config": {
-                            "chunk_size": 200,
-                            "overlap_size": 20,
-                            "pattern": "\\r?\\n"
-                        }
-                    }.get(key, default)
-                    
-                    # Mock embedding service for semantic chunker
-                    with patch('app.ecc_util.embedding_service') as mock_emb_service:
-                        mock_emb_service.embeddings = Mock()
-                        
-                        # Get chunker
-                        chunker = get_chunker(chunker_type)
-                        
-                        # Test chunking
-                        chunks = chunker.chunk(self.sample_text)
-                        
-                        print(f"Chunker type: {chunker_type}")
-                        print(f"Total chunks: {len(chunks)}")
-                        print(f"First chunk preview: {chunks[0][:50]}...")
-                        
-                        # Assertions
-                        self.assertIsInstance(chunker, object)
-                        self.assertIsInstance(chunks, list)
-                        self.assertTrue(len(chunks) > 0)
-                        
-            except Exception as e:
-                print(f"Error testing {chunker_type} chunker: {e}")
-                continue
+            config = {
+                "chunker": chunker_type,
+                "chunker_config": {
+                    "chunk_size": 200,
+                    "overlap_size": 20,
+                    "pattern": "\\r?\\n"
+                }
+            }
+            with patch('app.ecc_util.get_graphrag_config', return_value=config):
+                chunker = get_chunker(chunker_type)
+                chunks = chunker.chunk(self.sample_text)
+
+                print(f"Chunker type: {chunker_type}")
+                print(f"Total chunks: {len(chunks)}")
+                print(f"First chunk preview: {chunks[0][:50]}...")
+
+                self.assertIsInstance(chunks, list)
+                self.assertTrue(len(chunks) > 0)
 
     def test_chunker_edge_cases(self):
         """Test chunkers with edge cases"""
@@ -300,7 +281,7 @@ This framework provides a robust foundation for building enterprise-grade RAG ap
         
         chunker_configs = [
             ("character", {"chunk_size": 200, "overlap_size": 20}),
-            ("markdown", {"chunk_size": 200, "chunk_overlap": 20}),
+            ("markdown", {"chunk_size": 200, "overlap_size": 20}),
             ("recursive", {"chunk_size": 200, "overlap_size": 20})
         ]
         
