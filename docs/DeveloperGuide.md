@@ -76,23 +76,24 @@ elif llm_config["completion_service"]["llm_service"].lower() == "my_service":
 6. (Optional): Think that your service could be useful for others? Consider contributing it! To contribute your service, submit a pull request to the TigerGraph GraphRAG repository and checkout our [contributing guidelines](./Contributing.md).
 
 ## Adding a New Test Suite
-To add a new InquiryAI test suite to TigerGraph GraphRAG, follow these steps:
+A test suite is a set of questions with expected answers, scored against a graph built from the suite's documents. To add one:
 
-1. Download the InquiryAI test template from [here](https://docs.google.com/spreadsheets/d/1wyEgRhWjmgv0xkLQPOIWd00s0FQPgQy_prI5fnSrC5I/edit?usp=sharing) in `.tsv` format.
+1. Create a directory `graphrag/tests/test_questions/<suite_name>`.
 
-2. Create a new directory in the `tests/test_questions` directory. The directory should be named `suite_name` where `suite_name` is the name of your test suite.
+2. Put the documents to ingest in `data/`.
 
-3. Add the `.tsv` file to the new directory, populated with your example questions and expected answers.
+3. Add `questions.csv` with one column, `question`, and `answers.csv` with one column, `ground_truth`, in the same order. Without `answers.csv`, only hallucination is checked.
 
-4. (Optional): Add the necessary GSQL and setup script to the `tests/test_questions/suite_name` directory to support your test suite. The setup scripts are not run with the test suite, but help to set up the graph for the test suite. The tests assume that the graph is already set up.
-
-5. Add necessary query descriptors to the `tests/test_questions/suite_name` directory. Within a directory named after the query, add a `.json` file with the query descriptor. Optionally add a `.gsql` file with the query itself.
-
-6. Add the test suite to the `tests/test_questions/parse_test_config.py` file by adding an available schema to the `schema` argument list.
-
-7. Test your test suite. Run the test suite and ensure that it works as expected. Run the tests with the following command (and add desired options described [here](../README.md#test-script-options)):
+4. Build a graph from the suite's documents. From the repository root:
 ```bash
-./run_tests.sh
+./graphrag/tests/regression/run_setup.sh --dataset <suite_name> --graphname <graph>
 ```
 
-8. (Optional): Think that your test suite could be useful for others? Consider contributing it! To contribute your test suite, submit a pull request to the TigerGraph GraphRAG repository and checkout our [contributing guidelines](./Contributing.md).
+5. Score the answers. The summary shows the average answer correctness and the hallucination rate, and the results are saved as CSV in `graphrag/tests/regression/results/`:
+```bash
+./graphrag/tests/regression/run_eval.sh --dataset <suite_name> --graphname <graph>
+./graphrag/tests/regression/run_eval.sh --dataset <suite_name> --graphname <graph> --agent classic --search-type hybridsearch
+```
+To measure retrieval recall, add `ground_truth_chunks.csv` and use `run_recall.sh` (see `Multihop30`).
+
+6. (Optional): Think that your test suite could be useful for others? Consider contributing it! To contribute your test suite, submit a pull request to the TigerGraph GraphRAG repository and checkout our [contributing guidelines](./Contributing.md).

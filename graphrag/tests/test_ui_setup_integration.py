@@ -24,7 +24,7 @@ import requests
 # against a non-default host/port (e.g. GRAPHRAG_URL=http://localhost:8000).
 GRAPHRAG_URL = os.getenv("GRAPHRAG_URL", "http://localhost:80")
 
-# Credentials loaded from DB_CONFIG (same pattern as test_supportai.py).
+# Credentials loaded from DB_CONFIG.
 _db_config_path = os.getenv("DB_CONFIG", "./configs/db_config.json")
 try:
     with open(_db_config_path) as _f:
@@ -66,6 +66,11 @@ class TestUISetupIntegration(unittest.TestCase):
     # Test 1 – Superuser saves full LLM config and the values persist
     # =========================================================================
 
+    @pytest.mark.skipif(
+        os.getenv("GRAPHRAG_TEST_REPLACE_LLM_CONFIG") != "1",
+        reason="Replaces the server's global LLM configuration and does not restore it. "
+               "Set GRAPHRAG_TEST_REPLACE_LLM_CONFIG=1 to run it on a test server.",
+    )
     def test_superuser_can_save_and_retrieve_llm_config(self):
         """POST a new completion model name, then GET /ui/config and verify it persisted."""
         openai_key = os.getenv("OPENAI_API_KEY", "sk-test")

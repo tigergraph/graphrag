@@ -61,12 +61,6 @@
   - [A working tuning loop](#7-a-working-tuning-loop)
 - [Customization and Extensibility](#customization-and-extensibility)
   - [Test Your Code Changes](#test-your-code-changes)
-    - [Testing with Pytest](#testing-with-pytest)
-    - [Test Code Change in Docker Container](#test-code-change-in-docker-container)
-  - [Test Script Options](#test-script-options)
-    - [Configure LLM Service](#configure-llm-service)
-    - [Configure Testing Graphs](#configure-testing-graphs)
-    - [Configure Weights and Biases](#configure-weights-and-biases)
 
 ---
 
@@ -798,11 +792,7 @@ Copy the below code into `configs/server_config.json`. You shouldn’t need to c
 | `load_batch_size` | int | `500` | Batch size for document loading. |
 | `upsert_delay` | int | `0` | Delay in seconds between loading batches. |
 | `default_concurrency` | int | `10` | Base concurrency level for parallel processing. Configurable per graph. |
-| `process_interval_seconds` | int | `300` | Interval (seconds) for background consistency processing. |
-| `cleanup_interval_seconds` | int | `300` | Interval (seconds) for background cleanup. |
-| `checker_batch_size` | int | `100` | Batch size for background consistency checking. |
-| `enable_consistency_checker` | bool | `false` | Enable the background consistency checker. |
-| `graph_names` | list | `[]` | Graphs to monitor when consistency checker is enabled. |
+| `enable_consistency_checker`, `graph_names`, `process_interval_seconds`, `cleanup_interval_seconds`, `checker_batch_size` | — | — | Deprecated; they have no effect and will be removed in 3.0. Rebuild the knowledge graph to process new documents. |
 
 ### Chat History Configuration
 Copy the below code into `configs/server_config.json`. You shouldn’t need to change anything unless you change the port of the chat history service in the Docker Compose file.
@@ -1425,7 +1415,7 @@ docker compose up -d --build
 > cp docs/tutorials/configs/server_config.json configs/server_config.json
 > ```
 
-For adding a new test suite and the broader developer workflow — extending the service with different LLM providers, embedding services, or tools — see the [Developer Guide](./docs/DeveloperGuide.md).
+To score answers on a graph with a question set, use the evaluation scripts in `graphrag/tests/regression/`; see [Adding a New Test Suite](./docs/DeveloperGuide.md#adding-a-new-test-suite). For adding a new test suite and the broader developer workflow — extending the service with different LLM providers, embedding services, or tools — see the [Developer Guide](./docs/DeveloperGuide.md).
 
 
 ## License

@@ -28,7 +28,6 @@ import asyncio
 import requests
 import graphrag
 import supportai
-from eventual_consistency_checker import EventualConsistencyChecker
 from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response, status, HTTPException
 from fastapi.security.http import HTTPBasicCredentials, HTTPAuthorizationCredentials
 from base64 import b64decode
@@ -37,114 +36,42 @@ from common.utils import run_usage
 from common.config import (
     db_config,
     graphrag_config,
-    get_embedding_service,
-    get_llm_service,
     get_completion_config,
-    get_graphrag_config,
     reload_db_config,
     validate_graphname,
 )
 from common.db.connections import elevate_db_connection_to_token, get_db_connection_id_token
-from common.embeddings.base_embedding_store import EmbeddingStore
-from common.embeddings.tigergraph_embedding_store import TigerGraphEmbeddingStore
 from common.logs.logwriter import LogWriter
-from common.metrics.tg_proxy import TigerGraphConnectionProxy
 from common.py_schemas.schemas import SupportAIMethod
 
 logger = logging.getLogger(__name__)
-consistency_checkers = {}
 running_tasks = {}  # Track running graphrag rebuild tasks
+
+
+# Deprecated settings of the background consistency checker; removed in 3.0.
+_CHECKER_SETTINGS = (
+    "enable_consistency_checker",
+    "graph_names",
+    "process_interval_seconds",
+    "cleanup_interval_seconds",
+    "checker_batch_size",
+)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if not graphrag_config.get("enable_consistency_checker", False):
-        LogWriter.info("Eventual Consistency Checker not run on startup")
-
-    else:
-        startup_checkers = graphrag_config.get("graph_names", [])
-        for graphname in startup_checkers:
-            conn = elevate_db_connection_to_token(
-                db_config.get("hostname"),
-                db_config.get("username"),
-                db_config.get("password"),
-                graphname,
-                async_conn=True
-            )
-            start_ecc_in_thread(graphname, conn)
+    used = [k for k in _CHECKER_SETTINGS if k in graphrag_config]
+    if used:
+        LogWriter.warning(
+            f"Deprecated settings {', '.join(used)}: the background consistency "
+            "checker no longer exists, and these settings will be removed in 3.0. "
+            "Rebuild the knowledge graph to process new documents."
+        )
     yield
     LogWriter.info("ECC Shutdown")
 
 
 app = FastAPI(lifespan=lifespan)
-
-
-def start_ecc_in_thread(graphname: str, conn: TigerGraphConnectionProxy):
-    thread = Thread(
-        target=initialize_eventual_consistency_checker,
-        args=(graphname, conn),
-        daemon=True,
-    )
-    thread.start()
-    LogWriter.info(f"Eventual consistency checker started for graph {graphname}")
-
-
-def initialize_eventual_consistency_checker(
-    graphname: str, conn: TigerGraphConnectionProxy
-):
-    if graphname in consistency_checkers:
-        return consistency_checkers[graphname]
-
-    try:
-        maj, minor, patch = conn.getVer().split(".")
-        if maj >= "4" and minor >= "2":
-            # TigerGraph native vector support
-            embedding_store = TigerGraphEmbeddingStore(
-                conn,
-                get_embedding_service(),
-                support_ai_instance=False,
-            )
-        else:
-            raise ValueError(
-                f"TigerGraph version {maj}.{minor}.{patch} is not supported. "
-                "Requires >= 4.2."
-            )
-        graph_cfg = get_graphrag_config(graphname)
-        index_names = graph_cfg.get(
-            "indexes",
-            ["DocumentChunk", "Community"],
-        )
-
-        if graph_cfg.get("extractor") == "llm":
-            from common.extractors import LLMEntityRelationshipExtractor
-
-            extractor = LLMEntityRelationshipExtractor(
-                get_llm_service(get_completion_config(graphname))
-            )
-        else:
-            raise ValueError("Invalid extractor type")
-
-        checker = EventualConsistencyChecker(
-            graph_cfg.get("process_interval_seconds", 300),
-            graph_cfg.get("cleanup_interval_seconds", 300),
-            graphname,
-            get_embedding_service(),
-            embedding_store,
-            index_names,
-            conn,
-            extractor,
-            graph_cfg.get("checker_batch_size", graph_cfg.get("batch_size", 100)),
-        )
-        consistency_checkers[graphname] = checker
-
-        # start the main ECC process that searches for new vertices that need to be processed
-        checker.initialize()
-
-        return checker
-    except Exception as e:
-        LogWriter.error(
-            f"Failed to start eventual consistency checker for graph {graphname}: {e}"
-        )
 
 
 def start_func_in_thread(f: Callable, *args, **kwargs):
