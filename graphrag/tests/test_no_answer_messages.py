@@ -34,6 +34,15 @@ class TestNoAnswerMessages(unittest.TestCase):
         self.assertIn("When the tool results do not answer the question",
                       LLM_Model._AGENTIC_AGENT_SYSTEM)
 
+    def test_a_comparison_of_stated_facts_is_answered(self):
+        # An assessment that no passage states is still supported when the
+        # passages state the facts it rests on.
+        prompt = LLM_Model._CHATBOT_RESPONSE_SYSTEM
+        self.assertIn("compare, relate, calculate, rank or assess facts is directly "
+                      "supported when the contexts state those facts", prompt)
+        self.assertIn("state the conclusion", prompt)
+        self.assertIn("Say which of the asked facts", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
