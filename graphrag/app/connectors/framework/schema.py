@@ -22,6 +22,7 @@ from connectors.schema_reuse import can_reuse_vertex
 from connectors.schema_status import attribute_types, evaluate_proposal
 
 from .definition import ConnectorDefinition
+from .references import REFERENCE_ATTRIBUTES, REFERENCES, reference_pairs
 
 HAS_CHUNK = "HAS_CHUNK"
 HAS_COMMENT = "HAS_COMMENT"
@@ -65,7 +66,14 @@ def install_queries(conn, graphname: str, names: list[str]) -> list[str]:
     return list(names)
 
 
-def proposal(definition: ConnectorDefinition, existing_vertices: set[str] | None = None) -> SchemaProposal:
+def proposal(
+    definition: ConnectorDefinition,
+    existing_vertices: set[str] | None = None,
+    others: list[ConnectorDefinition] | None = None,
+) -> SchemaProposal:
+    """The connector's schema. ``others`` are the other definitions known on
+    the graph (default: the built-in ones): their records on the graph and
+    this connector's are joined by REFERENCES in both directions."""
     folded = {name.casefold() for name in (existing_vertices or set())}
     result = SchemaProposal(domain_label=definition.label)
     for record in definition.records:
@@ -89,7 +97,24 @@ def proposal(definition: ConnectorDefinition, existing_vertices: set[str] | None
     for edge in definition.edges:
         if edge.requires_type and edge.requires_type.casefold() not in folded:
             continue
-        result.add_edge_pair(edge.name, edge.source, edge.target, edge.description)
+        attributes = [(attribute.name, attribute.type) for attribute in edge.attributes]
+        if attributes:
+            result.add_edge_pair(edge.name, edge.source, edge.target, edge.description, attributes)
+        else:
+            result.add_edge_pair(edge.name, edge.source, edge.target, edge.description)
+    if others is None:
+        from .definition import builtin_types, load_builtin
+
+        others = [load_builtin(name) for name in builtin_types()]
+    for source, target in reference_pairs(definition, others, existing_vertices or set()):
+        result.add_edge_pair(
+            REFERENCES,
+            source,
+            target,
+            "This record names that one (a URL or key in its text, or a link the source keeps). "
+            "origin: text or inventory; via: url, key or field.",
+            list(REFERENCE_ATTRIBUTES),
+        )
     return result
 
 
@@ -102,10 +127,54 @@ def contains_pairs(definition: ConnectorDefinition) -> tuple[tuple[str, str, str
     )
 
 
-def status(conn, definition: ConnectorDefinition) -> dict[str, Any]:
-    """installed, incomplete, not_installed, conflict or not_initialized."""
+def preview(schema: SchemaProposal, existing) -> dict[str, list[dict[str, Any]]]:
+    """What installing adds on top of the graph's schema: each vertex and
+    edge type, and whether it is new, already on the graph, or on the graph
+    without some of its attributes or vertex pairs."""
+    vertex_types = {name.casefold(): name for name in existing.vertex_types}
+    vertices = []
+    for vertex in schema.vertices:
+        stored = vertex_types.get(vertex.name.casefold())
+        attributes = [attribute.to_dict() for attribute in vertex.attributes]
+        missing: list[str] = []
+        if stored is None:
+            state = "new"
+        else:
+            known = existing.vertex_attributes.get(stored)
+            missing = [a["name"] for a in attributes if known is not None and a["name"] not in known]
+            state = "extended" if missing else "exists"
+        vertices.append(
+            {"name": vertex.name, "description": vertex.description, "attributes": attributes, "state": state, "adds": missing}
+        )
+    edges = []
+    for edge in schema.edges:
+        stored_pairs = {tuple(pair) for pair in existing.edge_pairs.get(edge.name, set())}
+        pairs = [{"from": source, "to": target} for source, target in edge.pairs]
+        new_pairs = [pair for pair in pairs if (pair["from"], pair["to"]) not in stored_pairs]
+        if edge.name not in existing.edge_pairs:
+            state = "new"
+        else:
+            state = "extended" if new_pairs else "exists"
+        edges.append(
+            {
+                "name": edge.name,
+                "description": edge.description,
+                "pairs": pairs,
+                "attributes": [attribute.to_dict() for attribute in edge.attributes],
+                "state": state,
+                "adds": [f"{pair['from']} -> {pair['to']}" for pair in new_pairs] if state == "extended" else [],
+            }
+        )
+    return {"vertices": vertices, "edges": edges}
+
+
+def status(conn, definition: ConnectorDefinition, others: list[ConnectorDefinition] | None = None) -> dict[str, Any]:
+    """installed, incomplete, not_installed, conflict or not_initialized,
+    with a preview of what installing adds to the graph's schema."""
     existing = read_existing_schema(conn)
-    result = evaluate_proposal(conn, proposal(definition, existing.vertex_types), contains_pairs(definition))
+    schema = proposal(definition, existing.vertex_types, others)
+    result = evaluate_proposal(conn, schema, contains_pairs(definition))
+    result["preview"] = preview(schema, existing)
     wanted = queries(definition)
     if wanted and result["status"] == "installed":
         installed = installed_queries(conn)
@@ -138,9 +207,9 @@ def drop_reused_vertices(schema: SchemaProposal, conn) -> list[str]:
     return reused
 
 
-def install(conn, graphname: str, definition: ConnectorDefinition) -> dict[str, Any]:
+def install(conn, graphname: str, definition: ConnectorDefinition, others: list[ConnectorDefinition] | None = None) -> dict[str, Any]:
     existing = read_existing_schema(conn)
-    schema = proposal(definition, existing.vertex_types)
+    schema = proposal(definition, existing.vertex_types, others)
     reused = drop_reused_vertices(schema, conn)
     result = apply_proposal(conn, graphname, schema, link_vertices=reused)
     wanted = queries(definition)

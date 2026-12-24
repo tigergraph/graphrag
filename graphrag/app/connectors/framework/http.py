@@ -143,6 +143,7 @@ class RestClient:
         return self.request("GET", path, params={k: v for k, v in params.items() if v is not None})
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        path = self._relative(path)
         last_error: Exception | None = None
         for attempt in range(self._max_attempts):
             try:
@@ -166,6 +167,15 @@ class RestClient:
             except ValueError as exc:
                 raise ApiError(response.status_code, f"{self.label} returned a reply that is not JSON") from exc
         raise ApiError(503, f"Unable to reach {self.label}: {last_error}") from last_error
+
+    def _relative(self, path: str) -> str:
+        """A link the source returned that already starts with the base
+        URL's path (``/wiki/api/v2/...`` under ``https://x/wiki``) is taken
+        from the host, not appended to the base path a second time."""
+        base_path = self._client.base_url.path.rstrip("/")
+        if base_path and path.startswith(base_path + "/"):
+            return path[len(base_path):]
+        return path
 
     def close(self) -> None:
         self._client.close()

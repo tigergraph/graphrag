@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { SchemaPreviewGraph } from "@/components/graphs/SchemaPreviewGraph";
 import { pauseIdleTimer, pingIdleTimer, resumeIdleTimer } from "@/hooks/useIdleTimeout";
-import { Database, Loader2, Plus, Save, ShieldCheck, Ticket, Trash2 } from "lucide-react";
+import { CircleDot, Database, FileText, Loader2, Plus, Save, ShieldCheck, Ticket, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,9 +16,13 @@ import type {
   ConnectorFilter,
   ConnectorSource,
   ConnectorType,
-  JiraSchemaStatus,
+  SchemaPreview,
+  SchemaStatus,
+  SharedType,
 } from "@/types/dataSources";
 import RestoreApiTokenCard from "@/pages/setup/RestoreApiTokenCard";
+import { CustomConnectorCard, DefinitionEditor } from "@/pages/setup/CustomConnectorCard";
+import { RecordCheck } from "@/pages/setup/RecordCheck";
 
 /**
  * One card for every connector with a definition. Its fields, filters and
@@ -27,6 +32,8 @@ import RestoreApiTokenCard from "@/pages/setup/RestoreApiTokenCard";
 
 const ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   ticket: Ticket,
+  page: FileText,
+  issue: CircleDot,
 };
 
 interface ActionFeedback {
@@ -88,10 +95,13 @@ const plural = (count: number, one: string, many: string) => (count === 1 ? one 
 
 const tokenMissing = (message: string) => message.toLowerCase().includes("is not available");
 
-const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }> = ({
-  graph,
-  connector,
-}) => {
+const ConnectorSourcesCard: React.FC<{
+  graph: string;
+  connector: ConnectorType;
+  onEditDefinition?: () => void;
+  // Open its dialog at once (a connector that was just created).
+  startOpen?: boolean;
+}> = ({ graph, connector, onEditDefinition, startOpen }) => {
   const type = connector.type;
   const label = connector.label;
   const ui = connector.ui || {};
@@ -116,7 +126,7 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
   const [sources, setSources] = useState<ConnectorSource[]>([]);
   const [editing, setEditing] = useState<ConnectorSource | null>(null);
   const [connectionVerified, setConnectionVerified] = useState(false);
-  const [schema, setSchema] = useState<JiraSchemaStatus | null>(null);
+  const [schema, setSchema] = useState<SchemaStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
@@ -125,10 +135,12 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
   const [countFeedback, setCountFeedback] = useState<ActionFeedback | null>(null);
   const [schemaFeedback, setSchemaFeedback] = useState<ActionFeedback | null>(null);
   const [syncFeedback, setSyncFeedbackRaw] = useState<ActionFeedback | null>(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!startOpen);
   const installWatchRef = useRef(0);
   const installActiveRef = useRef(false);
   const [tokenPromptFor, setTokenPromptFor] = useState<string | null>(null);
+  const [choices, setChoices] = useState<Record<string, { value: string; label: string }[]>>({});
+  const [choicesFeedback, setChoicesFeedback] = useState<Record<string, ActionFeedback>>({});
 
   const authHeaders = () => ({
     Authorization: sessionStorage.getItem("auth") || "",
@@ -243,14 +255,19 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
         const running = loaded.find((source) => source.sync_running);
         if (running) {
           setSyncFeedback({ type: "pending", text: progressText(running) });
-        } else if (!quiet) {
-          const stored = sessionStorage.getItem(syncFeedbackKey);
-          if (stored) {
-            try {
-              setSyncFeedbackRaw(JSON.parse(stored));
-            } catch {
-              setSyncFeedbackRaw(null);
-            }
+        } else {
+          let stored: ActionFeedback | null = null;
+          try {
+            stored = JSON.parse(sessionStorage.getItem(syncFeedbackKey) || "null");
+          } catch {
+            stored = null;
+          }
+          if (stored?.type === "pending") {
+            // A run this page did not start (or watched before a reload) has
+            // ended: its progress line is stale, and the source row shows the result.
+            setSyncFeedback(null);
+          } else if (!quiet) {
+            setSyncFeedbackRaw(stored);
           }
         }
         if (!quiet) await loadSchema();
@@ -263,6 +280,14 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [graph, base, label, loadSchema]
   );
+
+  // Another connector's install changes this preview, so read the schema
+  // again whenever the dialog opens.
+  useEffect(() => {
+    if (open && !installActiveRef.current) {
+      loadSchema().catch((error: any) => setMessage(`Failed to load ${label} schema: ${error.message}`));
+    }
+  }, [open, loadSchema, label]);
 
   useEffect(() => {
     setEditing(null);
@@ -396,12 +421,23 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
       if (data.status === "completed") {
         const count = data.result?.records_written;
         const failed = data.result?.failed_ids?.length || 0;
+        const linked = (data.result?.references_written || 0) + (data.result?.links_written || 0);
+        const waiting = data.result?.references_waiting || 0;
+        const urls = data.result?.urls_kept || 0;
         setSyncFeedback({
           type: failed ? "error" : "success",
           text:
             (typeof count === "number"
               ? `Ingested ${count} ${label} ${plural(count, noun, nouns)}.`
-              : `${label} ingest completed.`) + (failed ? ` ${failed} failed and will be retried by Resume.` : ""),
+              : `${label} ingest completed.`) +
+            (linked ? ` ${linked} ${plural(linked, "link", "links")} to other records written.` : "") +
+            (waiting
+              ? ` ${waiting} ${plural(waiting, "reference waits", "references wait")} for a record not on this graph yet.`
+              : "") +
+            (urls
+              ? ` ${urls} other ${plural(urls, "URL is", "URLs are")} kept in case a connector added later recognizes ${urls === 1 ? "it" : "them"}.`
+              : "") +
+            (failed ? ` ${failed} failed and will be retried by Resume.` : ""),
         });
         await loadSources();
         return;
@@ -473,6 +509,54 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
     }
   };
 
+  const loadChoices = async (filter: ConnectorFilter) => {
+    if (!editing) return;
+    const title = (filter.label || filter.name).toLowerCase();
+    setBusy(`choices:${filter.name}`);
+    setChoicesFeedback((current) => ({ ...current, [filter.name]: { type: "pending", text: `Loading ${title}…` } }));
+    try {
+      const response = await fetch(
+        `${base}/${encodeURIComponent(editing.id)}/choices/${encodeURIComponent(filter.name)}`,
+        { headers: readHeaders() }
+      );
+      const data = await safeJson(response);
+      if (!response.ok) throw new Error(errorDetail(data, `HTTP ${response.status}`));
+      const loaded = Array.isArray(data?.choices) ? data.choices : [];
+      setChoices((current) => ({ ...current, [filter.name]: loaded }));
+      setChoicesFeedback((current) => ({
+        ...current,
+        [filter.name]: loaded.length
+          ? { type: "success", text: `${loaded.length} ${title} visible to this account.` }
+          : { type: "error", text: `This account sees no ${title}.` },
+      }));
+    } catch (error: any) {
+      setChoicesFeedback((current) => ({
+        ...current,
+        [filter.name]: { type: "error", text: `Failed to load ${title}: ${error.message}` },
+      }));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  // Choices belong to one connection: drop them when another source is edited.
+  useEffect(() => {
+    setChoices({});
+    setChoicesFeedback({});
+  }, [editing?.id]);
+
+  // Load the choices a filter can offer (projects, spaces) once the
+  // connection works, so the user picks from a list instead of typing keys.
+  useEffect(() => {
+    if (!connectionVerified || !editing || busy) return;
+    if (!sources.some((source) => source.id === editing.id)) return;
+    const next = connector.filters.find(
+      (filter) => filter.load_choices && !choices[filter.name] && !choicesFeedback[filter.name]
+    );
+    if (next) void loadChoices(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionVerified, editing?.id, busy, sources, choices, choicesFeedback]);
+
   const listValue = (value: any): string[] => (Array.isArray(value) ? value : value?.values || []);
   const splitList = (text: string) => (text ? text.split(",") : []);
 
@@ -506,15 +590,47 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
       );
     }
     if (filter.op === "in") {
+      const selected = listValue(value);
+      const loaded = choices[filter.name] || [];
+      const feedback = choicesFeedback[filter.name];
+      const loadingThis = busy === `choices:${filter.name}`;
       return (
         <div key={filter.name} className="md:col-span-2">
-          <label className={labelClass}>{title}</label>
-          <Input
-            value={listValue(value).join(",")}
-            onChange={(event) => setScope(filter.name, splitList(event.target.value))}
-            className={inputClass}
-            placeholder={`Optional. ${filter.placeholder || "Comma-separated values"}`}
-          />
+          <div className="flex items-center justify-between">
+            <label className={labelClass}>{title}</label>
+            {filter.load_choices && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => void loadChoices(filter)}
+                disabled={!!busy || !sources.some((source) => source.id === editing.id)}
+                title="Save and test the connection first"
+              >
+                {loadingThis ? <Loader2 className="h-4 w-4 animate-spin" /> : loaded.length ? "Reload" : "Load"}
+              </Button>
+            )}
+          </div>
+          {loaded.length > 0 ? (
+            <ChoicePicker
+              title={title}
+              options={loaded}
+              selected={selected}
+              onChange={(next) => setScope(filter.name, next)}
+            />
+          ) : (
+            <Input
+              value={selected.join(",")}
+              onChange={(event) => setScope(filter.name, splitList(event.target.value))}
+              className={inputClass}
+              placeholder={`Optional. ${filter.placeholder || "Comma-separated values"}`}
+            />
+          )}
+          {feedback && (
+            <div className={`mt-1 text-xs ${feedback.type === "error" ? "text-red-600" : "text-gray-600 dark:text-gray-400"}`}>
+              {feedback.text}
+            </div>
+          )}
         </div>
       );
     }
@@ -594,7 +710,10 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
   const count = sources.length;
   const summary = !count
     ? "No connections yet"
-    : `${count} ${plural(count, "connection", "connections")} · Schema ${schema?.status === "installed" ? "installed" : "not installed"}`;
+    : `${count} ${plural(count, "connection", "connections")} · ${
+        // No status until the schema check answers: say so rather than "not installed".
+        !schema ? "Checking schema" : `Schema ${schema.status === "installed" ? "installed" : "not installed"}`
+      }`;
 
   return (
     <>
@@ -614,6 +733,11 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
             <Icon className="h-4 w-4 mr-2" />
             Set up {label}
           </Button>
+          {connector.custom && onEditDefinition && (
+            <Button variant="outline" onClick={onEditDefinition} className="w-full mt-2">
+              Edit connector
+            </Button>
+          )}
         </div>
       </div>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -699,6 +823,13 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </div>
+                  {source.sync.last_tested_at && (
+                    <RecordCheck
+                      url={`${base}/${encodeURIComponent(source.id)}/check`}
+                      nouns={nouns}
+                      disabled={!!busy || !!editing}
+                    />
+                  )}
                 </div>
               ))}
             </div>
@@ -828,6 +959,9 @@ const ConnectorSourcesCard: React.FC<{ graph: string; connector: ConnectorType }
                   </Button>
                 )}
               </div>
+              {schema?.preview && schema.status !== "not_initialized" && (
+                <SchemaPreviewPanel preview={schema.preview} installed={schema.status === "installed"} />
+              )}
               {(schema?.conflicts?.length || 0) > 0 && (
                 <ul className="mt-3 text-sm text-red-600 list-disc pl-5">
                   {schema?.conflicts.map((conflict) => <li key={conflict}>{conflict}</li>)}
@@ -928,6 +1062,10 @@ export default ConnectorSourcesCard;
 /** A card for each connector type the server has a definition for. */
 export const ConnectorCards: React.FC<{ graph: string }> = ({ graph }) => {
   const [types, setTypes] = useState<ConnectorType[]>([]);
+  const [shared, setShared] = useState<SharedType[]>([]);
+  const [reload, setReload] = useState(0);
+  const [editing, setEditing] = useState("");
+  const [created, setCreated] = useState("");
   useEffect(() => {
     if (!graph) {
       setTypes([]);
@@ -939,18 +1077,151 @@ export const ConnectorCards: React.FC<{ graph: string }> = ({ graph }) => {
     })
       .then((response) => (response.ok ? safeJson(response) : { types: [] }))
       .then((data) => {
-        if (active) setTypes(Array.isArray(data?.types) ? data.types : []);
+        if (!active) return;
+        setTypes(Array.isArray(data?.types) ? data.types : []);
+        setShared(Array.isArray(data?.shared_types) ? data.shared_types : []);
       })
       .catch(() => active && setTypes([]));
     return () => {
       active = false;
     };
-  }, [graph]);
+  }, [graph, reload]);
+  const refresh = (type?: string) => {
+    setCreated(type || "");
+    setReload((value) => value + 1);
+  };
   return (
     <>
       {types.map((connector) => (
-        <ConnectorSourcesCard key={connector.type} graph={graph} connector={connector} />
+        <ConnectorSourcesCard
+          key={connector.type}
+          graph={graph}
+          connector={connector}
+          startOpen={connector.type === created}
+          onEditDefinition={connector.custom ? () => setEditing(connector.type) : undefined}
+        />
       ))}
+      <CustomConnectorCard graph={graph} shared={shared} onSaved={refresh} />
+      <DefinitionEditor
+        graph={graph}
+        shared={shared}
+        open={!!editing}
+        editing={editing || undefined}
+        onClose={() => setEditing("")}
+        onSaved={refresh}
+      />
     </>
   );
 };
+
+/** Searchable multi-select over choices loaded from the source. */
+function ChoicePicker({
+  title,
+  options,
+  selected,
+  onChange,
+}: {
+  title: string;
+  options: { value: string; label: string }[];
+  selected: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const labelOf = new Map(options.map((option) => [option.value, option.label]));
+  const term = search.trim().toLowerCase();
+  const shown = term
+    ? options.filter(
+        (option) => option.label.toLowerCase().includes(term) || option.value.toLowerCase().includes(term)
+      )
+    : options;
+  const toggle = (value: string, on: boolean) =>
+    onChange(on ? [...selected, value] : selected.filter((item) => item !== value));
+  return (
+    <div className="rounded-md border border-gray-200 dark:border-[#3D3D3D]">
+      {selected.length > 0 && (
+        <div className="flex flex-wrap gap-2 border-b border-gray-200 dark:border-[#3D3D3D] p-2">
+          {selected.map((value) => (
+            <span
+              key={value}
+              className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2 py-0.5 text-xs text-orange-900 dark:bg-orange-900/40 dark:text-orange-100"
+            >
+              {labelOf.get(value) || value}
+              <button
+                type="button"
+                aria-label={`Remove ${labelOf.get(value) || value}`}
+                onClick={() => toggle(value, false)}
+                className="ml-1 hover:text-red-600"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 p-2">
+        <Input
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder={`Search ${options.length} ${title.toLowerCase()}`}
+          className="h-8 bg-white dark:bg-shadeA border-gray-300 dark:border-[#3D3D3D] text-black dark:text-white"
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={!shown.length}
+          onClick={() => onChange(Array.from(new Set([...selected, ...shown.map((option) => option.value)])))}
+        >
+          Select shown
+        </Button>
+        <Button type="button" variant="ghost" size="sm" disabled={!selected.length} onClick={() => onChange([])}>
+          Clear
+        </Button>
+      </div>
+      <div className="max-h-56 overflow-y-auto px-3 pb-2 grid grid-cols-1 md:grid-cols-2 gap-x-5 gap-y-1">
+        {shown.map((option) => (
+          <label key={option.value} className="flex items-center gap-2 text-sm text-black dark:text-white">
+            <input
+              type="checkbox"
+              checked={selected.includes(option.value)}
+              onChange={(event) => toggle(option.value, event.target.checked)}
+            />
+            {option.label}
+          </label>
+        ))}
+        {!shown.length && <div className="text-sm text-gray-600 dark:text-gray-400">No match for "{search}".</div>}
+      </div>
+      <div className="border-t border-gray-200 dark:border-[#3D3D3D] px-3 py-1 text-xs text-gray-600 dark:text-gray-400">
+        {selected.length ? `${selected.length} selected` : `None selected: every ${title.toLowerCase().replace(/s$/, "")} is ingested`}
+      </div>
+    </div>
+  );
+}
+
+/** What installing the connector's schema adds on top of the graph's schema. */
+function SchemaPreviewPanel({ preview, installed }: { preview: SchemaPreview; installed: boolean }) {
+  const changes = [...preview.vertices, ...preview.edges].filter((item) => item.state !== "exists").length;
+  const [open, setOpen] = useState(!installed && changes > 0);
+  return (
+    <details
+      className="mt-4 rounded-md border border-gray-200 dark:border-[#3D3D3D]"
+      open={open}
+      onToggle={(event) => setOpen((event.target as HTMLDetailsElement).open)}
+    >
+      <summary className="cursor-pointer select-none px-3 py-2 text-sm font-medium text-black dark:text-white">
+        Schema preview{" "}
+        <span className="font-normal text-gray-600 dark:text-gray-400">
+          {changes === 0
+            ? "· nothing to add, every type is already on this graph"
+            : `· ${changes} ${plural(changes, "change", "changes")} on top of the existing schema`}
+        </span>
+      </summary>
+      {/* The canvas mounts only while open: WebGL needs a visible size. */}
+      {open && (
+        <div className="px-3 pb-3">
+          <SchemaPreviewGraph preview={preview} />
+        </div>
+      )}
+    </details>
+  );
+}

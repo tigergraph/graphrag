@@ -72,6 +72,18 @@ class RecordBundle:
     complete: bool = True
     # Set when the record could not be read; the engine marks it failed.
     error: str | None = None
+    # (type, id) of a vertex -> ids another connector may have stored for
+    # the same thing; the engine uses the first one stored instead.
+    aliases: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    # Edges written only when the named end ("source" or "target") is
+    # already stored.
+    stored_only_edges: list[tuple[EdgeRecord, str]] = field(default_factory=list)
+    # Placeholders for the targets of links (written only when the source's
+    # link mode asks for them and the target is not stored).
+    stubs: list[VertexRecord] = field(default_factory=list)
+    # Every text of the record (comments included), searched for references
+    # to other records.
+    mention_texts: list[str] = field(default_factory=list)
 
 
 def content_hash(payload: Any) -> str:

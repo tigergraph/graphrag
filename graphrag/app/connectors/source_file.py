@@ -1,8 +1,9 @@
 """One data_sources.json per graph.
 
-Each connector replaces only its own key. Jira uses ``sources``. Zendesk uses
-``zendesk_sources``. Confluence uses ``confluence_sources``. Source ids cannot
-collide across those keys.
+Each connector replaces only its own key (its definition's ``file_key``).
+Source ids cannot collide across those keys. ``connector_vertex_types``
+records, per key, the vertex types that connector writes, so services
+without the connector definitions (entity extraction) know them.
 """
 
 from __future__ import annotations
@@ -25,8 +26,13 @@ def load_document(path: Path) -> dict:
     return payload
 
 
-def replace_key(path: Path, key: str, value) -> None:
-    """Write one connector key and leave every other key unchanged."""
+VERTEX_TYPES_KEY = "connector_vertex_types"
+
+
+def replace_key(path: Path, key: str, value, vertex_types: list[str] | None = None) -> None:
+    """Write one connector key and leave every other key unchanged. With
+    ``vertex_types``, also record the types that connector writes while it
+    has sources."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with _config_file_lock:
@@ -38,6 +44,13 @@ def replace_key(path: Path, key: str, value) -> None:
                 raise ValueError("data_sources.json must be a JSON object")
             document = loaded
         document[key] = value
+        if vertex_types is not None:
+            recorded = dict(document.get(VERTEX_TYPES_KEY) or {})
+            if value:
+                recorded[key] = sorted(vertex_types)
+            else:
+                recorded.pop(key, None)
+            document[VERTEX_TYPES_KEY] = recorded
         try:
             with tmp.open("w", encoding="utf-8") as stream:
                 json.dump(document, stream, indent=2)

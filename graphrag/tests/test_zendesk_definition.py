@@ -11,6 +11,7 @@ import httpx
 
 from connectors.framework.definition import load_builtin
 from connectors.framework.engine import SyncEngine
+from connectors.framework.references import REFERENCES
 from connectors.framework.rest_adapter import RestAdapter
 from connectors.framework.source import DataSource
 
@@ -196,7 +197,12 @@ class ZendeskDefinitionTests(unittest.TestCase):
                 vertices(old["vertices"]),
                 key,
             )
-            new_edges = sorted([e.source_type, e.source_id, e.edge_type, e.target_type, e.target_id] for e in bundle.edges)
+            # HAS_ATTACHMENT is new: the old code linked attachments by parent_id only.
+            new_edges = sorted(
+                [e.source_type, e.source_id, e.edge_type, e.target_type, e.target_id]
+                for e in bundle.edges
+                if e.edge_type != "HAS_ATTACHMENT"
+            )
             self.assertEqual(new_edges, old["edges"], key)
             texts = {unit.owner_id: unit for unit in bundle.texts}
             ticket = texts[old["vertex_id"]]
@@ -275,18 +281,19 @@ class ZendeskDefinitionTests(unittest.TestCase):
 
     def test_links_from_the_inventory(self):
         links = self.adapter().links()
-        self.assertEqual(links.edge_type, "links_issue")
+        # Zendesk names the Jira issue by its key only; the Jira definition
+        # turns the key into its id.
+        self.assertEqual(links.target_type, "JiraIssue")
         self.assertEqual(links.source_prefix, "zendesk:acme:ticket:")
         self.assertEqual(
-            links.pairs,
-            {"zendesk:acme:ticket:1001": {"jira:abc-12:issue"}, "zendesk:acme:ticket:424242": {"jira:xyz-1:issue"}},
+            links.references,
+            {"zendesk:acme:ticket:1001": [{"key": "ABC-12"}], "zendesk:acme:ticket:424242": [{"key": "XYZ-1"}]},
         )
-        self.assertEqual(links.stubs["jira:abc-12:issue"], {"issue_key": "ABC-12"})
         self.assertEqual(links.skipped, 1)
 
     def test_a_full_sync_through_the_engine(self):
         graph = FakeGraph()
-        graph.edge_type_names = {"links_issue"}
+        graph.edge_type_names = {REFERENCES}
         source = zendesk_source()
         engine = SyncEngine("g", source, self.definition, self.adapter(source), graph, FakeStore(), embeddings=FakeEmbeddings())
         result = engine.run()
@@ -298,11 +305,33 @@ class ZendeskDefinitionTests(unittest.TestCase):
             ["zendesk:acme:comment:1", "zendesk:acme:comment:2"],
         )
         self.assertEqual(graph.chunk_texts("ZendeskComment", "zendesk:acme:comment:2"), ["1001\nNo Mail\nChecking SSO logs"])
-        self.assertEqual(graph.targets("ZendeskTicket", "zendesk:acme:ticket:1001", "links_issue"), [("JiraIssue", "jira:abc-12:issue")])
-        self.assertEqual(graph.vertices["JiraIssue"]["jira:abc-12:issue"], {"issue_key": "ABC-12"})
+        self.assertEqual(
+            graph.edges_from("ZendeskTicket", "zendesk:acme:ticket:1001", REFERENCES),
+            [("JiraIssue", "jira:abc-12:issue", {"origin": "inventory", "via": "field"})],
+        )
+        self.assertEqual(
+            graph.vertices["JiraIssue"]["jira:abc-12:issue"],
+            {"issue_key": "ABC-12", "content_hash": "placeholder"},
+        )
         self.assertNotIn("zendesk:acme:ticket:424242", graph.vertices.get("ZendeskTicket", {}))
         self.assertEqual(result["links_skipped"], 2)
+        self.assertEqual(
+            graph.targets("ZendeskComment", "zendesk:acme:comment:1", "HAS_ATTACHMENT"), [("Attachment", "zendesk:acme:attachment:77")]
+        )
         self.assertEqual(source.sync.last_key, "1002")
+
+    def test_a_ticket_ingested_again_keeps_its_inventory_links(self):
+        graph = FakeGraph()
+        graph.edge_type_names = {REFERENCES}
+        source = zendesk_source()
+        SyncEngine("g", source, self.definition, self.adapter(source), graph, FakeStore(), embeddings=FakeEmbeddings()).run()
+        source.sync.checkpoint = None
+        source.sync.last_key = None
+        SyncEngine("g", source, self.definition, self.adapter(source), graph, FakeStore(), embeddings=FakeEmbeddings()).run()
+        self.assertIn(
+            ("JiraIssue", "jira:abc-12:issue", {"origin": "inventory", "via": "field"}),
+            graph.edges_from("ZendeskTicket", "zendesk:acme:ticket:1001", REFERENCES),
+        )
 
 
 if __name__ == "__main__":

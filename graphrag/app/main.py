@@ -101,6 +101,10 @@ if PRODUCTION:
 else:
     app = FastAPI(title="TigerGraph GraphRAG", lifespan=lifespan)
 
+# Connector guidance knows the custom connectors of the request's graph.
+from connectors.framework.prompts import GraphFromPath
+
+app.add_middleware(GraphFromPath)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -116,7 +120,6 @@ app.include_router(routers.queryai_router, prefix=PATH_PREFIX)
 app.include_router(routers.ui_router, prefix=PATH_PREFIX)
 app.include_router(routers.mcp_servers_router, prefix=PATH_PREFIX)
 app.include_router(routers.deep_agent_router, prefix=PATH_PREFIX)
-app.include_router(routers.data_sources_router, prefix=PATH_PREFIX)
 app.include_router(routers.connectors_router, prefix=PATH_PREFIX)
 app.include_router(routers.encryption_router, prefix=PATH_PREFIX)
 

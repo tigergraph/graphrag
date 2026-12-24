@@ -49,6 +49,14 @@ class SourceStore:
         entries = load_document(path).get(self.file_key) or []
         if self._upgrade is not None:
             entries = [self._upgrade(dict(entry)) for entry in entries]
+        # A field removed from the definition is dropped from sources saved
+        # before, so they still load and save.
+        declared = {field.name for field in self.definition.connection}
+        entries = [
+            {**entry, "connection": {k: v for k, v in (entry.get("connection") or {}).items() if k in declared}}
+            if isinstance(entry, dict) else entry
+            for entry in entries
+        ]
         sources = [DataSource.model_validate(entry) for entry in entries]
         ids = [source.id for source in sources]
         if len(ids) != len(set(ids)):
@@ -65,7 +73,7 @@ class SourceStore:
             if entry.get("definition") is None:
                 entry.pop("definition", None)
             payload.append(entry)
-        replace_key(self.path(graphname), self.file_key, payload)
+        replace_key(self.path(graphname), self.file_key, payload, self.definition.vertex_types())
 
     def list(self, graphname: str, *, redact: bool = True) -> list[dict]:
         return [

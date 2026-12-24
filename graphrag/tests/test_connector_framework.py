@@ -38,6 +38,7 @@ def demo_definition(**overrides) -> ConnectorDefinition:
         "label": "Demo",
         "file_key": "demo_sources",
         "adapter": "demo",
+        "store_secrets": True,
         "connection": [
             {"name": "site", "kind": "text", "locked": True},
             {"name": "email", "kind": "email"},
@@ -428,6 +429,7 @@ class FakeGraph:
     def __init__(self):
         self.vertices: dict[str, dict[str, dict]] = {}
         self.edges: set[tuple[str, str, str, str, str]] = set()
+        self.edge_attributes: dict[tuple[str, str, str, str, str], dict] = {}
         self.fail_upsert_of: set[str] = set()
         self.edge_type_names: set[str] = set()
 
@@ -443,6 +445,23 @@ class FakeGraph:
 
     def delete_edges(self, vertex_type, vertex_id, edge_type):
         self.edges = {e for e in self.edges if not (e[0] == vertex_type and e[1] == vertex_id and e[2] == edge_type)}
+
+    def delete_edge(self, source_type, source_id, edge_type, target_type, target_id):
+        self.edges.discard((source_type, source_id, edge_type, target_type, target_id))
+
+    def edges_from(self, vertex_type, vertex_id, edge_type):
+        return [
+            (e[3], e[4], dict(self.edge_attributes.get(e, {})))
+            for e in self.edges
+            if e[0] == vertex_type and e[1] == vertex_id and e[2] == edge_type
+        ]
+
+    def attribute_values(self, vertex_type, attribute, require=None):
+        return {
+            str(attributes.get(attribute))
+            for attributes in self.vertices.get(vertex_type, {}).values()
+            if attributes.get(attribute) and (not require or attributes.get(require))
+        }
 
     def stored_hashes(self, vertex_type, vertex_ids):
         stored = self.vertices.get(vertex_type, {})
@@ -467,7 +486,10 @@ class FakeGraph:
         for edge in edges:
             for vertex_type, vertex_id in ((edge.source_type, edge.source_id), (edge.target_type, edge.target_id)):
                 self.vertices.setdefault(vertex_type, {}).setdefault(vertex_id, {})
-            self.edges.add((edge.source_type, edge.source_id, edge.edge_type, edge.target_type, edge.target_id))
+            key = (edge.source_type, edge.source_id, edge.edge_type, edge.target_type, edge.target_id)
+            self.edges.add(key)
+            if edge.attributes:
+                self.edge_attributes[key] = dict(edge.attributes)
 
     def delete(self, vertex_type, vertex_ids):
         for vertex_id in vertex_ids:
@@ -509,6 +531,37 @@ class FakeStore:
 
     def update_runtime_state(self, graphname, source):
         self.saves += 1
+
+
+def test_a_connection_field_removed_from_the_definition_is_dropped_on_load(tmp_path):
+    from connectors.framework.store import SourceStore
+
+    definition = load_builtin("zendesk")
+    folder = tmp_path / "G"
+    folder.mkdir()
+    (folder / "data_sources.json").write_text(json.dumps({definition.file_key: [{
+        "id": "z", "type": "zendesk", "display_name": "Z",
+        "connection": {"subdomain": "acme", "email": "a@acme.com", "removed_field": "x"},
+    }]}))
+    store = SourceStore(definition, str(tmp_path))
+    source = store.get("G", "z")
+    assert "removed_field" not in source.connection
+    # The UI sends the loaded connection back: it saves.
+    store.upsert("G", source)
+    assert "removed_field" not in json.loads((folder / "data_sources.json").read_text())[definition.file_key][0]["connection"]
+
+
+class ConfigStore(FakeStore):
+    """A store with a config folder holding the graph's data_sources.json,
+    so references see the other connectors configured on graph ``g``."""
+
+    def __init__(self, root, documents=None):
+        super().__init__()
+        self.config_root = root
+        folder = os.path.join(root, "g")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "data_sources.json"), "w", encoding="utf-8") as stream:
+            json.dump(documents or {}, stream)
 
 
 class FakeAdapter:

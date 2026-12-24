@@ -1,79 +1,4 @@
-export interface JiraSource {
-  id: string;
-  type: "jira_cloud";
-  enabled: boolean;
-  display_name: string;
-  connection: {
-    site_url: string;
-    email: string;
-    api_token: string;
-    cloud_id?: string | null;
-  };
-  scope: {
-    project_keys: string[];
-    created_after?: string | null;
-    updated_after?: string | null;
-    status_categories?: Array<"new" | "indeterminate" | "done">;
-    jql_extra: string;
-    include_comments: boolean;
-    story_points_field?: string | null;
-  };
-  token_available?: boolean;
-  sync: {
-    overlap_seconds: number;
-    checkpoint?: string | null;
-    last_tested_at?: string | null;
-    last_started_at?: string | null;
-    last_completed_at?: string | null;
-    last_error?: string | null;
-    last_issue_count: number;
-  };
-}
-
-export type ZendeskTicketStatus =
-  | "new"
-  | "open"
-  | "pending"
-  | "hold"
-  | "solved"
-  | "closed";
-
-export interface ConfluenceSource {
-  id: string;
-  type: "confluence";
-  enabled: boolean;
-  display_name: string;
-  token_available?: boolean;
-  sync_running?: boolean;
-  connection: {
-    site: string;
-    email: string;
-    api_token?: string;
-  };
-  scope: {
-    space_keys?: string[];
-    content_types?: Array<"page" | "blogpost">;
-    updated_after?: string | null;
-  };
-  sync: {
-    overlap_seconds: number;
-    checkpoint?: string | null;
-    last_content_id?: string | null;
-    failed_content_ids?: string[];
-    pending_comment_content_ids?: string[];
-    last_tested_at?: string | null;
-    last_started_at?: string | null;
-    last_completed_at?: string | null;
-    last_error?: string | null;
-    last_link_error?: string | null;
-    last_page_count: number;
-    progress_checked?: number;
-    progress_written?: number;
-    progress_phase?: string | null;
-  };
-}
-
-export interface JiraSchemaStatus {
+export interface SchemaStatus {
   status:
     | "not_initialized"
     | "not_installed"
@@ -82,10 +7,37 @@ export interface JiraSchemaStatus {
     | "installed";
   missing: Record<string, string[]>;
   conflicts: string[];
+  /** What installing adds on top of the graph's current schema. */
+  preview?: SchemaPreview;
   install?: {
     status: "queued" | "running" | "completed" | "failed";
     error?: string | null;
   } | null;
+}
+
+export type SchemaChange = "new" | "extended" | "exists";
+
+export interface SchemaAttribute {
+  name: string;
+  type?: string;
+}
+
+export interface SchemaPreview {
+  vertices: {
+    name: string;
+    description?: string;
+    attributes: SchemaAttribute[];
+    state: SchemaChange;
+    adds: string[];
+  }[];
+  edges: {
+    name: string;
+    description?: string;
+    pairs: { from: string; to: string }[];
+    attributes: SchemaAttribute[];
+    state: SchemaChange;
+    adds: string[];
+  }[];
 }
 
 /** A connector as its definition describes it (GET /ui/{graph}/connector-types). */
@@ -107,6 +59,8 @@ export interface ConnectorFilter {
   choices: string[];
   resolve: boolean;
   required: boolean;
+  // The values can be loaded from the source (spaces, projects).
+  load_choices?: boolean;
 }
 
 export interface ConnectorType {
@@ -116,6 +70,8 @@ export interface ConnectorType {
   connection: ConnectorField[];
   filters: ConnectorFilter[];
   ui: Record<string, string | undefined>;
+  // Added to this graph from the UI (a custom connector).
+  custom?: boolean;
 }
 
 export interface ConnectorSource {
@@ -143,4 +99,21 @@ export interface ConnectorSource {
     progress_written?: number;
     progress_phase?: string | null;
   };
+}
+
+/** A vertex type every connector can use by name (framework/shared_types.json). */
+export interface SharedType {
+  name: string;
+  description: string;
+  fields: { name: string; label: string }[];
+}
+
+/** What a trial read of a few records would store (framework/check.py). */
+export interface RecordCheckResult {
+  ok: boolean;
+  records_read: number;
+  types: { name: string; count: number; id?: string; attributes?: Record<string, unknown>; text?: string }[];
+  edges: Record<string, number>;
+  problems: string[];
+  notes: string[];
 }

@@ -19,7 +19,11 @@ Inside a placeholder:
 
 A condition (``where``) is a template that is true when it is not empty,
 or two templates joined by `` == ``, `` != `` or `` in `` (a list of
-values separated by commas).
+values separated by commas, or ``@table`` for the keys of a lookup table).
+Conditions joined by `` and `` must all hold.
+
+A filter argument that is a variable (``get:$conn.field``) is replaced by
+the variable's value.
 """
 
 from __future__ import annotations
@@ -110,8 +114,17 @@ def _first(value: Any, _arg: str = "") -> Any:
     return value
 
 
+def _last(value: Any, _arg: str = "") -> Any:
+    if isinstance(value, (list, tuple)):
+        return value[-1] if value else None
+    return value
+
+
 def _map(value: Any, arg: str) -> Any:
-    """``map:false=internal,*=public``: replace a value; ``*`` is the rest."""
+    """``map:false=internal,*=public``: replace a value; ``*`` is the rest.
+    A list has each of its values replaced."""
+    if isinstance(value, (list, tuple)):
+        return [_map(item, arg) for item in value]
     table: dict[str, str] = {}
     for pair in arg.split(","):
         key, _, mapped = pair.partition("=")
@@ -171,6 +184,150 @@ def _default(value: Any, arg: str) -> Any:
     return arg if value in (None, "", []) else value
 
 
+class _Zoned(datetime):
+    """A time the ``tz`` filter moved to a zone; ``format`` keeps it there."""
+
+
+def _tz(value: Any, arg: str = "") -> Any:
+    """``tz:Europe/Berlin`` or ``tz:$tz``: the time in that zone (UTC when
+    the zone is empty or unknown), for a query language that reads times in
+    the account's zone."""
+    when = _time(value)
+    if when is None:
+        return None
+    zone: Any = timezone.utc
+    if arg:
+        try:
+            from zoneinfo import ZoneInfo
+
+            zone = ZoneInfo(arg)
+        except Exception:
+            zone = timezone.utc
+    moved = when.astimezone(zone)
+    return _Zoned(moved.year, moved.month, moved.day, moved.hour, moved.minute, moved.second, moved.microsecond, tzinfo=moved.tzinfo)
+
+
+def _format(value: Any, arg: str) -> Any:
+    """``format:%Y-%m-%d %H:%M``: a time as UTC text in that form (in its
+    zone after ``tz``)."""
+    when = _time(value)
+    if when is None:
+        return None
+    if not isinstance(value, _Zoned):
+        when = when.astimezone(timezone.utc)
+    return when.strftime(arg or "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _millis(value: Any, _arg: str = "") -> Any:
+    """Milliseconds since 1970 as a UTC time."""
+    if value in (None, ""):
+        return None
+    try:
+        return datetime.fromtimestamp(float(value) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return value
+
+
+def _get(value: Any, arg: str = "") -> Any:
+    """``get:$conn.field``: the value at a path chosen by a setting."""
+    return walk(value, arg) if arg and isinstance(value, dict) else None
+
+
+def _prefix(value: Any, arg: str = "") -> Any:
+    """``prefix:,``: the text with ``arg`` in front, or "" when empty."""
+    text = as_text(value)
+    return f"{arg}{text}" if text else ""
+
+
+_ROW_FIELD = re.compile(r"<([^<>]+)>")
+_ROW_PART = re.compile(r"\[([^\[\]]*)\]")
+
+
+def _rows(value: Any, arg: str = "") -> list[str]:
+    """``rows:<name>[ (release <releaseDate>)]``: one text per row of a
+    list (or for one object). ``<path>`` is a field of the row; a part in
+    ``[...]`` is left out when a field in it is empty. Empty rows are
+    dropped."""
+    rows = value if isinstance(value, (list, tuple)) else ([] if value in (None, "") else [value])
+
+    def fill(part: str, row: Any) -> str | None:
+        missing = False
+
+        def field(match: re.Match) -> str:
+            nonlocal missing
+            text = as_text(walk(row, match.group(1).strip()) if isinstance(row, dict) else row).strip()
+            if not text:
+                missing = True
+            return text
+
+        text = _ROW_FIELD.sub(field, part)
+        return None if missing else text
+
+    found: list[str] = []
+    for row in rows:
+        text = _ROW_PART.sub(lambda match: fill(match.group(1), row) or "", arg)
+        text = _ROW_FIELD.sub(lambda match: as_text(walk(row, match.group(1).strip()) if isinstance(row, dict) else row).strip(), text)
+        if text.strip():
+            found.append(text.strip())
+    return found
+
+
+def _pluck(value: Any, arg: str) -> Any:
+    """``pluck:name``: the value at that path of each row of a list."""
+    if not isinstance(value, (list, tuple)):
+        return value
+    return [walk(row, arg) for row in value if walk(row, arg) not in (None, "")]
+
+
+def _quote(value: Any, _arg: str = "") -> Any:
+    """Each value in double quotes, for a query language (CQL, JQL)."""
+    def one(item: Any) -> str:
+        return '"' + as_text(item).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    if isinstance(value, (list, tuple)):
+        return [one(item) for item in value]
+    return None if value in (None, "") else one(value)
+
+
+def _after(value: Any, arg: str) -> Any:
+    """``after:@``: the text after the last ``@`` ("" when there is none)."""
+    text = as_text(value)
+    return text.rpartition(arg)[2] if arg and arg in text else ""
+
+
+def _before(value: Any, arg: str) -> Any:
+    """``before:-``: the text before the last ``-`` ("" when there is none)."""
+    text = as_text(value)
+    return text.rpartition(arg)[0] if arg and arg in text else ""
+
+
+def _find(value: Any, arg: str) -> list[dict[str, str]]:
+    """``find:<regex>``: every match in the text, once each, in order, as
+    its named groups (``{"key": "ABC-1"}``); a list of texts is searched as
+    one. Used to find links (issue keys, ticket URLs) in text."""
+    if isinstance(value, (list, tuple)):
+        value = "\n".join(as_text(item) for item in value)
+    pattern = _compiled(arg)
+    found: list[dict[str, str]] = []
+    seen: set[tuple] = set()
+    for match in pattern.finditer(as_text(value)):
+        groups = {name: text or "" for name, text in match.groupdict().items()} or {"match": match.group(0)}
+        marker = tuple(sorted((name, text.casefold()) for name, text in groups.items()))
+        if marker not in seen:
+            seen.add(marker)
+            found.append(groups)
+    return found
+
+
+_PATTERNS: dict[str, re.Pattern] = {}
+
+
+def _compiled(pattern: str) -> re.Pattern:
+    if pattern not in _PATTERNS:
+        _PATTERNS[pattern] = re.compile(pattern, re.IGNORECASE)
+    return _PATTERNS[pattern]
+
+
 FILTERS: dict[str, Callable[..., Any]] = {
     "lower": lambda value, _arg="": as_text(value).lower() if value is not None else None,
     "upper": lambda value, _arg="": as_text(value).upper() if value is not None else None,
@@ -178,17 +335,69 @@ FILTERS: dict[str, Callable[..., Any]] = {
     "text": lambda value, _arg="": as_text(value),
     "join": lambda value, arg=", ": _join(value, arg or ", "),
     "first": _first,
+    "last": _last,
     "map": _map,
     "pairs": _pairs,
     "epoch": _epoch,
     "date": _date,
     "default": _default,
+    "format": _format,
+    "pluck": _pluck,
+    "quote": _quote,
+    "after": _after,
+    "before": _before,
+    "find": _find,
+    "tz": _tz,
+    "millis": _millis,
+    "get": _get,
+    "prefix": _prefix,
+    "rows": _rows,
 }
+
+
+def _html(value: Any, _arg: str = "") -> Any:
+    from .html_text import html_to_text
+
+    return html_to_text(as_text(value)) if value not in (None, "") else ""
+
+
+FILTERS["html"] = _html
+
+
+def _adf(value: Any, _arg: str = "") -> Any:
+    """Atlassian Document Format (or plain text) as markdown text."""
+    from .adf_text import adf_to_markdown
+
+    if value in (None, ""):
+        return ""
+    return adf_to_markdown(value) if isinstance(value, dict) else as_text(value)
+
+
+FILTERS["adf"] = _adf
+
+
+def _strip_logs(value: Any, arg: str = "") -> Any:
+    """``strip_logs:2048``: text longer than that many characters loses
+    its blocks of log output (stack traces, timestamped lines), which only
+    add noise to search."""
+    from .log_text import strip_log_output
+
+    try:
+        limit = int(arg) if arg else 0
+    except ValueError:
+        limit = 0
+    return strip_log_output(as_text(value), limit) if value not in (None, "") else ""
+
+
+FILTERS["strip_logs"] = _strip_logs
 
 
 def register_filter(name: str, function: Callable[..., Any]) -> None:
     """Add a named transform (HTML to text, for example)."""
     FILTERS[name] = function
+
+
+_VARIABLE_ARG = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_.]*$")
 
 
 def _placeholder(scope: Scope, body: str) -> Any:
@@ -197,6 +406,9 @@ def _placeholder(scope: Scope, body: str) -> Any:
     for step in steps:
         name, _, arg = step.partition(":")
         name = name.strip()
+        if _VARIABLE_ARG.match(arg):
+            # ``get:$conn.field``: the argument is a variable's value.
+            arg = as_text(read(scope, arg))
         function = FILTERS.get(name)
         if function is None:
             raise ValueError(f"unknown filter {name!r}")
@@ -237,11 +449,17 @@ def render_id(template: Any, scope: Scope) -> str:
     ``["person:{email|lower}", "zendesk:{$conn.subdomain}:user:{id}"]``
     gives the email id when the email is known, else the account id.
     """
+    return render_id_option(template, scope)[0]
+
+
+def render_id_option(template: Any, scope: Scope) -> tuple[str, int]:
+    """The id ``render_id`` gives and the index of the option it came from
+    (-1 when none renders)."""
     options = template if isinstance(template, list) else [template]
-    for option in options:
+    for index, option in enumerate(options):
         if all(_placeholder(scope, body) not in (None, "", []) for body in placeholders(option)):
-            return render_text(option, scope)
-    return ""
+            return render_text(option, scope), index
+    return "", -1
 
 
 def render_text(template: Any, scope: Scope) -> str:
@@ -251,10 +469,16 @@ def render_text(template: Any, scope: Scope) -> str:
 def check(condition: str | None, scope: Scope) -> bool:
     if not condition:
         return True
+    if " and " in condition:
+        return all(check(part, scope) for part in condition.split(" and "))
     for operator in (" == ", " != ", " in "):
         if operator in condition:
             left, _, right = condition.partition(operator)
             value = render_text(left, scope)
+            if operator == " in " and right.strip().startswith("@"):
+                # Membership in a lookup table's keys, ignoring case.
+                table = scope.lookups.get(right.strip()[1:]) or {}
+                return value.casefold() in {str(key).casefold() for key in table}
             if operator == " in ":
                 return value in {part.strip() for part in right.split(",")}
             other = render_text(right, scope)
@@ -262,13 +486,20 @@ def check(condition: str | None, scope: Scope) -> bool:
     return render(condition, scope) not in (None, "", [], False)
 
 
-def expand(scope: Scope, each: str) -> list[Scope]:
+def expand(scope: Scope, each: str | list[str]) -> list[Scope]:
     """The items a mapping runs over.
 
     ``""`` is the current item; ``comments`` the list at that path;
     ``audits[].events[]`` every event of every audit, each with
-    ``$outer`` set to its audit.
+    ``$outer`` set to its audit; a list of these, the items of each in
+    turn; a template (``{$texts|find:...}``) the items of the list it gives.
     """
+    if isinstance(each, list):
+        return [item for part in each for item in expand(scope, part)]
+    if each.startswith("{"):
+        value = render(each, scope)
+        items = value if isinstance(value, list) else ([] if value in (None, "") else [value])
+        return [scope.child(item) for item in items]
     if not each:
         return [scope]
     steps = each.split("[].")

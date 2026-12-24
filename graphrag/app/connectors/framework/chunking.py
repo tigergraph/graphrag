@@ -14,4 +14,10 @@ def chunker_for(graphname: str | None) -> Callable[[str], list[str]]:
         chunk_size=settings.get("chunk_size", 0),
         overlap_size=settings.get("overlap_size", -1),
     )
-    return lambda text: [str(piece) for piece in chunker.chunk(text)]
+
+    def chunk(text: str) -> list[str]:
+        return [str(piece) for piece in chunker.chunk(text)]
+
+    # Definitions read it as ``$chunk_size`` (``strip_logs:$chunk_size``).
+    chunk.size = chunker.chunk_size
+    return chunk

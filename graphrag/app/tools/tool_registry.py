@@ -72,7 +72,7 @@ class KeywordSearchArgs(BaseModel):
 
 
 class RecordCommentsArgs(BaseModel):
-    record_type: str = Field(description="Vertex type of the record, e.g. ZendeskTicket.")
+    record_type: str = Field(description="Vertex type of the record, as the schema names it.")
     record_id: str = Field(description="The record's vertex id, as a structural query returned it.")
     max_comments: Optional[int] = Field(default=None, description="Most comments to return (default 200).")
 

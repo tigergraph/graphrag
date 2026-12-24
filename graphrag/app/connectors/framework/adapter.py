@@ -20,22 +20,20 @@ class Page:
 
 @dataclass
 class Links:
-    """Links from this connector's records to another connector's, read from
-    an inventory the source keeps.
+    """References from this connector's records to others, read from an
+    inventory the source keeps (Zendesk's Jira-integration links).
 
-    ``pairs`` maps each source vertex id to its target ids. The engine
-    replaces the stored ``edge_type`` edges of every source vertex whose id
-    starts with ``source_prefix`` (this account) by the inventory's, so a
-    link removed upstream goes too. A target that is not stored yet is
-    written with ``stubs[target_id]`` so the edge has an end.
+    ``references`` maps each source vertex id to the values naming each
+    target (``{"key": "ABC-1"}``), resolved by the target type's
+    recognizer. The engine replaces the ``inventory`` references of every
+    source vertex whose id starts with ``source_prefix`` (this account) by
+    the inventory's, so a link removed upstream goes too.
     """
 
-    edge_type: str
     source_type: str
     target_type: str
     source_prefix: str
-    pairs: dict[str, set[str]] = field(default_factory=dict)
-    stubs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    references: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     skipped: int = 0
 
 

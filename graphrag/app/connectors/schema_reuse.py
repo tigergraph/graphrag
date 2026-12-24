@@ -2,20 +2,6 @@
 
 from __future__ import annotations
 
-_SEPARATE = {
-    frozenset({"jiraissue", "zendeskticket"}),
-    frozenset({"confluencepage", "jiraissue"}),
-    frozenset({"confluencepage", "zendeskticket"}),
-}
-
-
-def must_remain_separate(proposed_name: str, existing_name: str) -> bool:
-    """Reject treating a Zendesk ticket as a Jira issue, even if ids look alike."""
-    return (
-        frozenset({proposed_name.casefold(), existing_name.casefold()}) in _SEPARATE
-    )
-
-
 def _types(attributes: dict[str, str]) -> dict[str, str]:
     return {
         str(name).casefold(): str(attribute_type).upper()
@@ -30,8 +16,6 @@ def can_reuse_vertex(
     existing_attributes: dict[str, str],
 ) -> bool:
     """Reuse a vertex only when the normalized name matches and types agree."""
-    if must_remain_separate(proposed_name, existing_name):
-        return False
     if proposed_name.casefold() != existing_name.casefold():
         return False
     existing = _types(existing_attributes)

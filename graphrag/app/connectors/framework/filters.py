@@ -26,11 +26,15 @@ class FilterError(ValueError):
 
 
 def parse_time(value: Any) -> datetime | None:
-    """A timezone-aware datetime from an ISO string or datetime, else None."""
+    """A timezone-aware datetime from an ISO string, a datetime or epoch
+    seconds, else None."""
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
         parsed = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        # Seconds since 1970, as some APIs send times.
+        return datetime.fromtimestamp(value, tz=timezone.utc)
     else:
         text = str(value).strip()
         if not text:

@@ -1,0 +1,772 @@
+{
+  "type": "confluence",
+  "label": "Confluence",
+  "version": 1,
+  "file_key": "confluence_sources",
+  "adapter": "rest",
+  "store_secrets": false,
+  "connection": [
+    {
+      "name": "site",
+      "label": "Site",
+      "kind": "text",
+      "locked": true,
+      "lowercase": true,
+      "strip_prefix": [
+        "https://",
+        "http://"
+      ],
+      "strip_suffix": [
+        "/wiki/",
+        "/wiki",
+        "/"
+      ],
+      "pattern": "[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?",
+      "hint": "site must be a Confluence host, for example acme.atlassian.net",
+      "placeholder": "acme.atlassian.net"
+    },
+    {
+      "name": "email",
+      "label": "Atlassian email",
+      "kind": "email",
+      "placeholder": "you@acme.com"
+    },
+    {
+      "name": "api_token",
+      "label": "API token",
+      "kind": "secret",
+      "placeholder": "Atlassian API token"
+    }
+  ],
+  "records": [
+    {
+      "name": "ConfluencePage",
+      "role": "root",
+      "description": "A Confluence page or blog post. It is not a Jira issue or a Zendesk ticket.",
+      "id_template": "confluence:{$conn.site}:{type}:{id}",
+      "key_attribute": "page_id",
+      "has_text": true,
+      "ctype": "confluence_page",
+      "attributes": [
+        {
+          "name": "page_id"
+        },
+        {
+          "name": "content_type"
+        },
+        {
+          "name": "title"
+        },
+        {
+          "name": "body"
+        },
+        {
+          "name": "status"
+        },
+        {
+          "name": "space_key"
+        },
+        {
+          "name": "space_name"
+        },
+        {
+          "name": "parent_id"
+        },
+        {
+          "name": "labels"
+        },
+        {
+          "name": "version_number"
+        },
+        {
+          "name": "url"
+        },
+        {
+          "name": "created"
+        },
+        {
+          "name": "updated"
+        }
+      ],
+      "recognized_by": {
+        "id": "confluence:{site|lower}:page:{id}",
+        "patterns": [
+          {
+            "text": "https?://(?P<site>[A-Za-z0-9.-]+)/wiki/spaces/[^/\\s]+/pages/(?P<id>\\d+)",
+            "via": "url",
+            "where": "{site} in @site"
+          },
+          {
+            "text": "https?://(?P<site>[A-Za-z0-9.-]+)/wiki/pages/viewpage\\.action\\?pageId=(?P<id>\\d+)",
+            "via": "url",
+            "where": "{site} in @site"
+          },
+          {
+            "text": "https?://(?P<site>[A-Za-z0-9.-]+)/wiki/spaces/[^/\\s]+/blog/(?:\\d{4}/\\d{2}/\\d{2}/)?(?P<id>\\d+)",
+            "via": "url",
+            "id": "confluence:{site|lower}:blogpost:{id}",
+            "where": "{site} in @site"
+          }
+        ],
+        "known": {
+          "site": {
+            "source": "{connection.site}"
+          }
+        },
+        "stub": {
+          "page_id": "{id}"
+        },
+        "describe": "a page or blog post URL on a known site"
+      },
+      "map": {
+        "each": "",
+        "attributes": {
+          "page_id": "{id}",
+          "content_type": "{type}",
+          "title": [
+            "{page.title}",
+            "{title}"
+          ],
+          "body": "{page.body.storage.value|html}",
+          "status": [
+            "{page.status}",
+            "{status}"
+          ],
+          "space_key": "{space.key}",
+          "space_name": "{space.name}",
+          "parent_id": "{page.parentId}",
+          "labels": "{labels|pluck:name|join}",
+          "version_number": [
+            "{page.version.number}",
+            "{version.number}"
+          ],
+          "url": "https://{$conn.site}/wiki/spaces/{space.key}/{type|map:blogpost=blog,*=pages}/{id}",
+          "created": "{page.createdAt}",
+          "updated": [
+            "{page.version.createdAt}",
+            "{version.when}"
+          ]
+        },
+        "text": [
+          "Title: {page.title}",
+          "Body:\n{page.body.storage.value|html}"
+        ],
+        "hash": {
+          "title": "{page.title}",
+          "body": "{page.body.storage.value|html}",
+          "status": "{page.status}",
+          "labels": "{labels|pluck:name|join}"
+        }
+      }
+    },
+    {
+      "name": "ConfluenceComment",
+      "role": "child",
+      "description": "One comment. page_id is the page. comment_type is footer or inline. The text is in the comment's chunks; read a page's comments with record_comments.",
+      "id_template": "confluence:{$conn.site}:comment:{id}",
+      "parent_edge": "HAS_COMMENT",
+      "has_text": true,
+      "ctype": "confluence_comment",
+      "attributes": [
+        {
+          "name": "comment_id"
+        },
+        {
+          "name": "page_id"
+        },
+        {
+          "name": "comment_type"
+        },
+        {
+          "name": "resolution"
+        },
+        {
+          "name": "created"
+        }
+      ],
+      "map": {
+        "each": [
+          "footer",
+          "inline"
+        ],
+        "where": "{body.storage.value|html|trim}",
+        "attributes": {
+          "comment_id": "{id}",
+          "page_id": "{$root.id}",
+          "comment_type": "{comment_type}",
+          "resolution": "{resolutionStatus}",
+          "created": "{version.createdAt}"
+        },
+        "text": [
+          "{@users[version.authorId].displayName}",
+          "{body.storage.value|html|trim}"
+        ],
+        "hash": {
+          "body": "{body.storage.value|html|trim}"
+        }
+      }
+    },
+    {
+      "name": "Person",
+      "role": "entity",
+      "description": "A person shared by connectors. email is the id when the API returns it.",
+      "id_template": [
+        "person:{email|trim|lower}",
+        "confluence:{$conn.site}:user:{accountId}",
+        "confluence:{$conn.site}:user:{id}"
+      ],
+      "same_as": [
+        "jira:user:{accountId}",
+        "jira:user:{id}"
+      ],
+      "attributes": [
+        {
+          "name": "email"
+        },
+        {
+          "name": "display_name"
+        }
+      ],
+      "map": {
+        "attributes": {
+          "display_name": "{displayName}",
+          "email": "{email|trim|lower}"
+        },
+        "omit_empty": [
+          "email",
+          "display_name"
+        ]
+      }
+    },
+    {
+      "name": "Organization",
+      "role": "entity",
+      "description": "A customer company. domain is the id when another connector stored one.",
+      "id_template": "organization:{email|after:@|trim|lower}",
+      "attributes": [
+        {
+          "name": "name"
+        },
+        {
+          "name": "domain"
+        }
+      ]
+    },
+    {
+      "name": "Attachment",
+      "role": "entity",
+      "description": "A file on a page. parent_id is the page id. The bytes are not stored.",
+      "id_template": "confluence:{$conn.site}:attachment:{id}",
+      "attributes": [
+        {
+          "name": "file_name"
+        },
+        {
+          "name": "content_url"
+        },
+        {
+          "name": "parent_id"
+        }
+      ],
+      "map": {
+        "each": "attachments",
+        "attributes": {
+          "file_name": "{title}",
+          "content_url": "https://{$conn.site}/wiki{downloadLink}",
+          "parent_id": "{$root.id}"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "name": "authored",
+      "source": "ConfluencePage",
+      "target": "Person",
+      "replace": true,
+      "description": "The person who created the page.",
+      "map": [
+        {
+          "source": {
+            "ref": "root"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.authorId]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "authored",
+      "source": "ConfluenceComment",
+      "target": "Person",
+      "description": "The person who wrote the comment.",
+      "map": [
+        {
+          "each": [
+            "footer",
+            "inline"
+          ],
+          "where": "{body.storage.value|html|trim}",
+          "source": {
+            "record": "ConfluenceComment"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[version.authorId]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "edited",
+      "source": "ConfluencePage",
+      "target": "Person",
+      "replace": true,
+      "description": "The person who authored the current version.",
+      "map": [
+        {
+          "source": {
+            "ref": "root"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.version.authorId]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "owned",
+      "source": "ConfluencePage",
+      "target": "Person",
+      "replace": true,
+      "description": "The current owner of the page.",
+      "map": [
+        {
+          "source": {
+            "ref": "root"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.ownerId]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "member",
+      "source": "Organization",
+      "target": "Person",
+      "description": "The customer organization this person belongs to.",
+      "map": [
+        {
+          "stored_only": "source",
+          "source": {
+            "record": "Organization",
+            "from": "{@users[page.authorId]}"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.authorId]}"
+          }
+        },
+        {
+          "stored_only": "source",
+          "source": {
+            "record": "Organization",
+            "from": "{@users[page.version.authorId]}"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.version.authorId]}"
+          }
+        },
+        {
+          "stored_only": "source",
+          "source": {
+            "record": "Organization",
+            "from": "{@users[page.ownerId]}"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[page.ownerId]}"
+          }
+        },
+        {
+          "each": [
+            "footer",
+            "inline"
+          ],
+          "where": "{body.storage.value|html|trim}",
+          "stored_only": "source",
+          "source": {
+            "record": "Organization",
+            "from": "{@users[version.authorId]}"
+          },
+          "target": {
+            "record": "Person",
+            "from": "{@users[version.authorId]}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "HAS_ATTACHMENT",
+      "source": "ConfluencePage",
+      "target": "Attachment",
+      "replace": true,
+      "description": "A file attached to the page or blog post.",
+      "map": [
+        {
+          "each": "attachments",
+          "where": "{id}",
+          "source": {
+            "ref": "root"
+          },
+          "target": {
+            "record": "Attachment"
+          }
+        }
+      ]
+    }
+  ],
+  "checkpoint": {
+    "field": "version.when",
+    "overlap_seconds": 120
+  },
+  "filters": [
+    {
+      "name": "space",
+      "label": "Spaces",
+      "path": "space.key",
+      "op": "in",
+      "value_kind": "string",
+      "pushdown": true,
+      "placeholder": "Comma-separated space keys, for example ENG. Leave empty for every space this account can read."
+    },
+    {
+      "name": "content_type",
+      "label": "Content types",
+      "path": "type",
+      "op": "in",
+      "value_kind": "enum",
+      "choices": [
+        "page",
+        "blogpost"
+      ],
+      "pushdown": true
+    },
+    {
+      "name": "updated",
+      "label": "Updated on or after",
+      "path": "version.when",
+      "op": "range",
+      "value_kind": "date",
+      "pushdown": true
+    }
+  ],
+  "scope_resets_checkpoint": "all",
+  "errors": {
+    "401": "Confluence rejected the credentials. Use the Atlassian account email and an API token.",
+    "403": "Confluence accepted the credentials but denied access.",
+    "404": "Confluence was not found on this site. Use the site host, for example acme.atlassian.net."
+  },
+  "ui": {
+    "icon": "page",
+    "summary": "Install the Confluence schema and ingest pages and blog posts. Use it on its own or on the same graph as Jira and Zendesk.",
+    "dialog": "Connect Confluence Cloud, choose spaces, install its schema, then ingest pages into this graph.",
+    "warning": "Graph users can retrieve every page visible to the Confluence account used by this connector.",
+    "record_noun": "page",
+    "record_noun_plural": "pages",
+    "source_detail": "{site}",
+    "id_placeholder": "confluence-acme",
+    "name_placeholder": "Acme Confluence",
+    "ingest_note": "Import Confluence pages and blog posts with their comments. A page that names a Jira issue key or a Zendesk ticket URL is linked to it when that connector is on this graph. Resume continues a failed ingest from the saved checkpoint."
+  },
+  "api": {
+    "base_url": "https://{$conn.site}/wiki",
+    "auth": {
+      "kind": "basic_email_token",
+      "username": "{$conn.email}",
+      "secret": "{$conn.api_token}"
+    },
+    "test": {
+      "path": "/rest/api/user/current",
+      "show": {
+        "id": "{accountId}",
+        "name": "{displayName}",
+        "email": "{email}"
+      }
+    },
+    "count": {
+      "path": "/rest/api/search",
+      "params": {
+        "cql": "{$query}",
+        "limit": 1
+      },
+      "result": "totalSize",
+      "query": {
+        "base": "type in (page, blogpost)",
+        "join": " AND ",
+        "terms": {
+          "space": "space in ({$values|quote|join:, })",
+          "content_type": "type in ({$values|join:, })",
+          "updated": "lastModified >= \"{$after|format:%Y-%m-%d %H:%M}\""
+        }
+      }
+    },
+    "list": {
+      "path": "/rest/api/content/search",
+      "params": {
+        "cql": "{$query}",
+        "limit": 100,
+        "expand": "version,space"
+      },
+      "query": {
+        "base": "type in (page, blogpost)",
+        "join": " AND ",
+        "terms": {
+          "space": "space in ({$values|quote|join:, })",
+          "content_type": "type in ({$values|join:, })"
+        },
+        "since": "lastModified >= \"{$since|format:%Y-%m-%d %H:%M}\"",
+        "suffix": " ORDER BY lastModified ASC"
+      },
+      "items": "results",
+      "paging": {
+        "next_url": [
+          "_links.next"
+        ]
+      }
+    },
+    "since_filter": "updated",
+    "fetch": {
+      "path": "/rest/api/content/search",
+      "params": {
+        "cql": "id in ({$ids})",
+        "limit": 100,
+        "expand": "version,space"
+      },
+      "items": "results",
+      "paging": {
+        "next_url": [
+          "_links.next"
+        ]
+      },
+      "batch": 100
+    },
+    "touched": {
+      "path": "/rest/api/content/search",
+      "params": {
+        "cql": "{$query}",
+        "limit": 100,
+        "expand": "container"
+      },
+      "query": {
+        "base": "type = comment",
+        "join": " AND ",
+        "terms": {
+          "space": "space in ({$values|quote|join:, })"
+        },
+        "since": "lastModified >= \"{$since|format:%Y-%m-%d %H:%M}\"",
+        "suffix": " ORDER BY lastModified ASC"
+      },
+      "items": "results",
+      "paging": {
+        "next_url": [
+          "_links.next"
+        ]
+      },
+      "key": "{container.id}",
+      "where": "{container.type} in page,blogpost"
+    },
+    "key": "{id}",
+    "children": {
+      "page": {
+        "path": "/api/v2/{type|map:blogpost=blogposts,*=pages}/{$id}",
+        "params": {
+          "body-format": "storage"
+        },
+        "single": true,
+        "workers": 8,
+        "on_error": "fail"
+      },
+      "footer": {
+        "path": "/api/v2/{type|map:blogpost=blogposts,*=pages}/{$id}/footer-comments",
+        "params": {
+          "body-format": "storage",
+          "limit": 100
+        },
+        "items": "results",
+        "paging": {
+          "next_url": [
+            "_links.next"
+          ]
+        },
+        "workers": 8,
+        "set_fields": {
+          "comment_type": "footer"
+        }
+      },
+      "inline": {
+        "path": "/api/v2/{type|map:blogpost=blogposts,*=pages}/{$id}/inline-comments",
+        "params": {
+          "body-format": "storage",
+          "limit": 100
+        },
+        "items": "results",
+        "paging": {
+          "next_url": [
+            "_links.next"
+          ]
+        },
+        "workers": 8,
+        "set_fields": {
+          "comment_type": "inline"
+        }
+      },
+      "labels": {
+        "path": "/api/v2/{type|map:blogpost=blogposts,*=pages}/{$id}/labels",
+        "params": {
+          "limit": 100
+        },
+        "items": "results",
+        "paging": {
+          "next_url": [
+            "_links.next"
+          ]
+        },
+        "workers": 8,
+        "on_error": "fail"
+      },
+      "attachments": {
+        "path": "/api/v2/{type|map:blogpost=blogposts,*=pages}/{$id}/attachments",
+        "params": {
+          "limit": 100
+        },
+        "items": "results",
+        "paging": {
+          "next_url": [
+            "_links.next"
+          ]
+        },
+        "workers": 8,
+        "on_error": "fail"
+      }
+    },
+    "lookups": {
+      "users": {
+        "path": "/rest/api/user",
+        "params": {
+          "accountId": "{$ids}"
+        },
+        "batch": 1,
+        "empty_on": [
+          404
+        ],
+        "key": "accountId",
+        "ids_from": [
+          "page.authorId",
+          "page.ownerId",
+          "page.version.authorId",
+          "footer[].version.authorId",
+          "inline[].version.authorId"
+        ]
+      }
+    },
+    "choices": {
+      "space": {
+        "path": "/api/v2/spaces",
+        "params": {
+          "limit": 250
+        },
+        "items": "results",
+        "paging": {
+          "next_url": [
+            "_links.next"
+          ]
+        },
+        "value": "{key}",
+        "label": "{name} ({key})"
+      }
+    }
+  },
+  "prompts": {
+    "name": "Confluence",
+    "record": "Confluence page",
+    "selected_by": [
+      "/wiki/",
+      "/pages/",
+      "\\bconfluence\\b"
+    ],
+    "also_selected_by": [
+      "page",
+      "wiki"
+    ],
+    "record_words": [
+      "page",
+      "space",
+      "comment",
+      "attachment",
+      "author",
+      "editor",
+      "owner",
+      "label",
+      "url",
+      "link"
+    ],
+    "named_by": "a page, a space, or a written document such as an RCA, a design doc, or a test plan",
+    "called": [
+      "page"
+    ],
+    "number_is": "a page id",
+    "identifier": "the ConfluencePage whose page_id equals \"{number}\", or whose title contains \"{number}\". Return page_id, title, and space_key.",
+    "records": "Confluence pages hold written documents: RCAs, design documents, test plans, runbooks, checklists, and meeting notes. A page is named by its title; match the distinctive words of a title with case-insensitive CONTAINS on ConfluencePage.title. The creator is authored, the last editor is edited, and the records of other sources a page names are on REFERENCES.",
+    "field_notes": {
+      "ConfluencePage": "page_id is the page number, stored as text. title is the page name; match it by its distinctive words. body holds the page content. space_key is the short space code and space_name its full name. parent_id is the page_id of the parent page. version_number counts edits and is stored as text. created and updated are ISO-8601 text such as 2025-03-31T23:10:05.000Z. The creator is on authored, the last editor on edited, and the owner on owned.",
+      "ConfluenceComment": "page_id is the page the comment belongs to; no edge links a comment to its page. comment_type is footer or inline. resolution is open, reopened, resolved, or dangling; an unresolved comment is open or reopened."
+    },
+    "planner": [
+      "A page is identified by its page_id or by words of its title. Match a title by case-insensitive CONTAINS on its distinctive words, never by equality, because users shorten titles.",
+      "Page fields are ConfluencePage attributes: {attributes:ConfluencePage}. The page link is url. The page's content is body; when the answer is something the page says, such as a cause, a step, or a decision, retrieve body in a structural step and add a hybrid search that includes the page title.",
+      "People: the creator is authored, the last editor is edited, and the owner is owned, all from the page to Person. Comments are ConfluenceComment rows whose page_id is the page (body, comment_type, resolution, created); the comment author is authored. Child pages are ConfluencePage rows whose parent_id is the page's page_id. Files are Attachment rows on HAS_ATTACHMENT from the page; parent_id is the page's page_id.",
+      "Each structural step asks for one kind of record, because each step runs one query: the page fields, the people, the comments, the child pages, the attachments, or the records of other sources it names. Plan only the kinds the answer needs.",
+      "Comments, child pages, and attachments are found by the page's page_id. When the page is named by title, plan a first step that returns its page_id and title, and make the comment, child-page, or attachment step depend on it.",
+      "Pages about a topic match the topic words in the title or the body, not the title alone, because most pages do not repeat their topic in the title.",
+      "Counts, lists, and rankings over pages, spaces, authors, or comments are structural only.",
+      "Use word search only when the question names no field."
+    ],
+    "query": [
+      "Return named scalar attributes, never a bare vertex. For Person return display_name and email.",
+      "Edges, with their direction: {edges}.",
+      "Write exactly one query: one connected MATCH pattern, one RETURN, no semicolon. Use the pattern for the kind of record the step asks for:\n  - page fields: MATCH (p:ConfluencePage) WHERE toLower(p.title) CONTAINS \"<words>\" RETURN p.page_id, p.title, p.space_key, p.url, p.created, p.updated, and p.body when the content is needed\n  - creator: MATCH (p:ConfluencePage)-[:authored]->(a:Person) WHERE toLower(p.title) CONTAINS \"<words>\" RETURN a.display_name (edited for the last editor, owned for the owner)\n  - comments of a page_id from an earlier step: MATCH (c:ConfluenceComment)-[:authored]->(a:Person) WHERE c.page_id = \"<page_id>\" RETURN c.body, c.comment_type, c.resolution, c.created, a.display_name\n  - child pages of a page_id from an earlier step: MATCH (c:ConfluencePage) WHERE c.parent_id = \"<page_id>\" RETURN c.title, c.url\n  - attachments of a page_id from an earlier step: MATCH (f:Attachment) WHERE f.parent_id = \"<page_id>\" RETURN f.file_name, f.content_url\n  There is no edge from a comment or child page to its page, so never MATCH the page together with them; first find the page_id.",
+      "Pages about a topic: MATCH (p:ConfluencePage) WHERE toLower(p.title) CONTAINS \"<words>\" OR toLower(p.body) CONTAINS \"<words>\" RETURN p.title, p.space_key, p.url.",
+      "Comment resolution values are open, reopened, resolved, and dangling, for footer and inline comments alike. An unresolved comment is open or reopened.",
+      "created and updated are ISO-8601 strings such as \"2025-03-31T23:10:05.000Z\". For a calendar month compare p.created >= \"2025-03-01\" AND p.created < \"2025-04-01\" (first day of the next month).",
+      "Rankings group by the stored attribute and return titles, not only ids. Pages per author in a date range: MATCH (p:ConfluencePage) WHERE p.created >= \"<from>\" WITH p MATCH (p)-[:authored]->(a:Person) RETURN a.display_name, count(p) AS pages ORDER BY pages DESC. Unresolved comments per page: MATCH (c:ConfluenceComment) WHERE c.resolution IN [\"open\", \"reopened\"] RETURN c.page_id, count(c) AS open_comments ORDER BY open_comments DESC, then the titles of those page_ids in a step that depends on it."
+    ],
+    "answer": [
+      "Name pages by title and url. Never show a page_id.",
+      "Quote the title, body, and comment bodies from the stored attributes. When the answer is what a page says, take it from body, not only the title. Give the page url when the page is the answer.",
+      "A record of another source that the page names is reached by REFERENCES. Use Person.display_name and Organization.name. Do not print internal vertex ids.",
+      "If several pages match, list page id, title, space key, and status and ask which one. If a requested fact is not stored, say that fact is not on the page."
+    ],
+    "references": {
+      "planner": [
+        "Add the page body when the answer is what a page says about the other record."
+      ],
+      "answer": [
+        "Name each page with its title and url."
+      ]
+    },
+    "show": {
+      "ConfluencePage": [
+        "page_id",
+        "title",
+        "url"
+      ]
+    }
+  }
+}

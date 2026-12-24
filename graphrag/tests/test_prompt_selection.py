@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
-from connectors import cross_source_prompts
-from connectors.jira import prompts as jira_prompts
-from connectors.jira.schema import jira_schema_proposal
-from connectors.confluence import prompts as confluence_prompts
-from connectors.confluence.schema import confluence_schema_proposal
-from connectors.zendesk import prompts as zendesk_prompts
+from connectors.framework import prompts as connector_prompts
 from connectors.framework import schema as framework_schema
-from connectors.framework.definition import load_builtin
+from connectors.framework.definition import ConnectorDefinition, builtin_types, load_builtin
 from connectors.prompt_selection import (
     agent_guidance,
     allows_type,
     bare_record_number,
+    cross_source_guidance,
     guidance_for,
     schema_notes,
     selected_connectors,
@@ -33,49 +30,27 @@ def test_jira_key_or_word_selects_jira():
     assert selected_connectors("what is our refund policy") == set()
 
 
+@pytest.mark.parametrize("connector", builtin_types())
 @pytest.mark.parametrize("step", ["planner", "query", "answer"])
-def test_jira_guidance_names_only_the_installed_schema(step):
-    text = jira_prompts.GUIDANCE[step]
-    proposal = jira_schema_proposal()
-    vertices = {v.name for v in proposal.vertices}
-    edges = {e.name for e in proposal.edges}
-    for name in re.findall(r"\b(Jira[A-Z][A-Za-z]*)\b", text):
-        assert name in vertices, f"{name} is not a Jira schema vertex"
-    for name in re.findall(r"\[:([A-Za-z_]+)\]", text):
-        assert name in edges, f"{name} is not a Jira schema edge"
-    assert "JIRA_" not in text
-    assert "JiraUser" not in text and "JiraProject" not in text
-
-
-@pytest.mark.parametrize("step", ["planner", "query", "answer"])
-def test_zendesk_guidance_names_only_the_installed_schema(step):
-    texts = [zendesk_prompts.GUIDANCE[step], zendesk_prompts.JIRA_PAIR[step]]
-    proposal = framework_schema.proposal(load_builtin("zendesk"), {"JiraIssue"})
-    vertices = {v.name for v in proposal.vertices} | {"JiraIssue"}
-    edges = {e.name for e in proposal.edges}
+def test_guidance_names_only_the_installed_schema(connector, step):
+    """Every type and edge a connector's guidance names, with the other
+    built-in connectors on the graph, is in the schema it installs."""
+    sources = connector_prompts.by_type()
+    source = sources[connector]
+    everyone = list(sources.values())
+    texts = [source.guidance(step), source.render(source.spec.records)]
+    texts += [connector_prompts.pair_guidance(source, other, step, everyone) for other in everyone if other is not source]
+    others = {name for s in everyone if s is not source for name in s.definition.vertex_types()}
+    proposal = framework_schema.proposal(source.definition, others)
+    vertices = {v.name for v in proposal.vertices} | others
+    edges = {e.name for e in proposal.edges} | {e.name for s in everyone for e in s.definition.edges}
     for text in texts:
-        for name in re.findall(r"\b(Zendesk[A-Z][A-Za-z]*)\b", text):
-            assert name in vertices, f"{name} is not a Zendesk schema vertex"
         for name in re.findall(r"\[:([A-Za-z_]+)\]", text):
-            assert name in edges, f"{name} is not a Zendesk schema edge"
-        assert "ZendeskUser" not in text and "ZendeskTicketRef" not in text
-
-
-@pytest.mark.parametrize("step", ["planner", "query", "answer"])
-def test_confluence_guidance_names_only_the_installed_schema(step):
-    texts = [
-        confluence_prompts.GUIDANCE[step],
-        confluence_prompts.JIRA_PAIR[step],
-        confluence_prompts.ZENDESK_PAIR[step],
-    ]
-    proposal = confluence_schema_proposal({"JiraIssue", "ZendeskTicket"})
-    vertices = {v.name for v in proposal.vertices} | {"JiraIssue", "ZendeskTicket"}
-    edges = {e.name for e in proposal.edges} | {"requested"}
-    for text in texts:
-        for name in re.findall(r"\b(Confluence[A-Z][A-Za-z]*)\b", text):
-            assert name in vertices, f"{name} is not a Confluence schema vertex"
-        for name in re.findall(r"\[:([A-Za-z_]+)\]", text):
-            assert name in edges, f"{name} is not a Confluence schema edge"
+            assert name in edges, f"{name} is not an edge of the {connector} schema"
+        for name in re.findall(r"\(\w*:([A-Z][A-Za-z]+)\)", text):
+            assert name in vertices, f"{name} is not a vertex type on the graph"
+        assert "links_issue" not in text and "links_ticket" not in text
+        assert "{" + "attributes" not in text and "{edges}" not in text
 
 
 def test_a_bare_number_is_also_looked_up_as_a_confluence_page():
@@ -103,10 +78,10 @@ def test_date_ranges_are_filtered_before_traversing():
 
 def test_a_link_question_naming_one_source_gets_the_pairs_that_include_it():
     planner = guidance_for("Which issues does the release review for ABC-102 link to?", "planner")
-    assert "## Confluence and Jira relationship guidance" in planner
-    assert "## Jira and Zendesk relationship guidance" in planner
+    assert "## Confluence and Jira reference guidance" in planner
+    assert "## Jira and Zendesk reference guidance" in planner
     assert "Confluence and Zendesk" not in planner
-    assert "relationship guidance" not in guidance_for("Status of ABC-102?", "planner")
+    assert "reference guidance" not in guidance_for("Status of ABC-102?", "planner")
 
 
 def test_jira_status_categories_are_the_stored_values():
@@ -116,18 +91,19 @@ def test_jira_status_categories_are_the_stored_values():
 
 def test_confluence_relations_register_both_pairs():
     jira = guidance_for("Which Confluence pages link to ABC-102?", "query")
-    assert "MATCH (p:ConfluencePage)-[:links_issue]->(i:JiraIssue)" in jira
+    assert "MATCH (x:ConfluencePage)-[:REFERENCES]->(y:JiraIssue)" in jira
     zendesk = guidance_for("Which Confluence page links to Zendesk ticket 24680?", "query")
-    assert "MATCH (p:ConfluencePage)-[:links_ticket]->(t:ZendeskTicket)" in zendesk
+    assert "MATCH (x:ConfluencePage)-[:REFERENCES]->(y:ZendeskTicket)" in zendesk
     assert allows_type("ConfluencePage", {"jira"})
     assert allows_type("ZendeskTicket", {"confluence"})
     assert not allows_type("ConfluenceComment", {"jira"})
 
 
-def test_zendesk_and_jira_relation_uses_links_issue():
+def test_zendesk_and_jira_relation_uses_references():
     query = guidance_for("Does Zendesk ticket 24680 exist in Jira?", "query")
     assert "## Zendesk query guidance" in query
-    assert "MATCH (t:ZendeskTicket)-[:links_issue]->(i:JiraIssue)" in query
+    assert "MATCH (x:ZendeskTicket)-[:REFERENCES]->(y:JiraIssue)" in query
+    assert "y.issue_key, y.summary, y.status" in query
     month = guidance_for("How many Zendesk tickets were created in March 2025?", "query")
     assert "(first day of the next month)" in month
     assert "deleted" in month
@@ -202,30 +178,36 @@ def test_a_data_question_naming_no_source_gets_every_connector_and_shared_rule()
 
 
 def test_relation_guidance_uses_installed_pairs(monkeypatch):
-    # One source: only pairs whose connectors are all installed.
-    assert cross_source_prompts.guidance_for(
-        {"jira"}, "is ABC-1 linked", "planner", installed={"jira"}
-    ) == ""
-    assert "Jira and Zendesk" in cross_source_prompts.guidance_for(
-        {"jira"}, "is ABC-1 linked", "planner", installed={"jira", "zendesk"}
-    )
-    text = cross_source_prompts.guidance_for(
-        {"jira", "zendesk"}, "Does this Zendesk ticket exist in Jira?", "planner"
-    )
+    text = cross_source_guidance({"jira", "zendesk"}, "Does this Zendesk ticket exist in Jira?", "planner")
     assert "Cross-source guidance" in text
     assert "only when the graph stores an edge" in text
-    monkeypatch.setitem(
-        cross_source_prompts.PAIRS,
-        frozenset({"jira", "zendesk"}),
-        {"planner": "Follow links_issue from ZendeskTicket to JiraIssue."},
-    )
-    text = cross_source_prompts.guidance_for(
-        {"jira", "zendesk"}, "Which Jira issue is linked to Zendesk ticket 24680?", "planner"
-    )
-    assert "Follow links_issue" in text
-    assert cross_source_prompts.guidance_for(
-        {"jira", "zendesk"}, "Count open items", "planner"
-    ) == ""
+    assert "(ZendeskTicket)-[:REFERENCES]->(JiraIssue)" in text
+    assert "an issue key such as ABC-123" in text
+    assert "Jira and Zendesk" in cross_source_guidance({"jira"}, "is ABC-1 linked", "planner")
+    assert cross_source_guidance({"jira", "zendesk"}, "Count open items", "planner") == ""
+    # Only the installed connectors take part.
+    only_jira = {"jira": connector_prompts.by_type()["jira"]}
+    monkeypatch.setattr(connector_prompts, "by_type", lambda: only_jira)
+    assert cross_source_guidance({"jira"}, "is ABC-1 linked", "planner") == ""
+
+
+def test_a_custom_connector_gets_guidance_from_its_definition_alone(monkeypatch):
+    """A connector the framework has never seen: its prompts section and
+    recognizer are all it takes to be selected, guided, and linked."""
+    custom = load_builtin("zendesk").model_dump(by_alias=True)
+    custom.update(type="helpdesk", label="Helpdesk", file_key="helpdesk_sources")
+    text = json.dumps(custom).replace("Zendesk", "Helpdesk").replace("zendesk", "helpdesk")
+    definition = ConnectorDefinition.model_validate(json.loads(text))
+    sources = dict(connector_prompts.by_type())
+    sources.pop("zendesk")
+    sources["helpdesk"] = connector_prompts.SourcePrompts(definition)
+    monkeypatch.setattr(connector_prompts, "by_type", lambda: sources)
+    assert selected_connectors("Summarize helpdesk ticket 42") == {"helpdesk"}
+    planner = guidance_for("Is helpdesk ticket 42 linked to ABC-1?", "planner")
+    assert "## Helpdesk guidance" in planner
+    assert "## Helpdesk and Jira reference guidance" in planner
+    assert "(HelpdeskTicket)-[:REFERENCES]->(JiraIssue)" in planner
+    assert "Zendesk" not in planner
 
 
 def test_jira_questions_keep_shared_and_jira_types_only():
@@ -409,7 +391,7 @@ def test_solved_dates_come_from_the_status_changes():
 
 
 def test_a_jira_issue_naming_a_ticket_is_a_mention_not_a_link():
-    text = cross_source_prompts.PAIRS[frozenset({"jira", "zendesk"})]["planner"]
+    text = guidance_for("Which Jira issue is linked to Zendesk ticket 24680?", "planner")
     assert "names the ticket, not as a stored link" in text
     assert "check each ticket in the set" in text
 

@@ -1,0 +1,44 @@
+{
+  "Person": {
+    "description": "A person shared by connectors. email is the id when the source returns it.",
+    "fields": {
+      "email": "Email",
+      "name": "Name",
+      "id": "Id in the source"
+    },
+    "id_template": ["person:{<email>|trim|lower}", "<type>:user:{<id>}"],
+    "attributes": {
+      "email": ["{<email>|trim|lower}"],
+      "display_name": ["{<name>|trim}"]
+    }
+  },
+  "Organization": {
+    "description": "A company shared by connectors. domain is the id when the source gives one.",
+    "fields": {
+      "domain": "Web domain",
+      "email": "Email of a member",
+      "name": "Name",
+      "id": "Id in the source"
+    },
+    "id_template": ["organization:{<domain>|trim|lower}", "organization:{<email>|after:@|trim|lower}", "<type>:org:{<id>}"],
+    "attributes": {
+      "name": ["{<name>|trim}"],
+      "domain": ["{<domain>|trim|lower}", "{<email>|after:@|trim|lower}"]
+    }
+  },
+  "Attachment": {
+    "description": "A file attached to a record. parent_id is the id of the record. The bytes are not stored.",
+    "fields": {
+      "id": "Id in the source",
+      "name": "File name",
+      "url": "Web address",
+      "parent": "Id of its record"
+    },
+    "id_template": ["<type>:attachment:{<id>}"],
+    "attributes": {
+      "file_name": ["{<name>|trim}"],
+      "content_url": ["{<url>|trim}"],
+      "parent_id": ["{<parent>}"]
+    }
+  }
+}

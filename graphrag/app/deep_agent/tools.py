@@ -183,7 +183,7 @@ class _CommunityArgs(_SearchArgs):
 
 
 class _RecordCommentsArgs(BaseModel):
-    record_type: str = Field(description="Vertex type of the record, e.g. ZendeskTicket.")
+    record_type: str = Field(description="Vertex type of the record, as the schema names it.")
     record_id: str = Field(description="The record's vertex id, as query_graph returned it.")
     max_comments: Optional[int] = Field(default=None, description="Most comments to return "
                                         "(default 200).")

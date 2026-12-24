@@ -40,6 +40,22 @@ class GraphIO(Protocol):
 
     def delete_edges(self, vertex_type: str, vertex_id: str, edge_type: str) -> None: ...
 
+    def edges_from(self, vertex_type: str, vertex_id: str, edge_type: str) -> list[tuple[str, str, dict[str, Any]]]:
+        """``(target type, target id, attributes)`` of the vertex's edges."""
+        ...
+
+    def delete_edge(self, source_type: str, source_id: str, edge_type: str, target_type: str, target_id: str) -> None: ...
+
+    def edge_pairs(self) -> set[tuple[str, str, str]]:
+        """``(edge, from type, to type)`` of every edge the graph has."""
+
+    def has_attribute(self, vertex_type: str, attribute: str) -> bool:
+        """Whether the vertex type has this attribute."""
+
+    def attribute_values(self, vertex_type: str, attribute: str, require: str | None = None) -> set[str]:
+        """Distinct values of an attribute of a vertex type, from vertices
+        whose ``require`` attribute is set."""
+
 
 class TigerGraphIO:
     def __init__(self, conn):
@@ -116,9 +132,71 @@ class TigerGraphIO:
             if isinstance(row, dict) and str(row.get("v_id") or "").startswith(prefix)
         }
 
+    def edge_pairs(self) -> set[tuple[str, str, str]]:
+        pairs: set[tuple[str, str, str]] = set()
+        for name in self.conn.getEdgeTypes() or []:
+            name = str(name)
+            if name.startswith("reverse_"):
+                continue
+            metadata = self.conn.getEdgeType(name) or {}
+            found = [
+                (str(pair.get("From")), str(pair.get("To")))
+                for pair in metadata.get("EdgePairs") or []
+                if isinstance(pair, dict)
+            ]
+            if not found and metadata.get("FromVertexTypeName"):
+                found = [(str(metadata.get("FromVertexTypeName")), str(metadata.get("ToVertexTypeName")))]
+            for source, target in found:
+                pairs.add((name, source, target))
+                if not metadata.get("IsDirected", True):
+                    pairs.add((name, target, source))
+        return pairs
+
+    def attribute_values(self, vertex_type: str, attribute: str, require: str | None = None) -> set[str]:
+        if vertex_type not in {str(name) for name in (self.conn.getVertexTypes() or [])}:
+            return set()
+        select = attribute if not require or require == attribute else f"{attribute},{require}"
+        rows = self.conn.getVertices(vertex_type, select=select) or []
+        values: set[str] = set()
+        for row in rows:
+            attributes = row.get("attributes") or {}
+            value = attributes.get(attribute)
+            if value in (None, "") or (require and attributes.get(require) in (None, "")):
+                continue
+            values.add(str(value))
+        return values
+
+    def has_attribute(self, vertex_type: str, attribute: str) -> bool:
+        try:
+            metadata = self.conn.getVertexType(vertex_type) or {}
+        except Exception:
+            return False
+        names = {str(item.get("AttributeName", "")).casefold() for item in metadata.get("Attributes") or []}
+        return attribute.casefold() in names
+
     def delete_edges(self, vertex_type: str, vertex_id: str, edge_type: str) -> None:
         try:
             self.conn.delEdges(vertex_type, vertex_id, edge_type)
+        except Exception as exc:
+            if "is not a valid vertex id" not in str(exc):
+                raise
+
+    def edges_from(self, vertex_type: str, vertex_id: str, edge_type: str) -> list[tuple[str, str, dict[str, Any]]]:
+        try:
+            edges = self.conn.getEdges(vertex_type, vertex_id, edge_type) or []
+        except Exception as exc:
+            if "is not a valid vertex id" in str(exc) or "does not exist" in str(exc):
+                return []
+            raise
+        return [
+            (str(edge.get("to_type")), str(edge.get("to_id")), dict(edge.get("attributes") or {}))
+            for edge in edges
+            if edge.get("to_id") is not None
+        ]
+
+    def delete_edge(self, source_type: str, source_id: str, edge_type: str, target_type: str, target_id: str) -> None:
+        try:
+            self.conn.delEdges(source_type, source_id, edge_type, target_type, target_id)
         except Exception as exc:
             if "is not a valid vertex id" not in str(exc):
                 raise

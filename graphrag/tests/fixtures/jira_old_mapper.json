@@ -1,0 +1,280 @@
+{
+ "ABC-1": {
+  "comments": {
+   "jira:comment:c1": [
+    "Issue: ABC-1\nComment by Ann at 2026-01-01 10:00:00:\nReproduced on staging."
+   ],
+   "jira:comment:c3": [
+    "Issue: ABC-1\nComment by Bob at 2026-01-02 09:00:00:\nRoot cause found.\n[Log output omitted from search content.]\nFixed in config."
+   ]
+  },
+  "edges": [
+   [
+    "JiraChange",
+    "jira:change:10001:h1:status:1",
+    "changed",
+    "Person",
+    "jira:user:b2",
+    {}
+   ],
+   [
+    "JiraChange",
+    "jira:change:10001:h2:assignee:2",
+    "changed",
+    "Person",
+    "person:ann@acme.com",
+    {}
+   ],
+   [
+    "JiraComment",
+    "jira:comment:c1",
+    "authored",
+    "Person",
+    "person:ann@acme.com",
+    {}
+   ],
+   [
+    "JiraComment",
+    "jira:comment:c3",
+    "authored",
+    "Person",
+    "jira:user:b2",
+    {}
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    "assigned_to",
+    "Person",
+    "person:ann@acme.com",
+    {}
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    "part_of",
+    "JiraIssue",
+    "jira:abc-0:issue",
+    {}
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    "relates_to",
+    "JiraIssue",
+    "jira:abc-2:issue",
+    {
+     "link_type": "blocks"
+    }
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    "relates_to",
+    "JiraIssue",
+    "jira:xyz-9:issue",
+    {
+     "link_type": "relates to"
+    }
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    "reported",
+    "Person",
+    "jira:user:b2",
+    {}
+   ]
+  ],
+  "facts": [
+   "Issue: ABC-1\nSummary: Login fails\nDescription:\nUsers cannot log in.\n\nStarted after the SSO change.\n",
+   "Issue: ABC-1\n2026-01-01 10:00:00: Bob changed status from \"To Do\" to \"In Progress\"\n",
+   "Issue: ABC-1\n2026-01-01 11:00:00: Ann set assignee to \"Ann\"\n"
+  ],
+  "vertices": [
+   [
+    "JiraIssue",
+    "jira:abc-1:issue",
+    {
+     "components": "Auth",
+     "created": "2026-01-01 09:00:00",
+     "description": "Users cannot log in.\n\nStarted after the SSO change.",
+     "due": "2026-01-20 00:00:00",
+     "fix_versions": "2.1 (release 2026-02-01), 2.2",
+     "issue_key": "ABC-1",
+     "issue_type": "Bug",
+     "labels": "sso, login",
+     "priority": "High",
+     "project_key": "ABC",
+     "project_name": "Alpha",
+     "status": "In Progress",
+     "status_category": "indeterminate",
+     "story_points": 5.0,
+     "summary": "Login fails",
+     "updated": "2026-01-02 10:00:00",
+     "url": "https://acme.atlassian.net/browse/ABC-1"
+    }
+   ],
+   [
+    "Person",
+    "person:ann@acme.com",
+    {
+     "display_name": "Ann",
+     "email": "ann@acme.com"
+    }
+   ],
+   [
+    "Person",
+    "jira:user:b2",
+    {
+     "display_name": "Bob"
+    }
+   ],
+   [
+    "Attachment",
+    "jira:attachment:900",
+    {
+     "content_url": "https://acme.atlassian.net/rest/api/3/attachment/content/900",
+     "file_name": "trace.txt",
+     "parent_id": "ABC-1"
+    }
+   ],
+   [
+    "JiraComment",
+    "jira:comment:c1",
+    {
+     "body": "Reproduced on staging.",
+     "comment_id": "c1",
+     "created": "2026-01-01 10:00:00",
+     "issue_key": "ABC-1",
+     "updated": "2026-01-01 10:00:00"
+    }
+   ],
+   [
+    "JiraComment",
+    "jira:comment:c3",
+    {
+     "body": "Root cause found.\n[Log output omitted from search content.]\nFixed in config.",
+     "comment_id": "c3",
+     "created": "2026-01-02 09:00:00",
+     "issue_key": "ABC-1",
+     "updated": "2026-01-02 09:30:00"
+    }
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-0:issue",
+    {
+     "issue_key": "ABC-0",
+     "summary": "Auth epic",
+     "url": "https://acme.atlassian.net/browse/ABC-0"
+    }
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-2:issue",
+    {
+     "issue_key": "ABC-2",
+     "summary": "Session cache",
+     "url": "https://acme.atlassian.net/browse/ABC-2"
+    }
+   ],
+   [
+    "JiraIssue",
+    "jira:xyz-9:issue",
+    {
+     "issue_key": "XYZ-9",
+     "summary": "Other project",
+     "url": "https://acme.atlassian.net/browse/XYZ-9"
+    }
+   ],
+   [
+    "JiraChange",
+    "jira:change:10001:h1:status:1",
+    {
+     "change_id": "10001:h1:status:1",
+     "created": "2026-01-01 10:00:00",
+     "field": "status",
+     "from_value": "To Do",
+     "issue_key": "ABC-1",
+     "to_value": "In Progress"
+    }
+   ],
+   [
+    "JiraChange",
+    "jira:change:10001:h2:assignee:2",
+    {
+     "change_id": "10001:h2:assignee:2",
+     "created": "2026-01-01 11:00:00",
+     "field": "assignee",
+     "issue_key": "ABC-1",
+     "to_value": "Ann"
+    }
+   ]
+  ]
+ },
+ "ABC-2": {
+  "comments": {},
+  "edges": [
+   [
+    "JiraChange",
+    "jira:change:10002:h3:resolution:1",
+    "changed",
+    "Person",
+    "person:ann@acme.com",
+    {}
+   ],
+   [
+    "JiraIssue",
+    "jira:abc-2:issue",
+    "reported",
+    "Person",
+    "person:ann@acme.com",
+    {}
+   ]
+  ],
+  "facts": [
+   "Issue: ABC-2\nSummary: Session cache\n",
+   "Issue: ABC-2\n2026-01-03 09:00:00: Ann set resolution to \"Fixed\"\n"
+  ],
+  "vertices": [
+   [
+    "JiraIssue",
+    "jira:abc-2:issue",
+    {
+     "created": "2026-01-01 08:00:00",
+     "issue_key": "ABC-2",
+     "issue_type": "Task",
+     "priority": "Low",
+     "project_key": "ABC",
+     "project_name": "Alpha",
+     "resolution": "Fixed",
+     "status": "Done",
+     "status_category": "done",
+     "summary": "Session cache",
+     "updated": "2026-01-03 10:00:00",
+     "url": "https://acme.atlassian.net/browse/ABC-2"
+    }
+   ],
+   [
+    "Person",
+    "person:ann@acme.com",
+    {
+     "display_name": "Ann",
+     "email": "ann@acme.com"
+    }
+   ],
+   [
+    "JiraChange",
+    "jira:change:10002:h3:resolution:1",
+    {
+     "change_id": "10002:h3:resolution:1",
+     "created": "2026-01-03 09:00:00",
+     "field": "resolution",
+     "issue_key": "ABC-2",
+     "to_value": "Fixed"
+    }
+   ]
+  ]
+ }
+}

@@ -5,9 +5,10 @@ returns the connector text that should be added to ``{user_prompt}`` or
 ``{query_guidance}`` for the current call. The text is applied automatically,
 so a graph's own prompt files do not need connector rules.
 
-Each connector keeps its guidance in ``connectors/<name>/prompts.py`` and is
-listed in ``_CONNECTORS``. Questions that relate two sources also get the text
-from ``cross_source_prompts.py``.
+No connector is named here. Each installed connector's guidance comes from
+the ``prompts`` section of its definition (framework/prompts.py renders it
+against the connector's schema), and questions that relate two sources get
+guidance generated from the REFERENCES pairs between them.
 """
 
 from __future__ import annotations
@@ -16,41 +17,21 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from connectors import cross_source_prompts
-from connectors.confluence import prompts as confluence_prompts
-from connectors.jira import prompts as jira_prompts
-from connectors.zendesk import prompts as zendesk_prompts
+from connectors.framework import prompts as connector_prompts
+from connectors.framework.prompts import SourcePrompts, for_graph  # noqa: F401  (for_graph is for callers)
 
-_CONNECTORS = {
-    module.NAME: module
-    for module in (confluence_prompts, jira_prompts, zendesk_prompts)
-}
-cross_source_prompts.PAIRS[frozenset({"jira", "zendesk"})] = zendesk_prompts.JIRA_PAIR
-cross_source_prompts.PAIRS[frozenset({"confluence", "jira"})] = confluence_prompts.JIRA_PAIR
-cross_source_prompts.PAIRS[frozenset({"confluence", "zendesk"})] = (
-    confluence_prompts.ZENDESK_PAIR
-)
-# A record type another connector links to stays visible to that connector's
-# questions, e.g. a Jira question can read the ZendeskTicket on links_issue.
-cross_source_prompts.LINKED_TYPES.update({
-    "jira": {"ZendeskTicket", "ConfluencePage"},
-    "zendesk": {"JiraIssue", "ConfluencePage"},
-    "confluence": {"JiraIssue", "ZendeskTicket"},
-})
-
-_SPACED_JIRA_KEY = re.compile(r"\b([A-Za-z][A-Za-z0-9]+)\s*-\s*(\d+)\b")
-# A question about stored records, as opposed to a general question: it
-# names a record type or field of an installed connector (RECORD_WORDS).
-_RECORD_QUESTION = re.compile(
-    r"\b("
-    + "|".join(sorted({w for m in _CONNECTORS.values() for w in m.RECORD_WORDS}))
-    + r")s?\b",
-    re.IGNORECASE,
-)
 # A record number on its own, such as "#12345" or "summarize 67890". Four-digit
 # years are not record numbers.
 _BARE_NUMBER = re.compile(r"(?<![\w-])#?(\d{4,})\b")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
+
+# Words that ask about a relation between records.
+_RELATION_WORDS = (
+    "related|relationship|relate|link|links|linked|mention|mentions|"
+    "mentioned|reference|references|referenced|connected|compare|"
+    "comparison|versus|vs|both|across|exist|exists|say|says|said|about|"
+    "document|documents|documented|design|rca|escalat\\w*"
+)
 
 _SHARED = {
     "planner": (
@@ -67,8 +48,8 @@ _SHARED = {
         "records, plan one structural step per breakdown, each a grouped "
         "count over the same filter.\n"
         "- A filter word that may not be a stored value of the field, such as "
-        "a priority, status, or type word from another source (urgent is a "
-        "Zendesk priority, Blocker a Jira one), is checked first: plan a step "
+        "a priority, status, or type word that one source stores and another "
+        "does not, is checked first: plan a step "
         "that lists the field's stored values with a grouped count, then "
         "filter on every stored value that means the same thing, including "
         "variants of one value with a prefix or suffix. Do not report "
@@ -76,7 +57,8 @@ _SHARED = {
         "- A question about what one named person is working on now, or "
         "about their current workload, starts from the records assigned to "
         "that person in each source: plan a structural step per source for "
-        "their assigned records that are not done, solved, or closed, with a "
+        "their assigned records that are not finished, as that source's "
+        "guidance defines it, with a "
         "count. Use the records' text only to describe what the work is "
         "about.\n"
         "- A question that counts records per person, such as who has the "
@@ -112,7 +94,7 @@ _SHARED = {
         "matched by equality, not CONTAINS. With a partial name, find the id "
         "in an earlier step and query by its value.\n"
         "- Do not use CASE, coalesce, or alternative edge types such as "
-        "[:requested|assigned]; TigerGraph does not run them here. To break "
+        "[:edge_a|edge_b]; TigerGraph does not run them here. To break "
         "counts down, group by the stored attribute itself. Records without "
         "the related record are counted in a separate query."
     ),
@@ -128,7 +110,7 @@ _SHARED = {
         "- Write for the person who uses the source. Name fields the way they "
         "do (status, project, created date), not by attribute name such as "
         "status_category or project_key, and never show vertex or edge type "
-        "names such as links_issue, filters, query text, or query column "
+        "names such as REFERENCES, filters, query text, or query column "
         "names such as i_created. Show stored values, such as "
         "a status, label, or version, exactly as stored, without explaining "
         "how they map to the words you use. This holds for every sentence, "
@@ -159,8 +141,8 @@ _SHARED = {
         "summary of the data, not an image; answer with the summary.\n"
         "- When the question's word for a value is not a stored value and you "
         "filtered on stored values that mean the same, name those values in "
-        "one short sentence, for example: Jira has no urgent priority; these "
-        "are the Blocker and Critical issues.\n"
+        "one short sentence, for example: there is no urgent priority; these "
+        "are the records with the two highest stored priorities.\n"
         "- Show an empty stored value as \"not set\", never as a blank cell or "
         "empty quotes.\n"
         "- Only a stored edge confirms a link between records of two sources. "
@@ -170,45 +152,6 @@ _SHARED = {
         "Do not call such a pair confirmed or verified."
     ),
 }
-
-_UNNAMED = {
-    "planner": (
-        "## Source guidance\n"
-        "The question names no source. Decide which source it is about from "
-        "the question and the conversation before you query:\n"
-        "- What the question names decides it: a project, such as \"the ABC "
-        "project\" or \"project ABC\", an epic, a sprint, or an issue key means "
-        "Jira, also when the question calls its records tickets, because only "
-        "Jira has projects; a customer, "
-        "an organization, a requester, or a support case means Zendesk; a "
-        "page, a space, or a written document such as an RCA, a design doc, "
-        "or a test plan means Confluence.\n"
-        "- A follow-up keeps the source of the questions before it, unless it "
-        "names another one.\n"
-        "- Some words fit more than one source: Jira issues and Zendesk "
-        "tickets are both called tickets, and both have a status, a priority, "
-        "an assignee, and comments. When nothing in the question or the "
-        "conversation decides between them, use the source the word most "
-        "often means (tickets: Zendesk; issues: Jira) and say so in the "
-        "answer.\n"
-        "- When the question asks about people, topics, or links across "
-        "sources, use every installed source below whose records fit, "
-        "following that source's guidance.\n"
-        "- Ask the user which source they mean only when the question is "
-        "about one record that it does not identify."
-    ),
-    "answer": (
-        "## Source guidance\n"
-        "The question names no source. Say which source each fact comes from. "
-        "When you chose between sources yourself because the question fits "
-        "more than one, begin the answer with one sentence that says which "
-        "source you used and that the user can ask about the other, for "
-        "example: I read \"tickets\" as Zendesk tickets; ask if you meant "
-        "Jira issues. Ask the user which source they mean only when the "
-        "question is about one record that it does not identify."
-    ),
-}
-
 
 _AGENT = (
     "## Connector guidance\n"
@@ -226,12 +169,41 @@ _AGENT = (
     "on or expected.\n"
     "- Put the ids of the records and passages you used in the citations of "
     "the structured answer, never in the answer text: no \"Citations\" or "
-    "\"Sources\" list and no internal ids such as zendesk:...:chunk:....\n"
+    "\"Sources\" list and no internal ids such as <source>:...:chunk:....\n"
     "- Answer only what the question asks. Leave out records you checked that "
     "do not match, and do not describe how you searched. A summary of a "
     "record gives what it is, its current state, the key findings, and the "
     "latest discussion, in a few short paragraphs or bullets."
 )
+
+
+_CROSS_DEFAULT = {
+    "planner": (
+        "## Cross-source guidance\n"
+        "- The question relates records from more than one source. First "
+        "identify the record in the source the user names, with that source's "
+        "identifier. Then follow the cross-source edge from that record and "
+        "retrieve the other source's records it reaches. Use one focused "
+        "structural step per source; add a hybrid search only for record text "
+        "the question asks about.\n"
+        "- A relation exists only when the graph stores an edge for it. Do "
+        "not join records by similar numbers, titles, customer names, or text."
+    ),
+    "query": (
+        "## Cross-source query guidance\n"
+        "- Match each record with its own identifier and attribute, then "
+        "traverse the stored cross-source edge between them. Return named "
+        "fields from both ends. Never compare one source's identifier with "
+        "another source's identifier."
+    ),
+    "answer": (
+        "## Cross-source answer guidance\n"
+        "- Describe each record with its own source's facts, then state the "
+        "link and which edge it came from. If the edge is absent, say no "
+        "stored link was found between them; do not claim a relation from "
+        "similar content alone."
+    ),
+}
 
 # The user's question while an agent works on it. Tools that generate a query
 # from a narrower question of their own, such as the Deep Agent's
@@ -258,27 +230,44 @@ def selection_text(question: str) -> str:
     return f"{outer}\n{question or ''}"
 
 
+def _sources() -> dict[str, SourcePrompts]:
+    return connector_prompts.by_type()
+
+
 def normalize_connector_question(text: str) -> str:
-    """Normalize qualified connector identifiers without changing bare ids."""
-    return _SPACED_JIRA_KEY.sub(
-        lambda match: f"{match.group(1).upper()}-{match.group(2)}",
-        text or "",
-    )
+    """Apply each installed connector's question rewrites (such as joining
+    an identifier typed with spaces)."""
+    text = text or ""
+    for source in _sources().values():
+        text = source.rewrite(text)
+    return text
 
 
 def selected_connectors(question: str) -> set[str]:
     text = normalize_connector_question(question)
-    selected = {name for name, module in _CONNECTORS.items() if module.selects(text)}
+    sources = _sources()
+    selected = {name for name, source in sources.items() if source.selects(text)}
     if selected:
         # A question that names one source can also be about another
-        # connector's records, e.g. the Confluence page about a ticket.
-        for name, module in _CONNECTORS.items():
-            words = getattr(module, "ALSO_SELECTED_BY", ())
-            if name not in selected and any(
-                re.search(rf"\b{re.escape(w)}s?\b", text, re.IGNORECASE) for w in words
-            ):
+        # connector's records, e.g. a page about a ticket.
+        for name, source in sources.items():
+            if name not in selected and source.also_selected(text):
                 selected.add(name)
     return selected
+
+
+def _record_question(question: str) -> bool:
+    words = sorted({w for s in _sources().values() for w in s.spec.record_words})
+    if not words:
+        return False
+    pattern = r"\b(" + "|".join(re.escape(w) for w in words) + r")s?\b"
+    return bool(re.search(pattern, question or "", re.IGNORECASE))
+
+
+def asks_relation(question: str) -> bool:
+    names = "|".join(re.escape(f"in {s.name.lower()}") for s in _sources().values())
+    pattern = rf"\b({_RELATION_WORDS}{'|' + names if names else ''})\b"
+    return bool(re.search(pattern, question or "", re.IGNORECASE))
 
 
 def bare_record_number(question: str) -> str | None:
@@ -290,9 +279,18 @@ def bare_record_number(question: str) -> str | None:
     return None
 
 
+def _number_roles(sources) -> str:
+    roles = [s.spec.number_is for s in sources if s.spec.number_is]
+    if len(roles) <= 1:
+        return "".join(roles)
+    return ", ".join(roles[:-1]) + ", or " + roles[-1]
+
+
 def _identifier_guidance(number: str, step: str) -> str:
-    lookups = "\n".join(f"  - {module.IDENTIFIER}" for module in _CONNECTORS.values())
-    sources = ", ".join(module.LABEL for module in _CONNECTORS.values())
+    sources = [s for s in _sources().values() if s.spec.identifier]
+    lookups = "\n".join(f"  - {s.name}: {s.identifier(number)}" for s in sources)
+    names = ", ".join(s.name for s in sources)
+    roles = _number_roles(sources)
     if step == "planner":
         return (
             "## Record number guidance\n"
@@ -300,19 +298,18 @@ def _identifier_guidance(number: str, step: str) -> str:
             "Do not ask first. Plan one structural step for each source "
             "below; each step looks the number up in that one source only, "
             "because each step runs one query:\n"
-            f"{lookups.replace('<number>', number)}\n"
+            f"{lookups}\n"
             "In the same plan, add for every source, not only the first, the "
             "steps for the related records the question asks for, with the "
             "number as that source's identifier and following that source's "
             "guidance below. When the answer is not a stored field of the "
             "record, that includes each source's comments step. Steps for a "
-            "source that has no such "
-            "record return no rows. A record whose own identifier is the "
-            "number (a ticket id, the number in an issue key, or a page id) "
-            "is the record asked about; a page whose title only contains the "
-            "number is about that record, not another candidate. Only when "
-            "records in several sources have the number as their own "
-            "identifier, list them and ask which one is meant."
+            "source that has no such record return no rows. A record whose own "
+            f"identifier is the number ({roles}) is the record asked about; a "
+            "record whose title only contains the number is about that record, "
+            "not another candidate. Only when records in several sources have "
+            "the number as their own identifier, list them and ask which one "
+            "is meant."
         )
     if step == "query":
         return (
@@ -320,21 +317,103 @@ def _identifier_guidance(number: str, step: str) -> str:
             f"The step looks {number} up in one of the sources below. Query "
             "only the source the step names, with that source's lookup, and "
             "return the record's identifier and title or summary:\n"
-            f"{lookups.replace('<number>', number)}"
+            f"{lookups}"
         )
     if step == "answer":
         return (
             "## Record number answer guidance\n"
-            f"{number} was given without a source ({sources}). Answer from the "
-            "record whose own identifier is that number (a ticket id, the "
-            "number in an issue key, or a page id). Pages whose title only "
-            "contains the number are about that record: answer the question, "
-            "then name those pages in one line. Only when records in several "
-            "sources have the number as their own identifier, list them and "
-            "ask which is meant. If none match, say the number was not found "
-            "in any source."
+            f"{number} was given without a source ({names}). Answer from the "
+            f"record whose own identifier is that number ({roles}). Records "
+            "whose title only contains the number are about that record: "
+            "answer the question, then name them in one line. Only when records "
+            "in several sources have the number as their own identifier, list "
+            "them and ask which is meant. If none match, say the number was not "
+            "found in any source."
         )
     return ""
+
+
+def _unnamed(step: str) -> str:
+    """Guidance for a question about records that names no source."""
+    sources = list(_sources().values())
+    if step == "planner":
+        named = [f"{s.spec.named_by} means {s.name}" for s in sources if s.spec.named_by]
+        # A word several sources use for their records is read as the
+        # source whose first word it is.
+        words: dict[str, list[SourcePrompts]] = {}
+        for s in sources:
+            for word in s.spec.called:
+                words.setdefault(word, []).append(s)
+        shared = []
+        for word, users in words.items():
+            if len(users) < 2:
+                continue
+            first = [s for s in users if s.spec.called and s.spec.called[0] == word]
+            others = [s.spec.record for s in users if s not in first]
+            if first:
+                shared.append(
+                    f"\"{word}\" can mean a {first[0].spec.record} or a {', '.join(others)}; "
+                    f"use {first[0].name} when nothing decides it"
+                )
+        lines = [
+            "## Source guidance",
+            "The question names no source. Decide which source it is about from "
+            "the question and the conversation before you query:",
+        ]
+        if named:
+            lines.append("- What the question names decides it: " + "; ".join(named) + ".")
+        lines.append("- A follow-up keeps the source of the questions before it, unless it names another one.")
+        if shared:
+            lines.append(
+                "- Some words fit more than one source. When nothing in the question or "
+                "the conversation decides between them, use the source the word most "
+                "often means and say so in the answer: " + "; ".join(shared) + "."
+            )
+        lines += [
+            "- When the question asks about people, topics, or links across "
+            "sources, use every installed source below whose records fit, "
+            "following that source's guidance.",
+            "- Ask the user which source they mean only when the question is "
+            "about one record that it does not identify.",
+        ]
+        return "\n".join(lines)
+    if step == "answer":
+        return (
+            "## Source guidance\n"
+            "The question names no source. Say which source each fact comes from. "
+            "When you chose between sources yourself because the question fits "
+            "more than one, begin the answer with one sentence that says which "
+            "source you used and that the user can ask about the other, for "
+            "example: I read \"tickets\" as one source's tickets; ask if you "
+            "meant the other's. Ask the user which source they mean only when the "
+            "question is about one record that it does not identify."
+        )
+    return ""
+
+
+def cross_source_guidance(selected: set[str], question: str, step: str) -> str:
+    """Relation guidance for a question about links between sources, or ''.
+
+    With two or more selected connectors, the pairs between them apply. With
+    one, a question about links also gets every pair that includes it, since
+    another installed source may hold the linking record.
+    """
+    if not selected or not asks_relation(question):
+        return ""
+    sources = _sources()
+    everyone = list(sources.values())
+    chosen = [sources[name] for name in sorted(selected) if name in sources]
+    if len(chosen) >= 2:
+        pairs = [(a, b) for i, a in enumerate(chosen) for b in chosen[i + 1:]]
+    elif chosen:
+        only = chosen[0]
+        pairs = [tuple(sorted((only, other), key=lambda s: s.type)) for other in everyone if other.type != only.type]
+    else:
+        pairs = []
+    texts = [t for a, b in pairs if (t := connector_prompts.pair_guidance(a, b, step, everyone))]
+    if len(chosen) < 2 and not texts:
+        return ""
+    return "\n".join(([_CROSS_DEFAULT[step]] if step in _CROSS_DEFAULT else []) + texts)
 
 
 def agent_guidance(question: str) -> str:
@@ -353,31 +432,30 @@ def schema_notes(vertex_types) -> str:
     """Field notes of the installed connectors for the vertex types present,
     one line per type, or ''."""
     present = {str(v).split(" ", 1)[0] for v in vertex_types or ()}
-    lines = []
-    for name in sorted(_CONNECTORS):
-        notes = getattr(_CONNECTORS[name], "FIELD_NOTES", {})
-        for vertex, note in notes.items():
-            if vertex in present:
-                lines.append(f"- {vertex}: {note}")
+    sources = list(_sources().values())
+    lines = [line for s in sources for line in s.field_notes(present)]
     if not lines:
         return ""
     notes = "Field notes from the data source connectors:\n" + "\n".join(lines)
-    sources = [
-        module.RECORDS for name, module in sorted(_CONNECTORS.items())
-        if getattr(module, "RECORDS", "")
-        and any(v in present for v in getattr(module, "FIELD_NOTES", {}))
+    records = [
+        s.render(s.spec.records) for s in sources
+        if s.spec.records and any(v in present for v in s.spec.field_notes)
     ]
-    if not sources:
+    if not records:
         return notes
     return (
         notes
         + "\n\nWhere records live:\n"
-        + "\n".join(f"- {text}" for text in sources)
+        + "\n".join(f"- {text}" for text in records)
         + "\n- A record named by its title or by words of it, with no source "
         "named, is looked up by title in each source above before any text "
         "search, and its stored fields and links are then read with structural "
         "queries."
     )
+
+
+def _every_source(step: str) -> list[str]:
+    return [s.guidance(step) for s in _sources().values() if s.guidance(step)]
 
 
 def guidance_for(question: str, step: str) -> str:
@@ -388,52 +466,38 @@ def guidance_for(question: str, step: str) -> str:
         if number:
             # The source is unknown, so every connector's rules apply until
             # the lookup shows which source has the record.
-            parts = [_identifier_guidance(number, step)]
-            parts += [
-                _CONNECTORS[name].GUIDANCE[step]
-                for name in sorted(_CONNECTORS)
-                if step in _CONNECTORS[name].GUIDANCE
-            ]
-            parts.append(_SHARED.get(step, ""))
+            parts = [_identifier_guidance(number, step)] + _every_source(step) + [_SHARED.get(step, "")]
             return "\n".join(part for part in parts if part)
-        if not _RECORD_QUESTION.search(question or ""):
+        if not _record_question(question):
             # The query rules hold for any structural query on this graph,
             # whatever the question names.
             return _SHARED["query"] if step == "query" else ""
         # No source named: every connector's rules apply, and the shared
         # record rules always do.
-        parts = [_UNNAMED.get(step, "")]
-        parts += [
-            _CONNECTORS[name].GUIDANCE[step]
-            for name in sorted(_CONNECTORS)
-            if step in _CONNECTORS[name].GUIDANCE
-        ]
-        parts.append(_SHARED.get(step, ""))
+        parts = [_unnamed(step)] + _every_source(step) + [_SHARED.get(step, "")]
         return "\n".join(part for part in parts if part)
-    parts = [
-        _CONNECTORS[name].GUIDANCE[step]
-        for name in sorted(selected)
-        if step in _CONNECTORS[name].GUIDANCE
-    ]
+    sources = _sources()
+    parts = [sources[name].guidance(step) for name in sorted(selected) if sources[name].guidance(step)]
     if step in _SHARED:
         parts.append(_SHARED[step])
-    cross = cross_source_prompts.guidance_for(
-        selected, question, step, installed=set(_CONNECTORS)
-    )
+    cross = cross_source_guidance(selected, question, step)
     if cross:
         parts.append(cross)
     return "\n".join(parts)
 
 
 def allows_type(type_name: str, selected: set[str]) -> bool:
-    """Keep core types plus the vertex types owned by the selected connectors."""
+    """Keep core types, the types every connector shares (people, files), the
+    selected connectors' own types, and the types REFERENCES links them to."""
     name = type_name.split(" ", 1)[0]
     if name in {"Document", "DocumentChunk", "Content"}:
         return True
-    if name in {"Person", "Organization", "Attachment"}:
+    sources = _sources()
+    if any(name in s.shared_types for s in sources.values()):
         return True
     if not selected:
         return True
-    if any(name in cross_source_prompts.LINKED_TYPES.get(c, ()) for c in selected):
+    chosen = [sources[c] for c in selected if c in sources]
+    if any(name in s.own_types for s in chosen):
         return True
-    return any(_CONNECTORS[c].owns_type(name) for c in selected if c in _CONNECTORS)
+    return name in connector_prompts.linked_types(chosen, list(sources.values()))

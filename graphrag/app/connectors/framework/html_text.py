@@ -1,11 +1,13 @@
-"""Convert Confluence storage HTML to markdown."""
+"""HTML to plain text with line breaks, as the ``html`` template filter.
+
+Used for bodies a source returns as HTML (Confluence storage format)."""
 
 from __future__ import annotations
 
 from html.parser import HTMLParser
 
 
-class _StorageMarkdown(HTMLParser):
+class _HtmlText(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
@@ -42,11 +44,12 @@ class _StorageMarkdown(HTMLParser):
         self.parts.append(data)
 
 
-def storage_to_markdown(value: str | None) -> str:
-    """Turn a storage-format body into markdown-ish text."""
+def html_to_text(value: str | None) -> str:
+    """Text of an HTML body: one line per paragraph, heading or list item,
+    links kept as ``text (url)``, scripts and styles dropped."""
     if not value:
         return ""
-    parser = _StorageMarkdown()
+    parser = _HtmlText()
     parser.feed(value)
     parser.close()
     lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]
