@@ -1,0 +1,90 @@
+{
+  "tls_verified": true,
+  "backend_route_table_unchanged": true,
+  "default_mode": "legacy",
+  "same_owner_basic_bearer_and_secret": true,
+  "failed_and_retired_identity_denied": true,
+  "wrong_graph_and_owner_denied": true,
+  "incarnation_rollover_denied_old_data": true,
+  "adapter_shapes_validated": true,
+  "storage_failure_no_fallback": true,
+  "competing_writer_and_unclean_restart_denied": true,
+  "external_addon_blocked": true,
+  "clean_shutdown": true,
+  "startup_recovery_after_drain": true,
+  "pooled_responses": 748,
+  "connections_observed": 2,
+  "service_samples_ms": {
+    "begin": [
+      1119.7334230018896,
+      911.1747890019615,
+      614.6142770012375,
+      485.77826999826357
+    ],
+    "finish": [
+      918.0376680014888,
+      799.2306539999845,
+      840.3681359995971,
+      1005.0851349988079
+    ],
+    "feedback": [
+      237.7836079976987,
+      142.8471030012588,
+      197.7733999992779,
+      143.30002399947261
+    ],
+    "delete": [
+      149.89857399996254,
+      121.91688200255157,
+      126.98365100004594,
+      146.0519079992082
+    ]
+  },
+  "repository_samples_ms": {
+    "begin": [
+      767.5515609989816,
+      537.6012019987684,
+      1285.7376989995828,
+      551.1783869987994
+    ],
+    "finish": [
+      915.8783599996241,
+      1056.3255449997087,
+      994.8433219979052,
+      1096.084166001674
+    ],
+    "feedback": [
+      123.99609799831524,
+      149.95435899982112,
+      146.7324049990566,
+      120.63355399732245
+    ],
+    "delete": [
+      121.25230799938436,
+      110.80403100277181,
+      112.72326699690893,
+      124.13631299932604
+    ]
+  },
+  "service_median_ms": {
+    "begin": 762.89,
+    "finish": 879.2,
+    "feedback": 170.54,
+    "delete": 136.52
+  },
+  "repository_median_ms": {
+    "begin": 659.36,
+    "finish": 1025.58,
+    "feedback": 135.36,
+    "delete": 116.99
+  },
+  "stage_median_ms": {
+    "journal_reserve": 19.76,
+    "marker": 20.21,
+    "materialization": 38.54,
+    "verification": 81.17,
+    "publication": 19.27,
+    "journal_receipt": 19.74,
+    "trace_visibility": 468.43
+  }
+}

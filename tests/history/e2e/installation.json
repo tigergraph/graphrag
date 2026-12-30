@@ -1,0 +1,53 @@
+{
+  "instance_id": "43b7ab84423b53333c44eaddd176e2c3c20ffdef585b62bb54ccae086e3df88b",
+  "version": "4.2.2",
+  "no_host_ports": true,
+  "verified_vertex_types": [
+    "CH_Conversation",
+    "CH_Message",
+    "CH_Operation",
+    "CH_Trace",
+    "CH_TraceStep",
+    "CH_User"
+  ],
+  "forward_edge_types": 8,
+  "verified_base_attributes": 63,
+  "journal_attributes": 15,
+  "queries": {
+    "ch_list_conversations": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "ok"
+    },
+    "ch_get_messages": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "not_found"
+    },
+    "ch_get_context": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "not_found"
+    },
+    "ch_get_trace": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "not_found"
+    },
+    "ch_write_snapshot": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "ok"
+    },
+    "ch_pending_operations": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "ok"
+    },
+    "ch_retention": {
+      "anonymous_http": 403,
+      "writer_http": 200,
+      "result": "idle"
+    }
+  }
+}

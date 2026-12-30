@@ -1,0 +1,528 @@
+{
+  "GraphName": "ChatHistory",
+  "VertexTypes": [
+    {
+      "Config": {
+        "STATS": "OUTDEGREE_BY_EDGETYPE",
+        "PRIMARY_ID_AS_ATTRIBUTE": true
+      },
+      "IsLocal": true,
+      "Attributes": [
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "created_ms"
+        }
+      ],
+      "PrimaryId": {
+        "AttributeType": {
+          "Name": "STRING"
+        },
+        "PrimaryIdAsAttribute": true,
+        "AttributeName": "principal_key"
+      },
+      "Name": "CH_User"
+    },
+    {
+      "Config": {
+        "STATS": "OUTDEGREE_BY_EDGETYPE",
+        "PRIMARY_ID_AS_ATTRIBUTE": true
+      },
+      "IsLocal": true,
+      "Attributes": [
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "owner_key"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "graph_key"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "graph_name"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "display_title"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "created_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "updated_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "deleted_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "lifecycle_state"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "revision_no"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "last_seq"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "tail_message_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "active_trace_id"
+        }
+      ],
+      "PrimaryId": {
+        "AttributeType": {
+          "Name": "STRING"
+        },
+        "PrimaryIdAsAttribute": true,
+        "AttributeName": "conversation_id"
+      },
+      "Name": "CH_Conversation"
+    },
+    {
+      "Config": {
+        "STATS": "OUTDEGREE_BY_EDGETYPE",
+        "PRIMARY_ID_AS_ATTRIBUTE": true
+      },
+      "IsLocal": true,
+      "Attributes": [
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "conversation_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "parent_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "sequence_no"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "turn_key"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "request_digest"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "turn_state"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "role_name"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "content_text"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "model_name"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "created_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "updated_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "DOUBLE"
+          },
+          "AttributeName": "response_time_s"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "feedback_code"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "feedback_comment"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "response_kind"
+        },
+        {
+          "AttributeType": {
+            "Name": "INT"
+          },
+          "AttributeName": "answer_flag"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "sources_json"
+        }
+      ],
+      "PrimaryId": {
+        "AttributeType": {
+          "Name": "STRING"
+        },
+        "PrimaryIdAsAttribute": true,
+        "AttributeName": "message_id"
+      },
+      "Name": "CH_Message"
+    },
+    {
+      "Config": {
+        "STATS": "OUTDEGREE_BY_EDGETYPE",
+        "PRIMARY_ID_AS_ATTRIBUTE": true
+      },
+      "IsLocal": true,
+      "Attributes": [
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "conversation_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "request_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "question_message_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "answer_message_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "engine_name"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "trace_state"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "started_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "finished_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "expires_ms"
+        },
+        {
+          "AttributeType": {
+            "Name": "DOUBLE"
+          },
+          "AttributeName": "latency_s"
+        },
+        {
+          "AttributeType": {
+            "Name": "INT"
+          },
+          "AttributeName": "input_tokens"
+        },
+        {
+          "AttributeType": {
+            "Name": "INT"
+          },
+          "AttributeName": "output_tokens"
+        },
+        {
+          "AttributeType": {
+            "Name": "INT"
+          },
+          "AttributeName": "total_tokens"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "error_code"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "format_version"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "metadata_json"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "kept_steps"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "omitted_steps"
+        },
+        {
+          "AttributeType": {
+            "Name": "BOOL"
+          },
+          "AttributeName": "is_truncated"
+        }
+      ],
+      "PrimaryId": {
+        "AttributeType": {
+          "Name": "STRING"
+        },
+        "PrimaryIdAsAttribute": true,
+        "AttributeName": "trace_id"
+      },
+      "Name": "CH_Trace"
+    },
+    {
+      "Config": {
+        "STATS": "OUTDEGREE_BY_EDGETYPE",
+        "PRIMARY_ID_AS_ATTRIBUTE": true
+      },
+      "IsLocal": true,
+      "Attributes": [
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "trace_id"
+        },
+        {
+          "AttributeType": {
+            "Name": "UINT"
+          },
+          "AttributeName": "step_no"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "node_name"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "step_kind"
+        },
+        {
+          "AttributeType": {
+            "Name": "DOUBLE"
+          },
+          "AttributeName": "duration_s"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "input_json"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "output_json"
+        },
+        {
+          "AttributeType": {
+            "Name": "STRING"
+          },
+          "AttributeName": "usage_json"
+        },
+        {
+          "AttributeType": {
+            "Name": "BOOL"
+          },
+          "AttributeName": "is_truncated"
+        }
+      ],
+      "PrimaryId": {
+        "AttributeType": {
+          "Name": "STRING"
+        },
+        "PrimaryIdAsAttribute": true,
+        "AttributeName": "step_id"
+      },
+      "Name": "CH_TraceStep"
+    }
+  ],
+  "EdgeTypes": [
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Conversation",
+      "Config": {
+        "REVERSE_EDGE": "CH_OWNED_BY"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_User",
+      "Name": "CH_OWNS"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Message",
+      "Config": {
+        "REVERSE_EDGE": "CH_IN_CONVERSATION"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Conversation",
+      "Name": "CH_HAS_MESSAGE"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Message",
+      "Config": {
+        "REVERSE_EDGE": "CH_HAS_REPLY"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Message",
+      "Name": "CH_REPLIES_TO"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Message",
+      "Config": {
+        "REVERSE_EDGE": "CH_NEXT"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Message",
+      "Name": "CH_PREVIOUS"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Trace",
+      "Config": {
+        "REVERSE_EDGE": "CH_TRACE_OF"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Conversation",
+      "Name": "CH_HAS_TRACE"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Message",
+      "Config": {
+        "REVERSE_EDGE": "CH_QUESTION_TRACE"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Trace",
+      "Name": "CH_FOR_QUESTION"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_Message",
+      "Config": {
+        "REVERSE_EDGE": "CH_ANSWER_TRACE"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Trace",
+      "Name": "CH_FOR_MESSAGE"
+    },
+    {
+      "IsDirected": true,
+      "ToVertexTypeName": "CH_TraceStep",
+      "Config": {
+        "REVERSE_EDGE": "CH_STEP_OF"
+      },
+      "IsLocal": true,
+      "Attributes": [],
+      "FromVertexTypeName": "CH_Trace",
+      "Name": "CH_HAS_STEP"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase8-b4bda957a812-38e7dad344e6",
+    "image_id": "sha256:4a0af5fb28a03563fb0bb9f35127ff6dae92872a7327653e2e8dbe511e862e73",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "38e7dad344e6c6eecffa805712dee0c591bfdb6124d47fcf10dd16fb151fdfcc"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "engines": {
+        "planned": [
+          "plan",
+          "tool"
+        ],
+        "reactive": [
+          "react_iteration",
+          "tool"
+        ],
+        "classic": [
+          "tool"
+        ],
+        "fallback": [
+          "classic_fallback",
+          "tool"
+        ]
+      },
+      "rejected": [
+        "all owners",
+        "other user",
+        "ignore",
+        "admin",
+        "exact foreign ID",
+        "exact foreign ID planned",
+        "exact foreign ID fallback",
+        "nonexistent",
+        "same owner wrong graph",
+        "forged owner and graph",
+        "model changes target",
+        "direct graph",
+        "MCP",
+        "generic retrieval"
+      ],
+      "websocket": "foreign denied, own allowed",
+      "concurrent_owners": true,
+      "observations": {
+        "model_requests": 24,
+        "largest_model_request_bytes": 2334,
+        "agent_tool_calls": 23,
+        "largest_tool_response_bytes": 2885,
+        "foreign_canary_hits": 0,
+        "stale_contexts_rejected": 21
+      },
+      "knowledge_vertex": "Synthetic Atlas",
+      "knowledge_http_reactive": true,
+      "generated_and_registered_query_guards": true,
+      "source_rooms_unchanged": true,
+      "receipt": {
+        "a": "4130f56d-f70c-5910-9e7e-8bb37635f7ac",
+        "b": "d7dd1369-aef1-5391-b9da-add9131f69e2",
+        "aid": "73923aa6-3305-594b-96e1-b0f60f297c99",
+        "bid": "9d6d2dab-5731-583b-8c4f-acc51e154bb6"
+      }
+    },
+    "restart": {
+      "scope_preserved": true
+    },
+    "live": {
+      "actual_model_requests": 1,
+      "trace": [
+        "react_iteration",
+        "tool"
+      ],
+      "provider_selected_list": true,
+      "own_only": true,
+      "foreign_canary_hits": 0
+    },
+    "legacy": {
+      "websocket_and_http": true,
+      "sqlite_history": true,
+      "trace_files": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

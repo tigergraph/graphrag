@@ -29,7 +29,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from history import agent_access as access
+from history.knowledge import private_mode, valid_target
 
 from tools import graphrag_tools as gt
 from tools.graphrag_tools import GraphRAGToolContext
@@ -38,6 +41,14 @@ logger = logging.getLogger(__name__)
 
 
 # --- LLM-facing argument schemas -------------------------------------------
+
+class ListMine(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class GetMine(ListMine):
+    conversation_id: str = Field(min_length=36, max_length=36, description="Requested conversation UUID")
+
 
 class GetSchemaArgs(BaseModel):
     """No arguments — returns the live graph schema for planning."""
@@ -93,6 +104,10 @@ class ToolSpec:
 # --- Registry ---------------------------------------------------------------
 
 _TOOLS: dict[str, ToolSpec] = {}
+_HISTORY = {
+    access.LIST: ToolSpec(access.LIST, "List my recent conversations in this graph.", ListMine),
+    access.GET: ToolSpec(access.GET, "Read recent completed messages from my conversation.", GetMine),
+}
 
 
 def _register(name: str, description: str, args_model: Type[BaseModel], fn: Callable) -> None:
@@ -146,6 +161,13 @@ def _merged_specs(ctx) -> dict:
     only via the namespaced ``<server>.<tool>`` form, so collisions with
     built-ins like ``graphrag__hybrid_search`` cannot happen in practice).
     """
+    grant = access.current()
+    if grant and grant.history_only:
+        return dict(_HISTORY) if grant.matches(ctx) else {}
+    if private_mode():
+        if ctx is not None and not valid_target(getattr(ctx, "conn", None)):
+            return {}
+        return dict(_TOOLS)
     if ctx is None:
         return dict(_TOOLS)
     merged = dict(_TOOLS)
@@ -265,7 +287,21 @@ def run(name: str, args: dict, ctx: GraphRAGToolContext) -> dict:
     executor, so one bad step can't abort the plan).
     """
     specs = _merged_specs(ctx)
+    if not isinstance(name, str):
+        return access.denied()
     spec = specs.get(name)
+    if name in _HISTORY:
+        grant = access.current()
+        if not grant or spec is not _HISTORY[name] or type(args) is not dict:
+            return access.denied()
+        try:
+            validated = spec.args_model.model_validate(args)
+        except ValueError:
+            return access.denied()
+        return grant.run(ctx, name, validated.model_dump())
+    if private_mode() and (spec is None or type(args) is not dict
+                           or args.keys() - spec.args_model.model_fields.keys()):
+        return access.denied()
     if spec is None:
         # The react path binds sanitized names (no '.'); resolve back to the
         # real spec. Exact match above keeps the planner path (real names) fast.

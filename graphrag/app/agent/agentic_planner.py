@@ -102,6 +102,15 @@ def schema_summary(conn) -> str:
     """
     if conn is None:
         return ""
+    from history.knowledge import private_mode, valid_target
+    if private_mode():
+        if not valid_target(conn):
+            return ""
+        from common.db.schema_utils import render_schema_rep
+        try:
+            return f"Graph: {conn.graphname}\n" + render_schema_summary(render_schema_rep(conn))
+        except Exception:
+            return ""
     key = (str(getattr(conn, "host", "")), getattr(conn, "graphname", ""))
     now = time.time()
     with _schema_cache_lock:

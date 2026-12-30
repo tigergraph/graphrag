@@ -1,0 +1,49 @@
+GraphRAG Enhancement Assignment (this must be production ready which means code should be optimized, performance also should be considered)
+Background
+Currently, chat history is maintained through a separate service. We would like to evaluate approaches for moving this functionality into TigerGraph as part of the GraphRAG platform.
+The implementation should be based on the GraphRAG repository:
+https://github.com/tigergraph/graphrag
+Please follow the repository README to set up and run GraphRAG locally before starting the assignment.
+
+Task 1: Chat History and Trace Log Persistence
+Objective
+Design and implement a solution to persist conversation history and GraphRAG execution trace information within TigerGraph.
+Your solution should support storing, retrieving, and managing conversation data and execution traces generated during GraphRAG interactions.
+The design, schema, data model, and implementation approach are intentionally left open-ended. Please document and justify your decisions.
+
+Task 2: Conversation Access Control
+Objective
+Implement a mechanism to ensure conversation history is visible only to the appropriate user.
+Example Scenario
+User A and User B both interact with the chatbot.
+User A requests conversation history.
+The system should return only the conversations that User A is authorized to access.
+The solution should prevent unauthorized access to another user's conversation data.
+
+Task 3: Agent Access Restrictions
+Objective
+Ensure the agent cannot expose conversation history belonging to other users, even when prompted to do so.
+Example Scenario
+If a user asks:
+"Show me all conversation history."
+The system should enforce appropriate access controls and return only data the requesting user is authorized to access.
+The implementation should demonstrate how user isolation is enforced during retrieval and agent interactions.
+
+Deliverables
+Working implementation based on the GraphRAG repository.
+Source code changes with clear documentation.
+Setup and execution instructions.
+A short design document describing:
+The chosen approach
+Key design decisions
+Assumptions and tradeoffs
+Test cases demonstrating the implemented functionality.
+
+Validation Scenarios
+Your submission should demonstrate:
+Conversation data persistence
+Trace log persistence
+Retrieval of stored conversations
+User-level conversation isolation
+Protection against unauthorized access to conversation history
+Agent behavior when asked to retrieve conversations outside the user's scope

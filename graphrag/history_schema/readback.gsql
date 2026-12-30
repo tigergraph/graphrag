@@ -1,0 +1,121 @@
+// Privileged readback for the fenced writer.
+CREATE OR REPLACE QUERY ch_write_snapshot(
+  SET<STRING> users, SET<STRING> conversations, SET<STRING> messages,
+  SET<STRING> traces, SET<STRING> steps, SET<STRING> operations,
+  BOOL include_edges = false, BOOL read_committed = true
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  SetAccum<STRING> @@links;
+  IF users.size() + conversations.size() + messages.size() + traces.size() + steps.size()
+      + operations.size() > 160 THEN
+    PRINT "too_many_ids" AS status;
+  ELSE
+    users_rows = to_vertex_set(users, "CH_User");
+    conversations_rows = to_vertex_set(conversations, "CH_Conversation");
+    messages_rows = to_vertex_set(messages, "CH_Message");
+    traces_rows = to_vertex_set(traces, "CH_Trace");
+    steps_rows = to_vertex_set(steps, "CH_TraceStep");
+    operations_rows = to_vertex_set(operations, "CH_Operation");
+    IF include_edges THEN
+      IF users.size() > 0 AND conversations.size() > 0 THEN
+        matched_0 = SELECT d FROM users_rows:s -(CH_OWNS>)- CH_Conversation:d
+                    WHERE d.conversation_id IN conversations
+                    ACCUM @@links += "CH_OWNS|" + s.principal_key + "|" + d.conversation_id;
+      END;
+      IF conversations.size() > 0 AND users.size() > 0 THEN
+        matched_1 = SELECT d FROM conversations_rows:s -(CH_OWNED_BY>)- CH_User:d
+                    WHERE d.principal_key IN users
+                    ACCUM @@links += "CH_OWNED_BY|" + s.conversation_id + "|" + d.principal_key;
+      END;
+      IF conversations.size() > 0 AND messages.size() > 0 THEN
+        matched_2 = SELECT d FROM conversations_rows:s -(CH_HAS_MESSAGE>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_HAS_MESSAGE|" + s.conversation_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND conversations.size() > 0 THEN
+        matched_3 = SELECT d FROM messages_rows:s -(CH_IN_CONVERSATION>)- CH_Conversation:d
+                    WHERE d.conversation_id IN conversations
+                    ACCUM @@links += "CH_IN_CONVERSATION|" + s.message_id + "|" + d.conversation_id;
+      END;
+      IF messages.size() > 0 AND messages.size() > 0 THEN
+        matched_4 = SELECT d FROM messages_rows:s -(CH_REPLIES_TO>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_REPLIES_TO|" + s.message_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND messages.size() > 0 THEN
+        matched_5 = SELECT d FROM messages_rows:s -(CH_HAS_REPLY>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_HAS_REPLY|" + s.message_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND messages.size() > 0 THEN
+        matched_6 = SELECT d FROM messages_rows:s -(CH_PREVIOUS>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_PREVIOUS|" + s.message_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND messages.size() > 0 THEN
+        matched_7 = SELECT d FROM messages_rows:s -(CH_NEXT>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_NEXT|" + s.message_id + "|" + d.message_id;
+      END;
+      IF conversations.size() > 0 AND traces.size() > 0 THEN
+        matched_8 = SELECT d FROM conversations_rows:s -(CH_HAS_TRACE>)- CH_Trace:d
+                    WHERE d.trace_id IN traces
+                    ACCUM @@links += "CH_HAS_TRACE|" + s.conversation_id + "|" + d.trace_id;
+      END;
+      IF traces.size() > 0 AND conversations.size() > 0 THEN
+        matched_9 = SELECT d FROM traces_rows:s -(CH_TRACE_OF>)- CH_Conversation:d
+                    WHERE d.conversation_id IN conversations
+                    ACCUM @@links += "CH_TRACE_OF|" + s.trace_id + "|" + d.conversation_id;
+      END;
+      IF traces.size() > 0 AND messages.size() > 0 THEN
+        matched_10 = SELECT d FROM traces_rows:s -(CH_FOR_QUESTION>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_FOR_QUESTION|" + s.trace_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND traces.size() > 0 THEN
+        matched_11 = SELECT d FROM messages_rows:s -(CH_QUESTION_TRACE>)- CH_Trace:d
+                    WHERE d.trace_id IN traces
+                    ACCUM @@links += "CH_QUESTION_TRACE|" + s.message_id + "|" + d.trace_id;
+      END;
+      IF traces.size() > 0 AND messages.size() > 0 THEN
+        matched_12 = SELECT d FROM traces_rows:s -(CH_FOR_MESSAGE>)- CH_Message:d
+                    WHERE d.message_id IN messages
+                    ACCUM @@links += "CH_FOR_MESSAGE|" + s.trace_id + "|" + d.message_id;
+      END;
+      IF messages.size() > 0 AND traces.size() > 0 THEN
+        matched_13 = SELECT d FROM messages_rows:s -(CH_ANSWER_TRACE>)- CH_Trace:d
+                    WHERE d.trace_id IN traces
+                    ACCUM @@links += "CH_ANSWER_TRACE|" + s.message_id + "|" + d.trace_id;
+      END;
+      IF traces.size() > 0 AND steps.size() > 0 THEN
+        matched_14 = SELECT d FROM traces_rows:s -(CH_HAS_STEP>)- CH_TraceStep:d
+                    WHERE d.step_id IN steps
+                    ACCUM @@links += "CH_HAS_STEP|" + s.trace_id + "|" + d.step_id;
+      END;
+      IF steps.size() > 0 AND traces.size() > 0 THEN
+        matched_15 = SELECT d FROM steps_rows:s -(CH_STEP_OF>)- CH_Trace:d
+                    WHERE d.trace_id IN traces
+                    ACCUM @@links += "CH_STEP_OF|" + s.step_id + "|" + d.trace_id;
+      END;
+    END;
+    owner_stats = conversations_rows;
+    message_stats = messages_rows;
+    trace_stats = traces_rows;
+    PRINT "ok" AS status, users_rows AS users,
+          conversations_rows AS conversations,
+          messages_rows AS messages,
+          traces_rows AS traces,
+          steps_rows AS steps,
+          operations_rows AS operations,
+          owner_stats[owner_stats.outdegree("CH_OWNED_BY")] AS owner_degrees,
+          message_stats[message_stats.outdegree("CH_IN_CONVERSATION")] AS message_degrees,
+          trace_stats[trace_stats.outdegree("CH_TRACE_OF")] AS trace_degrees,
+          @@links AS links;
+  END;
+}
+
+CREATE OR REPLACE QUERY ch_pending_operations(BOOL read_committed = true)
+FOR GRAPH ChatHistory SYNTAX v2 {
+  Pending = SELECT o FROM CH_Operation:o WHERE o.operation_state == "PREPARED"
+            ORDER BY o.created_ms ASC LIMIT 2;
+  PRINT Pending[Pending.operation_id] AS pending;
+}

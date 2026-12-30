@@ -27,6 +27,7 @@ import logging
 import time
 
 from common.llm_services.base_llm import get_collected_usage
+from history.diagnostics import observe, retrieval_count
 from common.py_schemas import StepResult
 from common.utils.retrieval_stats import retrieved_entries
 from tools import tool_registry as registry
@@ -195,6 +196,9 @@ def _run_step(step, args, ctx, results, traces):
     t0 = time.time()
     out = registry.run(step.tool, args, ctx)
     duration = round(time.time() - t0, 3)
+    step_usage = _usage_since(usage_start)
+    observe("tool", duration, kind="tool", usage=step_usage, tool=step.tool,
+            ok=bool(out.get("ok")), retrieved=retrieval_count(out.get("context")))
     results[step.id] = StepResult(
         step_id=step.id,
         ok=bool(out.get("ok")),
@@ -225,7 +229,7 @@ def _run_step(step, args, ctx, results, traces):
         "input": trace_input,
         "output": trace_output,
         "rationale": step.rationale or "",
-        "usage": _usage_since(usage_start),
+        "usage": step_usage,
     })
 
 

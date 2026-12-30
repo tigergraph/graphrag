@@ -1,0 +1,85 @@
+CREATE OR REPLACE QUERY ch_get_context(
+  STRING principal_key, SET<STRING> graph_keys, STRING conversation_id,
+  STRING branch_message_id = "",
+  BOOL read_committed = true
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  TYPEDEF TUPLE<STRING question_id, STRING answer_id, STRING query_text,
+                STRING response_text, UINT create_ms, UINT update_ms> Pair;
+  SetAccum<STRING> @@conversation_ids, @@message_ids, @@seen_questions;
+  MaxAccum<STRING> @@tail_id;
+  MaxAccum<UINT> @@last_seq;
+  ListAccum<Pair> @@newest, @@pairs;
+  STRING status = "not_found";
+  INT scanned = 0;
+
+  @@conversation_ids += conversation_id;
+  Seed = to_vertex_set(@@conversation_ids, "CH_Conversation");
+  Authorized = SELECT c FROM Seed:c -(CH_OWNED_BY>)- CH_User:u
+               WHERE u.principal_key == principal_key AND c.owner_key == principal_key
+                 AND c.outdegree("CH_OWNED_BY") == 1 AND c.lifecycle_state == "ACTIVE"
+                 AND c.deleted_ms == 0 AND c.graph_key IN graph_keys
+               ACCUM @@tail_id += c.tail_message_id, @@last_seq += c.last_seq;
+  IF Authorized.size() == 1 THEN
+    STRING anchor_id = branch_message_id;
+    IF anchor_id == "" THEN anchor_id = @@tail_id; END;
+    IF anchor_id == "" AND @@last_seq == 0 THEN
+      status = "ok";
+    ELSE
+      @@message_ids += anchor_id;
+      Anchor = to_vertex_set(@@message_ids, "CH_Message");
+      Current = SELECT m FROM Anchor:m -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                WHERE m.conversation_id == conversation_id
+                  AND c.conversation_id == conversation_id
+                  AND m.outdegree("CH_IN_CONVERSATION") == 1 AND m.sequence_no > 0
+                  AND m.sequence_no <= @@last_seq
+                  AND (branch_message_id != "" OR m.sequence_no == @@last_seq);
+      IF Current.size() == 1 THEN
+        status = "ok";
+      END;
+      WHILE Current.size() == 1 AND scanned < 64 AND @@newest.size() < 4 DO
+        Member = SELECT m FROM Current:m -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                 WHERE c.conversation_id == conversation_id;
+        IF Member.size() == 0 THEN
+          status = "inconsistent_data";
+          BREAK;
+        END;
+        MatchPair = SELECT q
+                    FROM Member:a -(CH_REPLIES_TO>)- CH_Message:q
+                                  -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                    WHERE a.role_name == "system" AND a.outdegree("CH_REPLIES_TO") == 1
+                      AND c.conversation_id == conversation_id
+                      AND q.role_name == "user" AND q.outdegree("CH_IN_CONVERSATION") == 1
+                      AND q.conversation_id == conversation_id AND q.sequence_no > 0
+                      AND q.sequence_no < a.sequence_no AND a.parent_id == q.message_id
+                      AND a.turn_key != "" AND a.turn_key == q.turn_key
+                      AND (q.turn_state == "SUCCEEDED" OR q.turn_state == "LEGACY")
+                      AND NOT (q.message_id IN @@seen_questions)
+                    ACCUM @@seen_questions += q.message_id,
+                          @@newest += Pair(q.message_id, a.message_id, q.content_text,
+                                           a.content_text, a.created_ms, a.updated_ms);
+        scanned = scanned + 1;
+        IF branch_message_id == "" THEN
+          Current = SELECT p FROM Member:m -(CH_PREVIOUS>)- CH_Message:p
+                    WHERE m.outdegree("CH_PREVIOUS") == 1
+                      AND p.conversation_id == conversation_id
+                      AND p.outdegree("CH_IN_CONVERSATION") == 1
+                      AND p.sequence_no > 0 AND p.sequence_no < m.sequence_no;
+        ELSE
+          Current = SELECT p FROM Member:m -(CH_REPLIES_TO>)- CH_Message:p
+                    WHERE m.outdegree("CH_REPLIES_TO") == 1 AND m.parent_id == p.message_id
+                      AND p.conversation_id == conversation_id
+                      AND p.outdegree("CH_IN_CONVERSATION") == 1
+                      AND p.sequence_no > 0 AND p.sequence_no < m.sequence_no;
+        END;
+      END;
+    END;
+  END;
+  IF status == "ok" THEN
+    INT index = @@newest.size() - 1;
+    WHILE index >= 0 DO
+      @@pairs += @@newest.get(index);
+      index = index - 1;
+    END;
+  END;
+  PRINT status, @@pairs AS pairs;
+}

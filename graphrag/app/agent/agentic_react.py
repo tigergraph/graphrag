@@ -35,6 +35,7 @@ from langchain_core.output_parsers import PydanticOutputParser
 from agent.agentic_executor import cap_for_trace, retrieved_chunk_ids, _usage_since
 from agent.conversation_window import recent_conversation
 from common.llm_services.base_llm import get_collected_usage
+from history.diagnostics import observe, private_trace_enabled, retrieval_count, trace_engine
 from common.py_schemas import GraphRAGAnswerOutput, GraphRAGResponse
 from tools import tool_registry as registry
 
@@ -61,6 +62,7 @@ def _tool_label(name: str) -> str:
 def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
     """Run the free tool-calling loop for one question and return a response."""
     emit = ctx.emit
+    trace_engine("react")
     _cfg = ctx.graphrag_cfg or {}
     max_iters = int(_cfg.get("agent_max_iterations", MAX_ITERATIONS))
 
@@ -122,12 +124,19 @@ def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
         try:
             resp = llm.invoke_with_tools(messages, tools, caller_name=f"react_iter_{i}")
         except Exception as exc:
+            if private_trace_enabled():
+                observe("react_iteration", time.time() - t0, kind="model", usage=_usage_since(usage_start), ok=False)
+                logger.warning("Reactive model iteration failed")
+                raise
             logger.warning(f"react iter {i} llm failed: {exc}")
             break
         iter_dur = round(time.time() - t0, 3)
         messages.append(resp)
 
         tool_calls = list(getattr(resp, "tool_calls", []) or [])
+        if private_trace_enabled():
+            observe("react_iteration" if tool_calls else "answer", iter_dur,
+                    kind="model" if tool_calls else "answer", usage=_usage_since(usage_start), ok=True)
         ai_text = (resp.content if isinstance(resp.content, str) else
                    "".join(c.get("text", "") for c in (resp.content or []) if isinstance(c, dict)))
 
@@ -154,9 +163,13 @@ def run_react(ctx, llm, question, conversation=None) -> GraphRAGResponse:
             args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", {})
             tc_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
             emit(_tool_label(name))
+            tool_usage_start = len(get_collected_usage() or [])
             tool_t0 = time.time()
             out = registry.run(name or "", args or {}, ctx)
             tool_dur = round(time.time() - tool_t0, 3)
+            if private_trace_enabled():
+                observe("tool", tool_dur, kind="tool", tool=name or "unknown", ok=bool(out.get("ok")),
+                        usage=_usage_since(tool_usage_start), retrieved=retrieval_count(out.get("context")))
             # Feed the FULL tool result to the model so it reasons and answers
             # on complete context (retrieval size is bounded by max_results).
             # The trace records only summaries and chunk ids (below), never the

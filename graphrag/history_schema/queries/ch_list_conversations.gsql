@@ -1,0 +1,35 @@
+CREATE OR REPLACE QUERY ch_list_conversations(
+  STRING principal_key, SET<STRING> graph_keys,
+  INT page_size = 25, UINT before_updated_ms = 0, STRING before_id = "",
+  BOOL read_committed = true
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  SetAccum<STRING> @@principal_ids;
+  SetAccum<VERTEX<CH_Conversation>> @@empty;
+  Rows = @@empty;
+  STRING status = "invalid_argument";
+  BOOL has_more = false;
+
+  IF page_size >= 1 AND page_size <= 100 AND
+     ((before_updated_ms == 0 AND before_id == "") OR
+      (before_updated_ms > 0 AND before_id != "")) THEN
+    status = "ok";
+    @@principal_ids += principal_key;
+    Owners = to_vertex_set(@@principal_ids, "CH_User");
+    INT probe_size = page_size + 1;
+    Candidates = SELECT c FROM Owners:u -(CH_OWNS>)- CH_Conversation:c
+                 WHERE c.owner_key == principal_key AND c.outdegree("CH_OWNED_BY") == 1
+                   AND c.lifecycle_state == "ACTIVE" AND c.deleted_ms == 0
+                   AND c.graph_key IN graph_keys
+                   AND (before_id == "" OR c.updated_ms < before_updated_ms OR
+                       (c.updated_ms == before_updated_ms AND c.conversation_id < before_id))
+                 ORDER BY c.updated_ms DESC, c.conversation_id DESC
+                 LIMIT probe_size;
+    has_more = Candidates.size() > page_size;
+    Rows = SELECT c FROM Candidates:c
+           ORDER BY c.updated_ms DESC, c.conversation_id DESC LIMIT page_size;
+  END;
+
+  PRINT status, has_more,
+    Rows[Rows.conversation_id, Rows.graph_key, Rows.graph_name, Rows.display_title,
+         Rows.created_ms, Rows.updated_ms] AS conversations;
+}

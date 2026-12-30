@@ -1,0 +1,59 @@
+{
+  "graph": "ChStageProbe",
+  "operation_id": "bb3bc391-36b5-5891-bdb2-da935937ff7f",
+  "conversation_id": "ce5960f2-2d61-4e17-8d9c-1102b7ddf1f9",
+  "validation": {
+    "rejected_inputs": 7,
+    "missing_edge": {
+      "http": 200,
+      "error": false,
+      "accepted_edges": 0
+    },
+    "missing_update_http": 200,
+    "placeholder_absent": true
+  },
+  "partial_step_count": 0,
+  "partial_forward_links": 12,
+  "lost_acks": [
+    "partial vertex write",
+    "single vertex publication"
+  ],
+  "durable_receipt": {
+    "operation_state": "COMMITTED",
+    "plan_cleared": true
+  },
+  "reader_responses": {
+    "ch_list_conversations": {
+      "hidden": 49,
+      "complete": 40,
+      "out_of_order": 0
+    },
+    "ch_get_messages": {
+      "hidden": 48,
+      "complete": 41,
+      "out_of_order": 0
+    },
+    "ch_get_context": {
+      "hidden": 48,
+      "complete": 41,
+      "out_of_order": 0
+    },
+    "ch_get_trace": {
+      "hidden": 48,
+      "complete": 39,
+      "out_of_order": 1
+    }
+  },
+  "active_revisions": [
+    1,
+    2
+  ],
+  "deleted_revision": 3,
+  "phase3a_reads_hidden_during_restage": 4,
+  "phase3a_reads_hidden_after_deletion": 4,
+  "late_completion_denied_twice": true,
+  "late_answer_absent": true,
+  "equivalent_reservation_replayed": true,
+  "conflicting_reservation_denied": true,
+  "no_grant_journal_read_denied": true
+}

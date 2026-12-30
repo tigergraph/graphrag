@@ -1,0 +1,4 @@
+ARG PHASE5_UI_BASE=node:23.7-slim
+FROM ${PHASE5_UI_BASE}
+COPY graphrag-ui /app
+RUN pnpm run build

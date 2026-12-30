@@ -1,0 +1,53 @@
+services:
+  graphrag:
+    image: graphrag-fork/graphrag:${PHASE15_TAG:?Set PHASE15_TAG}
+    container_name: tgdev-graphrag
+    build:
+      context: ${PHASE15_SOURCE:-./tests/history/dev_stack/source}
+      dockerfile: graphrag/Dockerfile
+      labels:
+        org.opencontainers.image.revision: ${PHASE15_REV:?Set PHASE15_REV}
+    ports: !override ["127.0.0.1:18000:8000"]
+    volumes: !override
+      - ./tests/history/dev_stack/runtime/configs:/code/configs
+      - traces:/code/trace_logs
+  graphrag-ecc:
+    image: graphrag-fork/graphrag-ecc:${PHASE15_TAG:?Set PHASE15_TAG}
+    container_name: tgdev-graphrag-ecc
+    build:
+      context: ${PHASE15_SOURCE:-./tests/history/dev_stack/source}
+      dockerfile: ecc/Dockerfile
+      labels:
+        org.opencontainers.image.revision: ${PHASE15_REV:?Set PHASE15_REV}
+    ports: !override ["127.0.0.1:18001:8001"]
+    volumes: !override
+      - ./tests/history/dev_stack/runtime/configs:/code/configs
+  chat-history:
+    image: graphrag-fork/chat-history:${PHASE15_TAG:?Set PHASE15_TAG}
+    container_name: tgdev-chat-history
+    build:
+      context: ${PHASE15_SOURCE:-./tests/history/dev_stack/source}/chat-history
+      labels:
+        org.opencontainers.image.revision: ${PHASE15_REV:?Set PHASE15_REV}
+    ports: !reset []
+    volumes: !override
+      - ./tests/history/dev_stack/runtime/configs:/configs
+      - history:/data
+  graphrag-ui:
+    image: graphrag-fork/graphrag-ui:${PHASE15_TAG:?Set PHASE15_TAG}
+    container_name: tgdev-graphrag-ui
+    build:
+      context: ${PHASE15_SOURCE:-./tests/history/dev_stack/source}/graphrag-ui
+      additional_contexts:
+        repo: ${PHASE15_SOURCE:-./tests/history/dev_stack/source}
+      labels:
+        org.opencontainers.image.revision: ${PHASE15_REV:?Set PHASE15_REV}
+    ports: !override ["127.0.0.1:13000:3000"]
+  nginx:
+    container_name: tgdev-nginx
+    ports: !override ["127.0.0.1:18080:80"]
+    volumes: !override
+      - ./tests/history/dev_stack/runtime/configs/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+volumes:
+  history:
+  traces:

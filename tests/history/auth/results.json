@@ -1,0 +1,132 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase7-b4bda957a812-2cf9f793a9d3",
+    "image_id": "sha256:efb7819ad1dec76ae1334eccef895930ec7effe2d670e9bbdf495f6da9499991",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "2cf9f793a9d37193cd19caafe1289f05c883ab6051f9b95382aaafc6cc45ff47"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase7-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:6b70909a34e178b85beff7a677832d5e705f7dc7965ef8dc02e3af05a7db6632",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "authenticated_roles": [
+        "observer A",
+        "observer B",
+        "knowledge graph admin",
+        "global superuser"
+      ],
+      "owner_checks": [
+        "HTTP create and recall",
+        "shared request key scoped to two owners",
+        "feedback readback",
+        "superuser own answered and answerless trace"
+      ],
+      "foreign_owner": {
+        "user_list": 404,
+        "messages": 404,
+        "chat": 404,
+        "feedback": 404,
+        "delete": 404,
+        "websocket": 1008,
+        "feedback_report_excludes_foreign": true
+      },
+      "trace_denials": {
+        "owner_observer": 403,
+        "owner_graph_admin": 403,
+        "foreign_superuser_answer_and_question": 404,
+        "answered_question_id": 404
+      },
+      "replay_and_binding": {
+        "unchanged_http_ws_replay": true,
+        "changed_payload": 409,
+        "foreign_message_feedback": 404,
+        "user_message_feedback": 404,
+        "wrong_authorized_graph_http": 404,
+        "wrong_authorized_graph_ws": 1008
+      },
+      "cursor": {
+        "valid_pages": 200,
+        "tampered_empty_cross_owner_room_and_type": 400
+      },
+      "identity": {
+        "ambiguous_header": 401,
+        "wrong_password": 401,
+        "bad_token": 401,
+        "secret_owner": 200,
+        "cross_site": 403,
+        "metrics_without_fixture_ids": true
+      },
+      "private_config_absent": true,
+      "private_graph": {
+        "reserved_graph_http": 404,
+        "reserved_graph_ws": 1008,
+        "target_overrides": 403
+      },
+      "enrollment": {
+        "retired_account": 401,
+        "retired_graph": 404,
+        "replacement_account_or_graph": 404,
+        "stale_socket": 1008,
+        "reused_principal_different_generation": 503
+      },
+      "expired_bearer": {
+        "initial": 200,
+        "after_expiry": 401,
+        "socket_after_expiry": 1008
+      },
+      "revoked_grant": {
+        "read_delete": 404,
+        "open_socket": 1008
+      },
+      "revoked_basic": {
+        "login_delete": 401,
+        "open_socket": 1008
+      },
+      "denial_and_replay_window": {
+        "additional_writes": 0,
+        "additional_agent_calls": 0,
+        "unchanged_vertices": {
+          "CH_User": 4,
+          "CH_Conversation": 5,
+          "CH_Message": 14,
+          "CH_Trace": 8,
+          "CH_TraceStep": 8,
+          "CH_Operation": 17
+        },
+        "unchanged_links": 134,
+        "pending": 0
+      },
+      "delete": {
+        "owner_and_replay": 200,
+        "deleted_read_turn_and_feedback_replay": 404
+      },
+      "receipt": {
+        "root_answer": "24609830-66c1-5d81-b04c-d477e4ed5373",
+        "root_question": "6ab1ea5a-a304-52de-9985-52b72db0c17a",
+        "deleted": "b0e0f001-f43f-5dd9-8aaa-a6d2b2d3a622",
+        "other": "fdfb30f1-5ed4-5237-b173-f37167cd833b",
+        "active": "fb533b16-ff2f-5933-af5f-2b7482447dea"
+      }
+    },
+    "restart": {
+      "owner_read": true,
+      "deleted_hidden": true,
+      "foreign_denied": true,
+      "protected_trace_and_answerless": true
+    },
+    "legacy": {
+      "websocket_and_http": true,
+      "sqlite_history": true,
+      "trace_files": true,
+      "owner_scoped_report": true,
+      "foreign_append_feedback_delete_denied": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

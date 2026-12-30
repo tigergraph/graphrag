@@ -7,6 +7,7 @@ from agent.agent_graph import TigerGraphAgentGraph
 from agent.Q import Q
 from fastapi import WebSocket
 from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
+from history.diagnostics import observe, private_trace_enabled, retrieval_count, trace_engine
 
 from common.config import get_embedding_service, get_embedding_store, llm_config, get_completion_config, get_chat_config, get_llm_service
 from common.embeddings.base_embedding_store import EmbeddingStore
@@ -107,6 +108,7 @@ class TigerGraphAgent:
         # trace log can show how far execution got before the error (GML-2136).
         agent_steps = []
         self._last_agent_steps = None
+        trace_engine("classic")
 
         try:
             LogWriter.info(f"request_id={req_id_cv.get()} ENTRY question_for_agent")
@@ -224,6 +226,10 @@ class TigerGraphAgent:
                             ],
                         },
                     })
+                    if private_trace_enabled():
+                        observe(key, step_duration, usage=agent_steps[-1]["usage"],
+                                retrieved=retrieval_count(value.get("context")) if key == "supportai" else None,
+                                method=value.get("chosen_retriever") or value.get("lookup_source"))
                     # Reset the collector for the next node.
                     start_usage_collection()
 
@@ -262,7 +268,8 @@ class TigerGraphAgent:
             self._last_agent_steps = agent_steps
             import traceback
 
-            traceback.print_exc()
+            if not private_trace_enabled():
+                traceback.print_exc()
             raise e
         finally:
             # Clear the per-request LLM usage bucket so it can't leak into the
@@ -291,9 +298,16 @@ def make_agent(graphname, conn, use_cypher, ws: WebSocket = None, supportai_retr
     (classic) agent carries an ``engine_note`` describing the downgrade so the
     caller can surface it to the user.
     """
-    from common.config import get_agent_mode
+    from common.config import get_agent_mode, get_graphrag_config
+    from history.agent_access import current
+    from history.knowledge import private_mode
+    from history.access import invalid_graph_target
     from common.llm_services.capabilities import supports_tool_calling
 
+    grant = current()
+    if private_mode() and (invalid_graph_target(graphname) or not graphname or conn.graphname != graphname
+                           or grant is not None and graphname != grant.graph):
+        raise ValueError("Knowledge graph unavailable")
     llm_provider = get_llm_service(get_chat_config(graphname))
     chat_config = llm_provider.config
 
@@ -308,8 +322,15 @@ def make_agent(graphname, conn, use_cypher, ws: WebSocket = None, supportai_retr
         f"prompt_path={chat_config.get('prompt_path', 'unknown')}"
     )
 
+    if grant and grant.history_only:
+        from agent.history_reader import HistoryReader
+        from agent.agentic_agent import _resolve_style
+        style = (_resolve_style(agent_style, get_graphrag_config(graphname).get("agent_style", "planned"))
+                 if agentic else "classic")
+        return HistoryReader(grant, llm_provider, style, ws)
+
     embedding_service = get_embedding_service()
-    embedding_store = get_embedding_store()
+    embedding_store = get_embedding_store(graphname) if private_mode() else get_embedding_store()
 
     if agentic:
         from agent.agentic_agent import AgenticAgent

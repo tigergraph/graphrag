@@ -1,0 +1,290 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase9a-after-b4bda957a812-25aa0a2b9f40",
+    "image_id": "sha256:14db8db515d8c01fc9a4c21f58f9c18ef1d5efb8df39eea51b6cc31a449139c9",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "25aa0a2b9f4090df40b8801ce06b3efd5f0ea6153853de6b0370aa77a3c6f34c"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "global_twenty": {
+        "operations": 20,
+        "workers": 20,
+        "successful_per_second": 0.652,
+        "wall_seconds": 30.671,
+        "durable_stages_overlapping": 1,
+        "round_trips": {
+          "ch_write_snapshot": 270,
+          "ChatHistory": 140,
+          "ch_get_trace": 127
+        },
+        "timings": {
+          "coordinator_wait": {
+            "p50_ms": 14271.33,
+            "p95_ms": 27825.48,
+            "p99_ms": 29226.03
+          },
+          "journal_reserve": {
+            "p50_ms": 17.16,
+            "p95_ms": 34.63,
+            "p99_ms": 35.82
+          },
+          "marker": {
+            "p50_ms": 17.23,
+            "p95_ms": 28.74,
+            "p99_ms": 38.41
+          },
+          "materialization": {
+            "p50_ms": 37.14,
+            "p95_ms": 58.6,
+            "p99_ms": 98.65
+          },
+          "verification": {
+            "p50_ms": 521.62,
+            "p95_ms": 1381.65,
+            "p99_ms": 1386.45
+          },
+          "publication": {
+            "p50_ms": 17.44,
+            "p95_ms": 29.67,
+            "p99_ms": 31.89
+          },
+          "trace_visibility": {
+            "p50_ms": 832.78,
+            "p95_ms": 1329.02,
+            "p99_ms": 1351.11
+          },
+          "journal_receipt": {
+            "p50_ms": 18.06,
+            "p95_ms": 35.65,
+            "p99_ms": 36.63
+          },
+          "coordinator_hold": {
+            "p50_ms": 1502.38,
+            "p95_ms": 1771.55,
+            "p99_ms": 1877.41
+          },
+          "end_to_end": {
+            "p50_ms": 15785.53,
+            "p95_ms": 29264.73,
+            "p99_ms": 30668.0
+          },
+          "service_latency": {
+            "p50_ms": 15779.39,
+            "p95_ms": 29250.79,
+            "p99_ms": 30654.35
+          }
+        }
+      },
+      "global_four": {
+        "operations": 20,
+        "workers": 4,
+        "successful_per_second": 0.679,
+        "wall_seconds": 29.476,
+        "durable_stages_overlapping": 1,
+        "round_trips": {
+          "ch_write_snapshot": 270,
+          "ChatHistory": 140,
+          "ch_get_trace": 116
+        },
+        "timings": {
+          "coordinator_wait": {
+            "p50_ms": 4358.86,
+            "p95_ms": 4849.51,
+            "p99_ms": 4891.86
+          },
+          "journal_reserve": {
+            "p50_ms": 18.85,
+            "p95_ms": 33.08,
+            "p99_ms": 39.47
+          },
+          "marker": {
+            "p50_ms": 20.32,
+            "p95_ms": 31.99,
+            "p99_ms": 35.23
+          },
+          "materialization": {
+            "p50_ms": 42.41,
+            "p95_ms": 64.62,
+            "p99_ms": 79.1
+          },
+          "verification": {
+            "p50_ms": 684.62,
+            "p95_ms": 1389.24,
+            "p99_ms": 1589.86
+          },
+          "publication": {
+            "p50_ms": 21.57,
+            "p95_ms": 59.11,
+            "p99_ms": 59.39
+          },
+          "trace_visibility": {
+            "p50_ms": 668.75,
+            "p95_ms": 1052.99,
+            "p99_ms": 1205.92
+          },
+          "journal_receipt": {
+            "p50_ms": 20.63,
+            "p95_ms": 37.66,
+            "p99_ms": 45.84
+          },
+          "coordinator_hold": {
+            "p50_ms": 1421.27,
+            "p95_ms": 1741.96,
+            "p99_ms": 1795.05
+          },
+          "end_to_end": {
+            "p50_ms": 14799.33,
+            "p95_ms": 28053.94,
+            "p99_ms": 29475.05
+          },
+          "service_latency": {
+            "p50_ms": 5780.27,
+            "p95_ms": 6295.76,
+            "p99_ms": 6423.86
+          }
+        }
+      },
+      "room_lock_four": {
+        "operations": 20,
+        "workers": 4,
+        "successful_per_second": 0.817,
+        "wall_seconds": 24.494,
+        "durable_stages_overlapping": 4,
+        "round_trips": {
+          "ch_write_snapshot": 334,
+          "ChatHistory": 140,
+          "ch_get_trace": 406
+        },
+        "timings": {
+          "coordinator_wait": {
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+          },
+          "journal_reserve": {
+            "p50_ms": 24.26,
+            "p95_ms": 163.07,
+            "p99_ms": 170.72
+          },
+          "marker": {
+            "p50_ms": 24.19,
+            "p95_ms": 59.56,
+            "p99_ms": 161.29
+          },
+          "materialization": {
+            "p50_ms": 53.8,
+            "p95_ms": 147.49,
+            "p99_ms": 148.14
+          },
+          "verification": {
+            "p50_ms": 765.38,
+            "p95_ms": 3263.14,
+            "p99_ms": 4809.58
+          },
+          "publication": {
+            "p50_ms": 24.45,
+            "p95_ms": 41.89,
+            "p99_ms": 52.41
+          },
+          "trace_visibility": {
+            "p50_ms": 3414.0,
+            "p95_ms": 4753.38,
+            "p99_ms": 4761.18
+          },
+          "journal_receipt": {
+            "p50_ms": 21.82,
+            "p95_ms": 91.0,
+            "p99_ms": 95.57
+          },
+          "coordinator_hold": {
+            "p50_ms": 4664.24,
+            "p95_ms": 6285.83,
+            "p99_ms": 6973.65
+          },
+          "end_to_end": {
+            "p50_ms": 14445.41,
+            "p95_ms": 24157.66,
+            "p99_ms": 24493.87
+          },
+          "service_latency": {
+            "p50_ms": 4668.25,
+            "p95_ms": 6289.09,
+            "p99_ms": 6975.35
+          }
+        }
+      },
+      "second_writer_rejected": true,
+      "failure_window": {
+        "verified_published_message_before_receipt": true,
+        "trace_visible_on_first_protected_probe": false,
+        "writing_room_hidden_from_point_read_and_list": true,
+        "unrelated_owner_read_succeeded_under_probe_only_bypass": true,
+        "foreign_room_read_denied": true,
+        "durable_prepared_records": 2,
+        "receipt": {
+          "turns": [
+            {
+              "room": "7910514a-01ae-54a9-a05c-01db56eac153",
+              "trace": "3a42e817-f363-510d-b98f-23cbcb2bef5e",
+              "question": "b98aea58-3b2e-5074-994b-c8dbfc61f994",
+              "key": "2efc4567-b0f5-462f-9f8b-2a7aa300d363",
+              "owner": 0
+            },
+            {
+              "room": "39ffb535-1f93-539c-b125-11b311d117e9",
+              "trace": "e6162e85-5b6c-5794-98d3-50057789e804",
+              "question": "185538ad-0353-573c-ba74-71f251ac8b4f",
+              "key": "8405c553-8304-44c6-8f99-7717144bfa75",
+              "owner": 1
+            }
+          ],
+          "operations": [
+            "2da766e0-7560-5467-a222-5da7d949a059",
+            "3b60b1e0-c8b5-5437-98f0-9897024fd8f7"
+          ]
+        }
+      },
+      "receipt": {
+        "turns": [
+          {
+            "room": "7910514a-01ae-54a9-a05c-01db56eac153",
+            "trace": "3a42e817-f363-510d-b98f-23cbcb2bef5e",
+            "question": "b98aea58-3b2e-5074-994b-c8dbfc61f994",
+            "key": "2efc4567-b0f5-462f-9f8b-2a7aa300d363",
+            "owner": 0
+          },
+          {
+            "room": "39ffb535-1f93-539c-b125-11b311d117e9",
+            "trace": "e6162e85-5b6c-5794-98d3-50057789e804",
+            "question": "185538ad-0353-573c-ba74-71f251ac8b4f",
+            "key": "8405c553-8304-44c6-8f99-7717144bfa75",
+            "owner": 1
+          }
+        ],
+        "operations": [
+          "2da766e0-7560-5467-a222-5da7d949a059",
+          "3b60b1e0-c8b5-5437-98f0-9897024fd8f7"
+        ]
+      }
+    },
+    "restart": {
+      "stock_restart_with_two_prepared": "ambiguous_pending_operations",
+      "dirty_fence_rejected_restart": true,
+      "fixture_operations_repaired": 2,
+      "idempotent_replay_verified": true,
+      "foreign_delete_denied": true,
+      "delete_wins_over_late_finish": true,
+      "pending_after_cleanup": 0
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": false,
+  "existing_container_ids_and_start_times_unchanged": true
+}

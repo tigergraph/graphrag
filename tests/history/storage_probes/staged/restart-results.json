@@ -1,0 +1,13 @@
+{
+  "operation_id": "85ac0712-2106-5012-ba12-300ce6687e78",
+  "conversation_id": "a3775f3a-a1e8-49fd-8ab0-793e11c2de81",
+  "discovered_without_operation_id_argument": true,
+  "journal_survived": true,
+  "writing_marker_survived": true,
+  "recovered_publication": {
+    "status": "published",
+    "revision": 1
+  },
+  "all_reads_hidden_before_recovery": true,
+  "all_reads_complete_after_recovery": true
+}

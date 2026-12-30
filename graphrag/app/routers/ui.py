@@ -26,6 +26,7 @@ import time
 import traceback
 import uuid
 from typing import Annotated
+from urllib.parse import quote, urlsplit
 
 import asyncer
 import httpx
@@ -42,12 +43,25 @@ from fastapi import (
     HTTPException,
     Path,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
 from fastapi.security import HTTPBasicCredentials
+from history.access import invalid_graph_target
+from history.db import StorageError
+from history.diagnostics import METHODS, private_trace_enabled
+from history.integration import (
+    CallerDisconnected,
+    execute_turn,
+    history_http_error,
+    request_key,
+    selected_history,
+    until_disconnected,
+)
+from history.store import HistoryError
 from pyTigerGraph import TigerGraphConnection
 from pyTigerGraph.common.exception import TigerGraphException
 from tools.validation_utils import MapQuestionToSchemaException
@@ -270,10 +284,14 @@ def _get_user_role_details(
     cache_key = (username, pwd_hash)
     now = time.time()
 
-    with _role_cache_lock:
-        cached = _role_cache.get(cache_key)
-        if cached and (now - cached[0]) < _ROLE_CACHE_TTL:
-            return cached[1]
+    # Setup and config actions must not retain revoked privileges in the
+    # private profile. History routes authenticate independently.
+    use_cache = os.getenv("HISTORY_BACKEND", "legacy") == "legacy"
+    if use_cache:
+        with _role_cache_lock:
+            cached = _role_cache.get(cache_key)
+            if cached and (now - cached[0]) < _ROLE_CACHE_TTL:
+                return cached[1]
 
     # Mirror the auth() dispatch — API-token logins build the
     # connection with ``apiToken``; secret logins
@@ -313,8 +331,9 @@ def _get_user_role_details(
             if not resolved:
                 resolved = username
             result = (roles, graph_roles, resolved)
-            with _role_cache_lock:
-                _role_cache[cache_key] = (now, result)
+            if use_cache:
+                with _role_cache_lock:
+                    _role_cache[cache_key] = (now, result)
             return result
         except Exception as exc:
             last_exc = exc
@@ -474,22 +493,43 @@ def _parse_auth_header(authorization: str | None) -> HTTPBasicCredentials:
     )
 
 
-def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
-    """Build the Basic-auth header used when proxying to chat-history.
-
-    Chat-history identifies the caller by the Basic-auth username only
-    (it ignores the password). For sentinel logins
-    (``__graphrag_token__`` / ``__GSQL__secret``) we substitute the
-    TG-resolved username so conversations get stored / fetched under
-    the user's real identity instead of the sentinel string.
-    """
+def _legacy_owner(creds: HTTPBasicCredentials) -> str:
+    # The Go sidecar trusts the proxy's Basic username. Never collapse two
+    # unresolved token or secret logins into one sentinel-owned account.
+    if creds.username not in {_UI_TOKEN_SENTINEL, "__GSQL__secret"}:
+        return creds.username
     try:
         _, _, resolved = _get_user_role_details(creds.username, creds.password)
     except Exception:
-        resolved = creds.username
-    username = resolved or creds.username
+        resolved = None
+    if not resolved or resolved.startswith("__") or ":" in resolved:
+        raise HTTPException(401, "Unable to resolve conversation owner")
+    return resolved
+
+
+def _chat_history_auth_header(creds: HTTPBasicCredentials) -> str:
+    username = _legacy_owner(creds)
     encoded = base64.b64encode(f"{username}:{creds.password}".encode()).decode()
     return f"Basic {encoded}"
+
+
+def _legacy_cid(value: str) -> str:
+    try:
+        if str(uuid.UUID(value)) == value:
+            return value
+    except ValueError:
+        pass
+    raise HTTPException(404, "Conversation not found")
+
+
+async def _legacy_messages(client, conversation_id, headers):
+    url = f"{graphrag_config['chat_history_api']}/conversation/{_legacy_cid(conversation_id)}"
+    response = await client.get(url, headers=headers)
+    response.raise_for_status()
+    rows = response.json()
+    if not rows or any(row.get("conversation_id") != conversation_id for row in rows):
+        raise HTTPException(404, "Conversation not found")
+    return rows
 
 
 def _ecc_auth_header(creds: HTTPBasicCredentials) -> str:
@@ -616,8 +656,24 @@ def ui_basic_auth(
     return graphs, creds
 
 
+def conversation_route_auth(
+    request: Request,
+    creds: Annotated[HTTPBasicCredentials, Depends(ui_creds)],
+):
+    if selected_history(request.app) is not None:
+        return [], creds
+    return ui_basic_auth(creds)
+
+
 @router.post(f"{route_prefix}/ui-login")
-def login(auth: Annotated[list[str], Depends(ui_basic_auth)]):
+async def login(request: Request, auth: Annotated[list[str], Depends(conversation_route_auth)]):
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            return await history.login(request.headers.get("authorization"))
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+
     graphs = auth[0]
     creds = auth[1]
     # Fetch roles + resolved username at login so the frontend doesn't
@@ -626,7 +682,8 @@ def login(auth: Annotated[list[str], Depends(ui_basic_auth)]):
     # (e.g. ``__GSQL__secret``), in which case ``resolved`` is the
     # user the secret belongs to.
     try:
-        global_roles, graph_roles, resolved = _get_user_role_details(
+        global_roles, graph_roles, resolved = await asyncio.to_thread(
+            _get_user_role_details,
             creds.username, creds.password
         )
     except Exception as e:
@@ -751,13 +808,19 @@ def retry_embedding_store_now(
 
 
 @router.get(f"{route_prefix}/list_graphs")
-def list_graphs(auth: Annotated[list[str], Depends(ui_basic_auth)]):
+async def list_graphs(request: Request, auth: Annotated[list[str], Depends(conversation_route_auth)]):
     """Return the live list of graphs the authenticated user has access
     to. UI clients call this on mount to refresh their cached graph
     list, so a graph created or initialized after login (or during a
     session where the init request failed client-side but succeeded
     server-side) becomes visible without re-login.
     """
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            return {"graphs": (await history.login(request.headers.get("authorization")))["graphs"]}
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
     return {"graphs": auth[0]}
 
 
@@ -791,33 +854,57 @@ def schema_reserved_names(
 
 
 @router.post(f"{route_prefix}/feedback")
-def add_feedback(
+async def add_feedback(
+    request: Request,
     message: Message,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
 ):
-    creds = creds[1]
-    try:
-        res = httpx.post(
-            f"{graphrag_config['chat_history_api']}/conversation",
-            json=message.model_dump(),
-            headers={"Authorization": _chat_history_auth_header(creds)},
-        )
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            await history.change_feedback(
+                request.headers.get("authorization"), request_key(request.headers.get("idempotency-key")),
+                message.conversation_id, message.message_id, message.feedback, message.comment or "",
+            )
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+        return {"message": "feedback saved", "message_id": message.message_id}
+
+    headers = {"Authorization": _chat_history_auth_header(creds[1])}
+    async with httpx.AsyncClient() as client:
+        rows = await _legacy_messages(client, message.conversation_id, headers)
+        if not any(row["message_id"] == message.message_id and row["role"] == "system" for row in rows):
+            raise HTTPException(404, "Message not found")
+        res = await client.post(f"{graphrag_config['chat_history_api']}/conversation",
+                                json=message.model_dump(), headers=headers)
         res.raise_for_status()
-    except Exception as e:
-        exc = traceback.format_exc()
-        logger.debug_pii(
-            f"/ui/feedback request_id={req_id_cv.get()} Exception Trace:\n{exc}"
-        )
-        raise e
 
     return {"message": "feedback saved", "message_id": message.message_id}
 
 
 @router.get(route_prefix + "/trace/{message_id}")
-def get_trace_log(
+async def get_trace_log(
+    request: Request,
+    response: Response,
     message_id: str,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
 ):
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            result = await history.trace_for_message(request.headers.get("authorization"), message_id)
+        except (HistoryError, StorageError) as error:
+            failure = history_http_error(error)
+            failure.headers = {**(failure.headers or {}), "Cache-Control": "private, no-store"}
+            if failure.status_code == 404:
+                failure.detail = "Trace log not found"
+            raise failure from None
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    return await asyncio.to_thread(_legacy_trace_log, message_id, creds)
+
+
+def _legacy_trace_log(message_id, creds):
     # Trace logs contain user queries (potentially PII), full LLM responses,
     # internal cypher, schema mappings, and per-call cost.
     # Two layers of access control:
@@ -2694,13 +2781,31 @@ async def serve_image_from_vertex(
 @router.get(route_prefix + "/user/{user_id}")
 async def get_user_conversations(
     user_id: str,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    request: Request,
+    response: Response,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
+    limit: int | None = None,
+    cursor: str | None = None,
 ):
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            records, next_cursor = await history.user_history(
+                request.headers.get("authorization"), user_id, size=limit, cursor=cursor,
+            )
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+        if next_cursor:
+            response.headers["X-History-Next-Cursor"] = next_cursor
+        return records
+
     creds = creds[1]
+    if user_id != _legacy_owner(creds):
+        raise HTTPException(404, "Conversation not found")
     try:
         async with httpx.AsyncClient() as client:
             res = await client.get(
-                f"{graphrag_config['chat_history_api']}/user/{user_id}",
+                f"{graphrag_config['chat_history_api']}/user/{quote(user_id, safe='')}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -2716,8 +2821,16 @@ async def get_user_conversations(
 
 @router.get(route_prefix + "/roles")
 async def get_user_roles(
+    request: Request,
     credentials: Annotated[HTTPBasicCredentials, Depends(ui_creds)]
 ):
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            account = await history.login(request.headers.get("authorization"))
+            return {key: account[key] for key in ("roles", "graph_roles")}
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
     roles, graph_roles, _ = _get_user_role_details(
         credentials.username, credentials.password
     )
@@ -2727,13 +2840,29 @@ async def get_user_roles(
 @router.get(route_prefix + "/conversation/{conversation_id}")
 async def get_conversation_contents(
     conversation_id: str,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    request: Request,
+    response: Response,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
+    limit: int | None = None,
+    cursor: str | None = None,
 ):
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            records, next_cursor = await history.conversation_history(
+                request.headers.get("authorization"), conversation_id, size=limit, cursor=cursor,
+            )
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+        if next_cursor:
+            response.headers["X-History-Next-Cursor"] = next_cursor
+        return records
+
     creds = creds[1]
     try:
         async with httpx.AsyncClient() as client:
             res = await client.get(
-                f"{graphrag_config['chat_history_api']}/conversation/{conversation_id}",
+                f"{graphrag_config['chat_history_api']}/conversation/{_legacy_cid(conversation_id)}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -2748,40 +2877,56 @@ async def get_conversation_contents(
 
 @router.get(route_prefix + "/get_feedback")
 async def get_conversation_feedback(
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    request: Request,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
 ):
-    creds = creds[1]
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            return await history.feedback_report(request.headers.get("authorization"))
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+
+    # The sidecar's aggregate report can include other owners for some
+    # roles. Read the caller's rooms through the owner-scoped API instead.
+    owner = _legacy_owner(creds[1])
+    headers = {"Authorization": _chat_history_auth_header(creds[1])}
+    output = []
     try:
         async with httpx.AsyncClient() as client:
-            res = await client.get(
-                f"{graphrag_config['chat_history_api']}/get_feedback",
-                headers={"Authorization": _chat_history_auth_header(creds)},
-            )
-            res.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        logger.error(f"HTTP error occurred: {e}")
-        raise HTTPException(status_code=e.response.status_code, detail="Failed to fetch feedback")
-    except Exception as e:
-        exc = traceback.format_exc()
-        logger.debug_pii(
-            f"/get_feedback request_id={req_id_cv.get()} Exception Trace:\n{exc}"
-        )
-        raise HTTPException(status_code=500, detail="Internal server error")
-
-    return res.json()
+            rooms = await client.get(f"{graphrag_config['chat_history_api']}/user/{quote(owner, safe='')}",
+                                     headers=headers)
+            rooms.raise_for_status()
+            for room in rooms.json():
+                if room.get("user_id") != owner:
+                    raise HTTPException(403, "Conversation operation denied")
+                output.extend(await _legacy_messages(client, room["conversation_id"], headers))
+    except httpx.HTTPError:
+        raise HTTPException(502, "Failed to fetch feedback") from None
+    return output
 
 
 @router.delete(route_prefix + "/conversation/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    request: Request,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
 ):
     """Delete a conversation and all its messages."""
+    history = selected_history(request.app)
+    if history is not None:
+        try:
+            await history.delete_chat(request.headers.get("authorization"),
+                                      request_key(request.headers.get("idempotency-key")), conversation_id)
+        except (HistoryError, StorageError) as error:
+            raise history_http_error(error) from None
+        return {"message": "Conversation deleted successfully"}
+
     creds = creds[1]
     try:
         async with httpx.AsyncClient() as client:
             res = await client.delete(
-                f"{graphrag_config['chat_history_api']}/conversation/{conversation_id}",
+                f"{graphrag_config['chat_history_api']}/conversation/{_legacy_cid(conversation_id)}",
                 headers={"Authorization": _chat_history_auth_header(creds)},
             )
             res.raise_for_status()
@@ -2806,12 +2951,23 @@ async def emit_progress(agent: TigerGraphAgent, ws: WebSocket):
     while msg != DONE:
         msg = await pop()
         if msg is not None and msg != DONE:
+            if private_trace_enabled() and msg not in {
+                "Thinking", "Planning an approach", "Refining the plan", "Writing the answer",
+                "Looking up the conversation history", "Mapping your question to the graph's schema",
+                "Searching the knowledge graph", "Searching the vector store", "Connecting the pieces",
+            }:
+                msg = "Working on your question"
             message = AgentProgess(
                 content=msg,
                 response_type=ResponseType.PROGRESS,
             )
             if ws:
-                await ws.send_text(message.model_dump_json())
+                try:
+                    await ws.send_text(message.model_dump_json())
+                except (WebSocketDisconnect, OSError):
+                    if private_trace_enabled():
+                        raise CallerDisconnected from None
+                    raise
             else:
                 return message.model_dump_json()
 
@@ -2891,8 +3047,6 @@ async def run_agent(
             # sample Q and emit events
             if ws:
                 tg.create_task(emit_progress(agent, ws))
-            else:
-                emit_progress(agent, ws)
         pmetrics.llm_success_response_total.labels(embedding_service.model_name).inc()
         resp = a_resp.result()
         if ws:
@@ -2903,17 +3057,24 @@ async def run_agent(
             NO_ANSWER
         )
         resp.query_sources = {}
-        resp._error = _trace_error_text(e)
+        resp._error = "agent_failed" if private_trace_enabled() else _trace_error_text(e)
         resp.answered_question = False
         LogWriter.warning(
             f"/{graphname}/ui/chat request_id={req_id_cv.get()} agent execution failed due to MapQuestionToSchemaException"
         )
         pmetrics.llm_query_error_total.labels(embedding_service.model_name).inc()
-        exc = traceback.format_exc()
-        logger.debug_pii(
-            f"/{graphname}/ui/chat request_id={req_id_cv.get()} Exception Trace:\n{exc}"
-        )
+        if not private_trace_enabled():
+            exc = traceback.format_exc()
+            logger.debug_pii(
+                f"/{graphname}/ui/chat request_id={req_id_cv.get()} Exception Trace:\n{exc}"
+            )
     except Exception as e:
+        if private_trace_enabled() and isinstance(_root_error(e), CallerDisconnected):
+            raise CallerDisconnected from None
+        pmetrics.llm_query_error_total.labels(embedding_service.model_name).inc()
+        if private_trace_enabled():
+            resp._error = "agent_failed"
+            return resp
         resp.natural_language_response = _agent_error_text(e, is_superadmin)
         # Preserve the steps the agent completed before failing so the
         # (superuser-only) trace log shows how far it got, and the
@@ -2929,7 +3090,6 @@ async def run_agent(
         logger.debug_pii(
             f"/{graphname}/ui/chat request_id={req_id_cv.get()} Exception Trace:\n{exc}"
         )
-        pmetrics.llm_query_error_total.labels(embedding_service.model_name).inc()
 
     return resp
 
@@ -2952,12 +3112,7 @@ async def load_conversation_history(
     headers = {"Authorization": _chat_history_auth_header(usr_creds)}
     try:
         async with httpx.AsyncClient() as client:
-            res = await client.get(
-                f"{ch}/conversation/{conversation_id}",
-                headers=headers,
-            )
-            res.raise_for_status()
-            conversation_data = res.json()
+            conversation_data = await _legacy_messages(client, conversation_id, headers)
             # Convert conversation messages to the format expected by the agent
             history = []
             for msg in conversation_data:
@@ -2977,11 +3132,8 @@ async def load_conversation_history(
             LogWriter.info(f"Loaded {len(history)} conversation history entries for conversation {conversation_id}")
             return history
             
-    except Exception as e:
-        exc = traceback.format_exc()
-        logger.debug_pii(f"Error loading conversation history for {conversation_id}\nException Trace:\n{exc}")
-        LogWriter.warning(f"Failed to load conversation history for {conversation_id}: {e}")
-        return []
+    except httpx.HTTPError:
+        raise HTTPException(502, "Conversation history is unavailable") from None
 
 
 async def write_message_to_history(
@@ -3067,16 +3219,85 @@ def _select_message_fields(message: Message, include_fields: str | None) -> Mess
     return out
 
 
+def _history_knowledge_config(history):
+    config = db_config.copy()
+    try:
+        configured = urlsplit(config["hostname"])
+        configured_port = configured.port
+        gsql_port = int(config.get("gsPort", 14240))
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(503, "Chat knowledge database configuration is unavailable") from None
+    authority = history.identity.client.base_url
+    if (configured.scheme != "https" or configured.hostname != authority.host
+            or configured.username is not None or configured.password is not None
+            or configured.path not in {"", "/"} or configured.fragment or configured.query
+            or gsql_port != (authority.port or 443)
+            or configured_port not in (None, authority.port or 443)):
+        raise HTTPException(503, "Chat knowledge database does not match the history identity authority")
+    return config
+
+
+def _history_agent(history, graphname, authorization, mode, rag_pattern, websocket=None):
+    config = _history_knowledge_config(history)
+    creds = _parse_auth_header(authorization)
+    auth_args = ({"apiToken": creds.password} if creds.username == _UI_TOKEN_SENTINEL
+                 else {"username": creds.username, "password": creds.password})
+    conn = TigerGraphConnection(host=config["hostname"], graphname=graphname,
+                                gsPort=config.get("gsPort", "14240"),
+                                restppPort=config.get("restppPort", "9000"), **auth_args)
+    conn.customizeHeader(timeout=config.get("default_timeout", 60) * 1000, responseSize=5000000)
+    conn = TigerGraphConnectionProxy(conn, auth_mode="token" if "apiToken" in auth_args else "pwd")
+    return _chat_agent(graphname, conn, use_cypher, mode, rag_pattern, ws=websocket)
+
+
+def _history_engine_selection(mode, pattern):
+    # This descriptor is persisted by BEGIN. Save only recognized menu values.
+    mode = (mode or "").strip().lower()
+    pattern = (pattern or "").strip().lower()
+    return f"{mode if mode in {'classic', 'agentic'} else 'config'}:{pattern if pattern in _AGENT_STYLES | METHODS else 'auto'}"
+
+
+async def _history_query(service, request, graphname, question, mode, pattern, cid, include_fields):
+    _history_knowledge_config(service)
+    authorization = request.headers.get("authorization")
+
+    async def work(messages):
+        agent = await asyncio.to_thread(_history_agent, service, graphname, authorization, mode, pattern)
+        return await run_agent(agent, question, messages, graphname, None)
+
+    async def disconnect():
+        while not await request.is_disconnected():
+            await asyncio.sleep(0.1)
+
+    try:
+        message = await until_disconnected(execute_turn(
+            service, authorization, graphname, request_key(request.headers.get("idempotency-key")),
+            None if not cid or cid == "new" else cid, question,
+            model=get_chat_config(graphname).get("llm_model", "unknown"),
+            engine=_history_engine_selection(mode, pattern), agent_work=work,
+        ), disconnect)
+    except (HistoryError, StorageError) as error:
+        raise history_http_error(error) from None
+    if message is None:
+        return Response(status_code=499)
+    return _select_message_fields(message, include_fields).model_dump_json()
+
+
 @router.get(route_prefix + "/{graphname}/query")
 async def graph_query(
     graphname: ValidGraphName,
-    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(ui_basic_auth)],
+    request: Request,
+    creds: Annotated[tuple[list[str], HTTPBasicCredentials], Depends(conversation_route_auth)],
     q: str | None = None,
     rag_pattern: str | None = None,
     mode: str | None = None,
     conversation_id: str | None = None,
     include_fields: str | None = None,
 ):
+    history = selected_history(request.app)
+    if history is not None:
+        return await _history_query(history, request, graphname, q, mode, rag_pattern, conversation_id, include_fields)
+
     is_superadmin = _is_superadmin(creds[0])
     creds = creds[1]
     auth_header = "Basic " + base64.b64encode(
@@ -3136,7 +3357,7 @@ async def graph_query(
             query_sources=resp.query_sources,
         )
         await write_message_to_history(message, creds)
-        await asyncio.to_thread(_save_trace_log, message.message_id, convo_id, data, resp, elapsed, creds.username)
+        await asyncio.to_thread(_save_trace_log, message.message_id, convo_id, data, resp, elapsed, _legacy_owner(creds))
         prev_id = message.message_id
 
         # reply — trim to the answer envelope unless extra fields were requested
@@ -3148,12 +3369,108 @@ async def graph_query(
         )
         raise e
 
+async def _history_socket(websocket, graphname, mode, pattern, request_ids, first_request_id):
+    await websocket.accept()
+    disconnected = asyncio.Event()
+    frames = asyncio.Queue(maxsize=4)
+    reader = None
+
+    async def receive_frames():
+        try:
+            while True:
+                frames.put_nowait(await websocket.receive_text())
+        except WebSocketDisconnect:
+            pass
+        except asyncio.QueueFull:
+            await websocket.close(code=1008, reason="Too many pending messages")
+        finally:
+            disconnected.set()
+
+    try:
+        service = selected_history(websocket.app)
+        _history_knowledge_config(service)
+        authorization = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        cid = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        initial = request_key(first_request_id) if not cid or cid == "new" else None
+        cid = None if initial is not None else cid
+        admitted_id, socket_scope = await service.authorize_chat(
+            authorization, graphname, cid, first_request_id=initial)
+        await websocket.send_text(json.dumps({"conversation_id": admitted_id}))
+        reader = asyncio.create_task(receive_frames())
+        note_sent = False
+
+        while not disconnected.is_set():
+            frame = await until_disconnected(frames.get(), disconnected.wait)
+            if frame is None:
+                return
+            question, mutation_id = frame, initial
+            try:
+                if request_ids:
+                    payload = json.loads(frame)
+                    if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
+                        raise HistoryError("invalid_text")
+                    question = payload["message"]
+                    if initial and payload.get("request_id", initial) != initial:
+                        raise HistoryError("request_conflict")
+                    mutation_id = payload.get("request_id", initial)
+
+                async def opened(turn):
+                    nonlocal cid, initial
+                    cid, initial = turn.conversation_id, None
+
+                async def work(messages):
+                    nonlocal note_sent
+                    agent = await asyncio.to_thread(
+                        _history_agent, service, graphname, authorization, mode, pattern, websocket,
+                    )
+                    if not note_sent and getattr(agent, "engine_note", None):
+                        await websocket.send_text(json.dumps({"system_note": agent.engine_note}))
+                        note_sent = True
+                    return await run_agent(agent, question, messages, graphname, websocket)
+
+                message = await until_disconnected(execute_turn(
+                    service, authorization, graphname, request_key(mutation_id), cid, question,
+                    model=get_chat_config(graphname).get("llm_model", "unknown"),
+                    engine=_history_engine_selection(mode, pattern), agent_work=work, opened=opened,
+                    socket_scope=socket_scope,
+                ), disconnected.wait)
+                if message is None or disconnected.is_set():
+                    return
+                await websocket.send_text(message.model_dump_json())
+            except json.JSONDecodeError:
+                await websocket.send_text(Message(conversation_id=admitted_id, message_id="",
+                                                  response_type="error", content="Invalid conversation request").model_dump_json())
+            except HistoryError as error:
+                failure = history_http_error(error)
+                if failure.status_code not in {400, 409}:
+                    raise
+                await websocket.send_text(Message(conversation_id=admitted_id, message_id="",
+                                                  response_type="error", content=failure.detail).model_dump_json())
+    except WebSocketDisconnect:
+        pass
+    except (HistoryError, StorageError, HTTPException, asyncio.TimeoutError) as error:
+        if isinstance(error, HTTPException):
+            failure = error
+        elif isinstance(error, asyncio.TimeoutError):
+            failure = HTTPException(401, "Authentication or conversation selection timed out")
+        else:
+            failure = history_http_error(error)
+        if not disconnected.is_set():
+            await websocket.close(code=1013 if failure.status_code >= 500 else 1008, reason=failure.detail)
+    finally:
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+
 @router.websocket(route_prefix + "/{graphname}/chat")
 async def chat(
     graphname: ValidGraphName,
     websocket: WebSocket,
     rag_pattern: str | None = None,
     mode: str | None = None,
+    request_ids: bool = False,
+    first_request_id: str | None = None,
 ):
     """
     WebSocket endpoint for chat functionality with conversation history support.
@@ -3161,10 +3478,13 @@ async def chat(
     Expected message flow:
     1. Authentication: full Authorization header value, ``Basic <b64>``
        or ``Bearer <token>``.
-    2. RAG pattern (e.g., "hybridsearch", "similaritysearch", etc.)
-    3. Conversation ID (or "new" for new conversation)
-    4. User messages
+    2. Conversation ID (or "new" for new conversation)
+    3. User messages
     """
+    if getattr(websocket.app.state, "history_backend", "legacy") == "tigergraph":
+        await _history_socket(websocket, graphname, mode, rag_pattern, request_ids, first_request_id)
+        return
+
     # Embedding store unavailable: WebSocket routes can't return an
     # HTTPException — ASGI requires the handshake to be sent (or the
     # connection explicitly closed) before the callable returns.
@@ -3242,7 +3562,12 @@ async def chat(
     )
     
     # Load conversation history if not a new conversation
-    conversation_history = await load_conversation_history(conversation_id, usr_creds)
+    try:
+        ws_username = _legacy_owner(usr_creds)
+        conversation_history = await load_conversation_history(conversation_id, usr_creds)
+    except HTTPException:
+        await websocket.close(code=1008, reason="Conversation unavailable")
+        return
     
     # Use provided conversation ID or generate new one
     if conversation_id == "new" or not conversation_id:
@@ -3266,6 +3591,13 @@ async def chat(
     try:
         while True:
             data = await websocket.receive_text()
+            try:
+                graphs, _ = await asyncio.to_thread(auth, usr_creds.username, usr_creds.password)
+                if graphname not in graphs or _legacy_owner(usr_creds) != ws_username:
+                    raise HTTPException(403, "Conversation unavailable")
+            except Exception:
+                await websocket.close(code=1008, reason="Conversation unavailable")
+                return
 
             # make message from data
             message = Message(
@@ -4727,6 +5059,14 @@ async def save_graphrag_config(
     scope=graph saves per-graph overrides; default saves to global config.
     """
     try:
+        if selected_history(request.app) is not None:
+            if invalid_graph_target(graphrag_config_data.get("graphname")):
+                raise HTTPException(404, "Graph not found")
+            for name in ("ecc", "chat_history_api"):
+                if graphrag_config_data.get(name, graphrag_config.get(name)) != graphrag_config.get(name):
+                    raise HTTPException(403, "Service destinations are managed by the deployment operator")
+                if graphrag_config_data.get("scope") != "graph" and name in graphrag_config:
+                    graphrag_config_data[name] = graphrag_config[name]
         _require_roles(credentials, {"superuser", "globaldesigner"})
         graphs = auth(credentials.username, credentials.password)[0]
         auth_header = _ecc_auth_header(credentials)
@@ -4989,6 +5329,7 @@ async def get_prompts(
 
 @router.post(f"{route_prefix}/prompts")
 async def save_prompts(
+    request: Request,
     credentials: Annotated[HTTPBasicCredentials, Depends(ui_creds)],
     prompt_data: dict = Body(...)
 ):
@@ -5004,6 +5345,8 @@ async def save_prompts(
     """
     try:
         graphname = prompt_data.get("graphname")
+        if selected_history(request.app) is not None and invalid_graph_target(graphname):
+            raise HTTPException(404, "Graph not found")
         access_level = _require_prompt_access(credentials, graphname)
         prompt_type = prompt_data.get("prompt_type")
 

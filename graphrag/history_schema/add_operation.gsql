@@ -1,0 +1,21 @@
+// Additive local schema change. Apply once to the private development graph.
+CREATE SCHEMA_CHANGE JOB ch_history_operation_v1 FOR GRAPH ChatHistory {
+  ADD VERTEX CH_Operation (
+    PRIMARY_ID operation_id STRING,
+    principal_key STRING,
+    graph_key STRING,
+    conversation_id STRING,
+    operation_kind STRING,
+    request_id STRING,
+    expected_revision UINT,
+    target_revision UINT,
+    request_digest STRING,
+    plan_digest STRING,
+    plan_json STRING,
+    operation_state STRING,
+    result_json STRING,
+    created_ms UINT,
+    updated_ms UINT
+  ) WITH primary_id_as_attribute="true";
+}
+RUN SCHEMA_CHANGE JOB ch_history_operation_v1

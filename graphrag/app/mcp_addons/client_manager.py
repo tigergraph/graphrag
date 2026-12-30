@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
@@ -86,6 +87,10 @@ class McpClientManager:
         return self._specs[server]
 
     async def _open(self, spec: McpServerSpec) -> _Conn:
+        # This process holds access to private history. An addon needs a
+        # separate filesystem and egress boundary before it can share this mode.
+        if os.getenv("HISTORY_BACKEND", "legacy") != "legacy":
+            raise RuntimeError("External MCP is unavailable in this private history deployment")
         stack = contextlib.AsyncExitStack()
         try:
             if spec.transport == "stdio":

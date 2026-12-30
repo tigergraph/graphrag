@@ -1,0 +1,103 @@
+// Phase 2A review draft v1. No commands have been applied.
+// Fresh, private history database only. Stop if the graph or job already exists.
+// Provisioning only. No data loads, query grants, global types or cleanup.
+CREATE GRAPH ChatHistory()
+USE GRAPH ChatHistory
+
+CREATE SCHEMA_CHANGE JOB ch_schema_v1 FOR GRAPH ChatHistory {
+  ADD VERTEX CH_User (
+    PRIMARY_ID principal_key STRING,
+    created_ms UINT
+  ) WITH primary_id_as_attribute="true";
+
+  ADD VERTEX CH_Conversation (
+    PRIMARY_ID conversation_id STRING,
+    owner_key STRING,
+    graph_key STRING,
+    graph_name STRING,
+    display_title STRING,
+    created_ms UINT,
+    updated_ms UINT,
+    deleted_ms UINT,
+    lifecycle_state STRING,
+    revision_no UINT,
+    last_seq UINT,
+    tail_message_id STRING,
+    active_trace_id STRING
+  ) WITH primary_id_as_attribute="true";
+
+  ADD VERTEX CH_Message (
+    PRIMARY_ID message_id STRING,
+    conversation_id STRING,
+    parent_id STRING,
+    sequence_no UINT,
+    turn_key STRING,
+    request_digest STRING,
+    turn_state STRING,
+    role_name STRING,
+    content_text STRING,
+    model_name STRING,
+    created_ms UINT,
+    updated_ms UINT,
+    response_time_s DOUBLE,
+    feedback_code UINT,
+    feedback_comment STRING,
+    response_kind STRING,
+    answer_flag INT,
+    sources_json STRING
+  ) WITH primary_id_as_attribute="true";
+
+  ADD VERTEX CH_Trace (
+    PRIMARY_ID trace_id STRING,
+    conversation_id STRING,
+    request_id STRING,
+    question_message_id STRING,
+    answer_message_id STRING,
+    engine_name STRING,
+    trace_state STRING,
+    started_ms UINT,
+    finished_ms UINT,
+    expires_ms UINT,
+    latency_s DOUBLE,
+    input_tokens INT,
+    output_tokens INT,
+    total_tokens INT,
+    error_code STRING,
+    format_version UINT,
+    metadata_json STRING,
+    kept_steps UINT,
+    omitted_steps UINT,
+    is_truncated BOOL
+  ) WITH primary_id_as_attribute="true";
+
+  ADD VERTEX CH_TraceStep (
+    PRIMARY_ID step_id STRING,
+    trace_id STRING,
+    step_no UINT,
+    node_name STRING,
+    step_kind STRING,
+    duration_s DOUBLE,
+    input_json STRING,
+    output_json STRING,
+    usage_json STRING,
+    is_truncated BOOL
+  ) WITH primary_id_as_attribute="true";
+
+  ADD DIRECTED EDGE CH_OWNS (FROM CH_User, TO CH_Conversation)
+    WITH REVERSE_EDGE="CH_OWNED_BY";
+  ADD DIRECTED EDGE CH_HAS_MESSAGE (FROM CH_Conversation, TO CH_Message)
+    WITH REVERSE_EDGE="CH_IN_CONVERSATION";
+  ADD DIRECTED EDGE CH_REPLIES_TO (FROM CH_Message, TO CH_Message)
+    WITH REVERSE_EDGE="CH_HAS_REPLY";
+  ADD DIRECTED EDGE CH_PREVIOUS (FROM CH_Message, TO CH_Message)
+    WITH REVERSE_EDGE="CH_NEXT";
+  ADD DIRECTED EDGE CH_HAS_TRACE (FROM CH_Conversation, TO CH_Trace)
+    WITH REVERSE_EDGE="CH_TRACE_OF";
+  ADD DIRECTED EDGE CH_FOR_QUESTION (FROM CH_Trace, TO CH_Message)
+    WITH REVERSE_EDGE="CH_QUESTION_TRACE";
+  ADD DIRECTED EDGE CH_FOR_MESSAGE (FROM CH_Trace, TO CH_Message)
+    WITH REVERSE_EDGE="CH_ANSWER_TRACE";
+  ADD DIRECTED EDGE CH_HAS_STEP (FROM CH_Trace, TO CH_TraceStep)
+    WITH REVERSE_EDGE="CH_STEP_OF";
+}
+RUN SCHEMA_CHANGE JOB ch_schema_v1

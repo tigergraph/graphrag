@@ -1,0 +1,13 @@
+{
+  "result": {
+    "conversation_id": "62c82327-a14c-54d7-9530-4f8012456c7a",
+    "operation_id": "12730f24-859e-5cab-b566-6d38910094ba",
+    "question_id": "9384164f-06ae-5f6a-9e41-3c254995b2c5",
+    "revision": 1,
+    "status": "running",
+    "trace_id": "b279dae7-6086-5cd6-b93f-02c87557cb8c"
+  },
+  "discovered_by_fresh_process": true,
+  "completed_plan_cleared": true,
+  "baseline_vertices_preserved": 19
+}

@@ -1,0 +1,119 @@
+CREATE OR REPLACE QUERY ch_get_trace(
+  STRING principal_key, SET<STRING> graph_keys, STRING answer_message_id,
+  BOOL trace_allowed = false, STRING step_id = "", UINT min_expiry_ms = 0,
+  BOOL read_committed = true, BOOL by_question = false
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  SetAccum<STRING> @@answer_ids;
+  SetAccum<VERTEX<CH_Trace>> @@empty_traces;
+  SetAccum<VERTEX<CH_TraceStep>> @@empty_steps;
+  SetAccum<VERTEX<CH_Message>> @@empty_messages;
+  SetAccum<UINT> @@ordinals;
+  MaxAccum<UINT> @@expected_steps;
+  Traces = @@empty_traces;
+  Steps = @@empty_steps;
+  Questions = @@empty_messages;
+  Answers = @@empty_messages;
+  STRING status = "not_found";
+
+  IF NOT trace_allowed THEN
+    status = "forbidden";
+  ELSE
+    // Use database time. Round up by one second to avoid exposing a trace
+    // in the final partial second when the clock has second precision.
+    UINT expiry_cutoff = (datetime_to_epoch(now()) + 1) * 1000;
+    IF min_expiry_ms > expiry_cutoff THEN expiry_cutoff = min_expiry_ms; END;
+    @@answer_ids += answer_message_id;
+    Seed = to_vertex_set(@@answer_ids, "CH_Message");
+    Authorized = SELECT c FROM Seed:a -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                                      -(CH_OWNED_BY>)- CH_User:u
+                 WHERE ((NOT by_question AND a.role_name == "system") OR
+                        (by_question AND a.role_name == "user"))
+                   AND a.outdegree("CH_IN_CONVERSATION") == 1
+                   AND a.conversation_id == c.conversation_id
+                   AND u.principal_key == principal_key AND c.owner_key == principal_key
+                   AND c.outdegree("CH_OWNED_BY") == 1 AND c.lifecycle_state == "ACTIVE"
+                   AND c.deleted_ms == 0 AND c.graph_key IN graph_keys;
+    Resolved = @@empty_traces;
+    IF by_question THEN
+      Resolved = SELECT t FROM Seed:q -(CH_QUESTION_TRACE>)- CH_Trace:t
+                                     -(CH_TRACE_OF>)- Authorized:c
+                 WHERE q.outdegree("CH_QUESTION_TRACE") == 1
+                   AND t.outdegree("CH_FOR_MESSAGE") == 0 AND t.answer_message_id == ""
+                   AND t.outdegree("CH_TRACE_OF") == 1 AND t.outdegree("CH_FOR_QUESTION") == 1
+                   AND t.conversation_id == c.conversation_id AND t.question_message_id == q.message_id
+                   AND t.trace_id == q.turn_key AND t.expires_ms > expiry_cutoff
+                   AND t.finished_ms > 0 AND t.kept_steps <= 128
+                   AND t.outdegree("CH_HAS_STEP") == t.kept_steps
+                   AND q.turn_state == t.trace_state
+                   AND (t.trace_state == "FAILED" OR t.trace_state == "CANCELLED")
+                 ACCUM @@expected_steps += t.kept_steps;
+    ELSE
+      Resolved = SELECT t FROM Seed:a -(CH_ANSWER_TRACE>)- CH_Trace:t
+                                    -(CH_TRACE_OF>)- Authorized:c
+               WHERE a.outdegree("CH_ANSWER_TRACE") == 1 AND t.outdegree("CH_FOR_MESSAGE") == 1
+                 AND t.outdegree("CH_TRACE_OF") == 1 AND t.outdegree("CH_FOR_QUESTION") == 1
+                 AND t.conversation_id == c.conversation_id AND t.answer_message_id == a.message_id
+                 AND t.trace_id == a.turn_key AND t.expires_ms > expiry_cutoff
+                 AND t.finished_ms > 0 AND t.kept_steps <= 128
+                 AND t.outdegree("CH_HAS_STEP") == t.kept_steps
+                 AND (t.trace_state == "SUCCEEDED" OR t.trace_state == "FAILED" OR
+                      t.trace_state == "CANCELLED" OR t.trace_state == "LEGACY")
+               ACCUM @@expected_steps += t.kept_steps;
+    END;
+    IF Resolved.size() == 1 THEN
+      LinkedQuestions = @@empty_messages;
+      IF by_question THEN
+        LinkedQuestions = SELECT q
+                          FROM Resolved:t -(CH_FOR_QUESTION>)- Seed:q
+                                          -(CH_IN_CONVERSATION>)- Authorized:c
+                          WHERE q.conversation_id == c.conversation_id AND q.sequence_no > 0;
+      ELSE
+        PendingQuestions = SELECT q
+                         FROM Resolved:t -(CH_FOR_MESSAGE>)- Seed:a
+                                         -(CH_REPLIES_TO>)- CH_Message:q
+                                         -(CH_IN_CONVERSATION>)- Authorized:c
+                         WHERE q.role_name == "user" AND q.outdegree("CH_IN_CONVERSATION") == 1
+                           AND q.conversation_id == c.conversation_id AND q.turn_key == t.trace_id
+                           AND q.message_id == t.question_message_id AND a.parent_id == q.message_id
+                           AND a.outdegree("CH_REPLIES_TO") == 1
+                           AND q.outdegree("CH_QUESTION_TRACE") == 1
+                           AND q.sequence_no > 0 AND q.sequence_no < a.sequence_no;
+        LinkedQuestions = SELECT q FROM Resolved:t -(CH_FOR_QUESTION>)- PendingQuestions:q;
+      END;
+      IF LinkedQuestions.size() == 1 THEN
+        ValidSteps = SELECT s FROM Resolved:t -(CH_HAS_STEP>)- CH_TraceStep:s
+                     WHERE s.trace_id == t.trace_id AND s.outdegree("CH_STEP_OF") == 1
+                       AND s.step_no >= 1 AND s.step_no <= t.kept_steps
+                     ACCUM @@ordinals += s.step_no;
+        IF ValidSteps.size() == @@expected_steps AND @@ordinals.size() == @@expected_steps THEN
+          SelectedSteps = SELECT s FROM ValidSteps:s
+                          WHERE step_id == "" OR s.step_id == step_id
+                          ORDER BY s.step_no ASC, s.step_id ASC;
+          IF step_id == "" OR SelectedSteps.size() == 1 THEN
+            status = "ok";
+            Traces = Resolved;
+            Steps = SelectedSteps;
+            Questions = LinkedQuestions;
+            IF NOT by_question THEN
+              Answers = SELECT a FROM Resolved:t -(CH_FOR_MESSAGE>)- CH_Message:a
+                        WHERE a.message_id == answer_message_id;
+            END;
+          END;
+        END;
+      END;
+    END;
+  END;
+
+  PRINT status,
+    Traces[Traces.trace_id, Traces.conversation_id, Traces.question_message_id, Traces.answer_message_id,
+           Traces.engine_name, Traces.trace_state, Traces.started_ms, Traces.finished_ms,
+           Traces.expires_ms, Traces.latency_s, Traces.input_tokens, Traces.output_tokens,
+           Traces.total_tokens, Traces.error_code, Traces.format_version, Traces.metadata_json,
+           Traces.kept_steps, Traces.omitted_steps, Traces.is_truncated] AS trace,
+    Questions[Questions.message_id, Questions.content_text] AS question,
+    Answers[Answers.message_id, Answers.content_text, Answers.response_time_s,
+            Answers.response_kind, Answers.answer_flag] AS answer,
+    Steps[Steps.step_id, Steps.trace_id, Steps.step_no, Steps.node_name, Steps.step_kind,
+          Steps.duration_s, Steps.input_json, Steps.output_json, Steps.usage_json,
+          Steps.is_truncated] AS steps;
+}

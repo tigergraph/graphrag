@@ -1,0 +1,81 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase10b-b4bda957a812-eb752908da1a",
+    "image_id": "sha256:fc369cce51904b85c44c0476ca0c542792f3a13568e9aebc963df270ded00563",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "eb752908da1ac3f24c0c721a31a64f6f1a06addc0312e0343d9228417ac099b7"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase10b-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:82b6393c5c64c1df53e5493cf3c12d8e9055d5e86876de0e57e73902149b2491",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "retention_ms": 120000,
+      "expiry_enforced_before_purge": true,
+      "active_turn_preserved": true,
+      "grace_period_preserved": true,
+      "batch_limit": 2,
+      "mismatched_deletion_rejected": true,
+      "pending_guard_verified": true,
+      "cleanup_ack_lost": true,
+      "failure_blocked_service": true,
+      "overload": {
+        "four_storage_slots": true,
+        "overflow_status": 503,
+        "retry_after": "1",
+        "completion_lane_used_while_all_slots_admitted": true,
+        "accepted_replay": true,
+        "rejected_request_retry": true,
+        "active_turn_cap": 4,
+        "cleanup_yielded": true
+      },
+      "metrics_verified": true,
+      "receipt": {
+        "principal": "379639d4-7793-4dfe-91c9-175c321407d9",
+        "foreign_principal": "591e562e-e633-48dc-8f0f-adef4888fea4",
+        "foreign_room": "662aa315-3066-59f7-970f-559ac0b07e33",
+        "foreign_message": "86afc6cc-fdf5-5998-b548-85289734a78e",
+        "expired_trace": "3e384a3d-fd8d-5761-adb6-338d6ae9a6a2",
+        "expired_message": "2b6f99ac-c8a4-55ad-a260-fdeddcf4e2a0",
+        "active_room": "d476b9fc-aaf8-5359-8685-21b57000713e",
+        "old_question": "813d0a82-f554-501c-a12b-f4ce22cb6b0b",
+        "new_message": "31b8d9ce-61b5-5a08-bad2-843404168b74",
+        "young_deleted": "9ae0348a-14a7-5cc4-ba55-d29f9788f418",
+        "young_message": "6dc64c1a-0668-5921-9b2d-0b0205b182fa",
+        "deleted_room": "36e4b7e7-6b49-517b-a379-0b2547c0c545",
+        "deleted_message": "41513088-a93b-5118-bba8-ad6decbe45dc",
+        "deleted_question": "e6729ec0-523f-5719-9dd0-0e880d983fd7",
+        "race_question": "ca8a7ecc-80ad-5f77-a713-cf80b0e19ffd",
+        "race_trace": "8f956e15-bb77-53e4-abfb-927a61fdeb5f",
+        "deleted_key": "34211d5c-4eba-4dcc-97ac-aea365c13b52",
+        "delete_key": "3e70048f-fbc0-428f-8b5e-befb11ed6944",
+        "lost_batch": [
+          "3e384a3d-fd8d-5761-adb6-338d6ae9a6a2/3",
+          "3e384a3d-fd8d-5761-adb6-338d6ae9a6a2/4"
+        ]
+      }
+    },
+    "restart": {
+      "scheduled_batches": true,
+      "resumed_expired_batches_after_tick": 1,
+      "resumed_deleted_batches_after_tick": 3,
+      "messages_survived_expiry": true,
+      "completed_tombstone_and_receipts_kept": true,
+      "late_create_denied": true,
+      "late_delete_replayed": true,
+      "retry_no_op": true,
+      "grace_and_other_owner_preserved": true
+    },
+    "legacy": {
+      "websocket_and_http": true,
+      "sqlite_history": true,
+      "trace_files": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

@@ -1,0 +1,25 @@
+# Merge with the repository root docker-compose.yml. Reuse local TigerGraph.
+services:
+  graphrag:
+    container_name: phase0-graphrag
+    ports: !override ["127.0.0.1:18000:8000"]
+    volumes: !override
+      - ./tests/history/baseline/runtime:/code/configs
+  graphrag-ecc:
+    container_name: phase0-ecc
+    ports: !override ["127.0.0.1:18001:8001"]
+    volumes: !override
+      - ./tests/history/baseline/runtime:/code/configs
+  chat-history:
+    container_name: phase0-history
+    ports: !override ["127.0.0.1:18002:8002"]
+    volumes: !override
+      - ./tests/history/baseline/runtime:/configs
+  graphrag-ui:
+    container_name: phase0-ui
+    ports: !override ["127.0.0.1:13000:3000"]
+  nginx:
+    container_name: phase0-nginx
+    ports: !override ["127.0.0.1:18080:80"]
+    volumes: !override
+      - ./tests/history/baseline/runtime/nginx.conf:/etc/nginx/conf.d/default.conf:ro

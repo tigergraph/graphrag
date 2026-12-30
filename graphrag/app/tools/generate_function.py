@@ -239,6 +239,14 @@ class GenerateFunction(BaseTool):
             inputs, caller_name="generate_function",
         )
 
+        from history.knowledge import private_mode, knowledge_read
+        if private_mode():
+            call = generated.connection_func_call
+            if call.strip().removeprefix("conn.").partition("(")[0] not in valid_function_calls:
+                raise ToolException("Unavailable knowledge operation")
+            result = knowledge_read(self.conn, call)
+            return {"function_call": call, "result": json.dumps(result), "reasoning": ""}
+
         logger.debug(f"request_id={req_id_cv.get()} generated function")
         try:
             parsed_func = validate_function_call(

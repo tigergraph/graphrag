@@ -1,0 +1,313 @@
+[
+  {
+    "mode": "commit",
+    "atomic_header": false,
+    "fault_id_bytes": 0,
+    "http_status": 200,
+    "engine_error": false,
+    "engine_code": null,
+    "engine_message": "",
+    "write_ms": 196,
+    "first_read_ms": 172,
+    "immediate": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "delayed": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "edge_types": {
+      "CH_User": [
+        "CH_OWNS"
+      ],
+      "CH_Conversation": [
+        "CH_HAS_MESSAGE",
+        "CH_HAS_TRACE",
+        "CH_OWNED_BY"
+      ],
+      "CH_Message": [
+        "CH_IN_CONVERSATION",
+        "CH_QUESTION_TRACE"
+      ],
+      "CH_Trace": [
+        "CH_FOR_QUESTION",
+        "CH_TRACE_OF"
+      ]
+    },
+    "implicit_parent": null,
+    "new_step_id_lengths": [],
+    "fixture_owner": "8ab617dd-696e-471c-8c57-f75e8fb84014"
+  },
+  {
+    "mode": "abort",
+    "atomic_header": false,
+    "fault_id_bytes": 0,
+    "http_status": 200,
+    "engine_error": true,
+    "engine_code": "41001",
+    "engine_message": "Synthetic fault after all mutations",
+    "write_ms": 174,
+    "first_read_ms": 173,
+    "immediate": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "delayed": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "edge_types": {
+      "CH_User": []
+    },
+    "implicit_parent": null,
+    "new_step_id_lengths": [],
+    "fixture_owner": "e04690b4-a481-4ea5-9474-75e9ca4f99c7"
+  },
+  {
+    "mode": "abort",
+    "atomic_header": true,
+    "fault_id_bytes": 0,
+    "http_status": 200,
+    "engine_error": true,
+    "engine_code": "41001",
+    "engine_message": "Synthetic fault after all mutations",
+    "write_ms": 150,
+    "first_read_ms": 167,
+    "immediate": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "delayed": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "edge_types": {
+      "CH_User": []
+    },
+    "implicit_parent": null,
+    "new_step_id_lengths": [],
+    "fixture_owner": "d87ebd7c-bc8b-4d20-845d-c88057267bf7"
+  },
+  {
+    "mode": "missing_edge",
+    "atomic_header": true,
+    "fault_id_bytes": 0,
+    "http_status": 200,
+    "engine_error": false,
+    "engine_code": null,
+    "engine_message": "",
+    "write_ms": 180,
+    "first_read_ms": 185,
+    "immediate": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "delayed": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "edge_types": {
+      "CH_User": [
+        "CH_OWNS"
+      ],
+      "CH_Conversation": [
+        "CH_HAS_MESSAGE",
+        "CH_HAS_TRACE",
+        "CH_OWNED_BY"
+      ],
+      "CH_Message": [
+        "CH_IN_CONVERSATION",
+        "CH_QUESTION_TRACE",
+        "CH_REPLIES_TO"
+      ],
+      "CH_Trace": [
+        "CH_FOR_QUESTION",
+        "CH_TRACE_OF"
+      ]
+    },
+    "implicit_parent": {
+      "message_id": "fcb1c38c-2013-45ee-b5ae-b21b9b6dfcab-absent",
+      "conversation_id": "",
+      "parent_id": "",
+      "sequence_no": 0,
+      "turn_key": "",
+      "request_digest": "",
+      "turn_state": "",
+      "role_name": "",
+      "content_text": "",
+      "model_name": "",
+      "created_ms": 0,
+      "updated_ms": 0,
+      "response_time_s": 0,
+      "feedback_code": 0,
+      "feedback_comment": "",
+      "response_kind": "",
+      "answer_flag": 0,
+      "sources_json": ""
+    },
+    "new_step_id_lengths": [],
+    "fixture_owner": "607dd2fb-8bab-4714-ad39-213280758640"
+  },
+  {
+    "mode": "bad_primary_id",
+    "atomic_header": true,
+    "fault_id_bytes": 0,
+    "http_status": 400,
+    "engine_error": true,
+    "engine_code": "GSQL-4502",
+    "engine_message": "Runtime Error: empty vertex id in 'INSERT into CH_TraceStep values ( fault_id, trace_id, 1, \"probe\", \"fixture\", 0, \"null\", \"null\", \"null\", false )'",
+    "write_ms": 163,
+    "first_read_ms": 184,
+    "immediate": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "delayed": {
+      "owner_marker": 1,
+      "conversations": 0,
+      "messages": 0,
+      "traces": 0
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": false,
+      "CH_Message": false,
+      "CH_Trace": false
+    },
+    "edge_types": {
+      "CH_User": []
+    },
+    "implicit_parent": null,
+    "new_step_id_lengths": [],
+    "fixture_owner": "09781522-d7e0-4148-849b-07b10cacdc9d"
+  },
+  {
+    "mode": "bad_primary_id",
+    "atomic_header": true,
+    "fault_id_bytes": 16385,
+    "http_status": 200,
+    "engine_error": false,
+    "engine_code": null,
+    "engine_message": "",
+    "write_ms": 191,
+    "first_read_ms": 189,
+    "immediate": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "delayed": {
+      "owner_marker": 2,
+      "conversations": 1,
+      "messages": 1,
+      "traces": 1
+    },
+    "immediate_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "delayed_objects": {
+      "CH_User": true,
+      "CH_Conversation": true,
+      "CH_Message": true,
+      "CH_Trace": true
+    },
+    "edge_types": {
+      "CH_User": [
+        "CH_OWNS"
+      ],
+      "CH_Conversation": [
+        "CH_HAS_MESSAGE",
+        "CH_HAS_TRACE",
+        "CH_OWNED_BY"
+      ],
+      "CH_Message": [
+        "CH_IN_CONVERSATION",
+        "CH_QUESTION_TRACE"
+      ],
+      "CH_Trace": [
+        "CH_FOR_QUESTION",
+        "CH_TRACE_OF"
+      ]
+    },
+    "implicit_parent": null,
+    "new_step_id_lengths": [],
+    "fixture_owner": "b3c9cc11-a85c-423e-a089-bc41b838d832"
+  }
+]

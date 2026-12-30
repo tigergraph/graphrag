@@ -1,0 +1,65 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase5-b4bda957a812-c397c5a64fb6",
+    "image_id": "sha256:f685f1671867371a3981a686a84aeaa7fa6a777255b4ea035b1337288a292532",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "c397c5a64fb6d439c364da15d6ad3ba8fcf7d1999c83568997dc2590b81d66ff"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase5-b4bda957a812-9647344a0712",
+    "image_id": "sha256:59d850e860310d28742e2e6d8e633a1cf18d91c9eedc3acbf6f5f0eae64f101a",
+    "source_sha256": "9647344a07124c8ec04525f3936408582776a48c66a9986fbe76f986d1fa45b5"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "checks": [
+        "two owners",
+        "HTTP and WebSocket persistence and recall",
+        "stable first-turn replay",
+        "conflicting replay",
+        "pagination and cursor tampering",
+        "cross-user and graph denial",
+        "feedback read/write and replay",
+        "trace route disabled and metadata minimized",
+        "failed and cancelled trace lifecycle",
+        "active-turn conflict",
+        "deletion and late finish denial",
+        "drained lost publication response returned 503 and blocked subsequent reads"
+      ],
+      "receipt": {
+        "conversation_id": "21f46655-e8eb-53a5-9c90-ab50a551ac7f",
+        "message_ids": [
+          "69423e6e-252f-531a-98bb-d112a3d274e2",
+          "5cdc0e94-35bf-51a0-90d9-78b311293f7a",
+          "a60dfc23-1db3-5239-8bb2-6832ea0ae250",
+          "639f1dc7-6595-5f87-a94d-245446c47bf5",
+          "ab9f7785-37af-53ef-a199-220d95ed2cf7",
+          "2c5403cd-91aa-5a92-be43-32f58a54b4c6",
+          "c2f79fb0-52d8-5bc7-8dde-aded1f6082ca",
+          "38622448-4474-5f45-b557-369f75490cc0",
+          "02fba3b1-fb74-5422-9e21-84d904590600",
+          "8f5afac3-aa82-5c0a-af10-338b5aa3b0a7",
+          "ca6a8260-d7ca-5765-bb15-ffe23fbbe771"
+        ],
+        "interrupted_request_id": "ff83686a-9e35-4f9a-b85f-8158f08fc8e0"
+      },
+      "persisted_message_count": 11
+    },
+    "restart": {
+      "same_message_ids": true,
+      "ownership_still_enforced": true,
+      "context_recall": true,
+      "pending_publication_recovered": true,
+      "interrupted_turn_cancelled_without_agent_replay": true
+    },
+    "legacy": {
+      "websocket_and_http": true,
+      "sqlite_history": true,
+      "trace_files": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

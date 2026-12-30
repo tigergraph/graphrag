@@ -123,6 +123,24 @@ const SideMenu = ({
     return new Date(dateString).toLocaleDateString(undefined, options)
   }
 
+  const DETAIL_CONCURRENCY = 2;
+
+  const fetchWithRetry = useCallback(async (url: string, settings: RequestInit) => {
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const response = await fetch(url, settings);
+      if (response.status !== 503 || attempt === maxAttempts - 1) {
+        return response;
+      }
+      const retryAfter = Number(response.headers.get("Retry-After"));
+      const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 3000)
+        : 250 * (attempt + 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    return fetch(url, settings);
+  }, []);
+
   // Fetch the conversation LIST only (ids + timestamps); cheap, one request.
   const fetchConvList = useCallback(async () => {
     const creds = sessionStorage.getItem("auth");
@@ -132,7 +150,7 @@ const SideMenu = ({
       method: "GET",
       headers: { Authorization: creds, "Content-Type": "application/json" },
     };
-    const response = await fetch(`${WS_HISTORY_URL}/${username}`, settings);
+    const response = await fetchWithRetry(`${WS_HISTORY_URL}/${username}`, settings);
     if (!response.ok) return [];
     const data = await safeJson(response);
     if (!Array.isArray(data) || data.length === 0) return [];
@@ -142,44 +160,53 @@ const SideMenu = ({
       const timeB = new Date(b.update_ts || b.create_ts).getTime();
       return timeB - timeA;
     });
-  }, []);
+  }, [fetchWithRetry]);
 
   // Load message content for a small batch of list items (the only place that
-  // hits /ui/conversation/<id>) — bounded to PAGE_SIZE so it can't flood.
+  // hits /ui/conversation/<id>) with bounded concurrency so it cooperates with
+  // the backend history admission limit.
   const loadDetails = useCallback(async (items: any[]) => {
     const creds = sessionStorage.getItem("auth");
     const settings = {
       method: "GET",
       headers: { Authorization: creds!, "Content-Type": "application/json" },
     };
-    const results = await Promise.all(
-      items.map(async (item: any) => {
-        try {
-          const r = await fetch(`${WS_CONVO_URL}/${item.conversation_id}`, settings);
-          if (!r.ok) return null;
-          const content = await safeJson(r);
-          let lastUpdateTime = item.update_ts || item.create_ts;
-          if (Array.isArray(content) && content.length > 0) {
-            const times = content
-              .map((m: any) => m.create_ts || m.update_ts)
-              .filter((t: any) => t != null)
-              .map((t: any) => new Date(t).getTime());
-            if (times.length > 0) lastUpdateTime = new Date(Math.max(...times)).toISOString();
+    const results: any[] = new Array(items.length).fill(null);
+    let nextIndex = 0;
+    const workers = Array.from(
+      { length: Math.min(DETAIL_CONCURRENCY, items.length) },
+      async () => {
+        while (nextIndex < items.length) {
+          const idx = nextIndex++;
+          const item = items[idx];
+          try {
+            const r = await fetchWithRetry(`${WS_CONVO_URL}/${item.conversation_id}`, settings);
+            if (!r.ok) continue;
+            const content = await safeJson(r);
+            let lastUpdateTime = item.update_ts || item.create_ts;
+            if (Array.isArray(content) && content.length > 0) {
+              const times = content
+                .map((m: any) => m.create_ts || m.update_ts)
+                .filter((t: any) => t != null)
+                .map((t: any) => new Date(t).getTime());
+              if (times.length > 0) lastUpdateTime = new Date(Math.max(...times)).toISOString();
+            }
+            results[idx] = {
+              conversation_id: item.conversation_id,
+              content,
+              date: formatDate(item.create_ts),
+              create_ts: item.create_ts,
+              update_ts: lastUpdateTime,
+            };
+          } catch (error) {
+            // Leave entry null on transient failure.
           }
-          return {
-            conversation_id: item.conversation_id,
-            content,
-            date: formatDate(item.create_ts),
-            create_ts: item.create_ts,
-            update_ts: lastUpdateTime,
-          };
-        } catch (error) {
-          return null;
         }
-      })
+      }
     );
+    await Promise.all(workers);
     return results.filter((c) => c !== null);
-  }, []);
+  }, [fetchWithRetry]);
 
   // Initial / refresh load: latest PAGE_SIZE conversations only.
   const fetchHistory2 = useCallback(async () => {

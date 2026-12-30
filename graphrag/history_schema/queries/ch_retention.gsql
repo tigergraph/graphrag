@@ -1,0 +1,112 @@
+CREATE OR REPLACE QUERY ch_retention(
+  STRING policy, UINT grace_ms, INT batch_size, SET<STRING> expected_ids,
+  STRING principal_filter = "", BOOL apply_batch = false, BOOL read_committed = true
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  SetAccum<VERTEX<CH_Trace>> @@empty_traces;
+  SetAccum<VERTEX<CH_TraceStep>> @@empty_steps;
+  SetAccum<VERTEX<CH_Message>> @@empty_messages;
+  SetAccum<STRING> @@ids;
+  SumAccum<INT> @@matches;
+  OrAccum @linked_trace;
+  STRING status = "invalid_argument";
+  STRING vertex_kind = "";
+  Traces = @@empty_traces;
+  Steps = @@empty_steps;
+  Messages = @@empty_messages;
+  UINT now_ms = datetime_to_epoch(now()) * 1000;
+  IF batch_size >= 1 AND batch_size <= 32 AND expected_ids.size() <= batch_size
+     AND grace_ms <= 31536000000 AND (policy == "expired" OR policy == "deleted")
+     AND ((apply_batch AND expected_ids.size() > 0) OR (NOT apply_batch AND expected_ids.size() == 0)) THEN
+    Pending = SELECT o FROM CH_Operation:o WHERE o.operation_state == "PREPARED" LIMIT 1;
+    status = "pending";
+    IF Pending.size() == 0 THEN
+      status = "idle";
+      IF policy == "expired" THEN
+        Traces = SELECT t FROM CH_Trace:t -(CH_TRACE_OF>)- CH_Conversation:c
+                 WHERE t.conversation_id == c.conversation_id AND t.outdegree("CH_TRACE_OF") == 1
+                   AND (principal_filter == "" OR c.owner_key == principal_filter)
+                   AND c.outdegree("CH_OWNED_BY") == 1 AND c.lifecycle_state == "ACTIVE"
+                   AND c.deleted_ms == 0 AND c.active_trace_id == ""
+                   AND t.expires_ms > 0 AND t.expires_ms <= now_ms AND t.finished_ms > 0
+                   AND (t.trace_state == "SUCCEEDED" OR t.trace_state == "FAILED"
+                        OR t.trace_state == "CANCELLED" OR t.trace_state == "LEGACY")
+                 ORDER BY t.expires_ms ASC, t.trace_id ASC LIMIT 1;
+      ELSE
+        Eligible = SELECT c FROM CH_Conversation:c
+                   WHERE c.lifecycle_state == "DELETED" AND c.active_trace_id == ""
+                     AND (principal_filter == "" OR c.owner_key == principal_filter)
+                     AND c.outdegree("CH_OWNED_BY") == 1
+                     AND c.deleted_ms > 0 AND c.deleted_ms + grace_ms <= now_ms;
+        WithTraces = SELECT c FROM Eligible:c -(CH_HAS_TRACE>)- CH_Trace:t
+                     ORDER BY c.deleted_ms ASC, c.conversation_id ASC LIMIT 1;
+        WithMessages = SELECT c FROM Eligible:c -(CH_HAS_MESSAGE>)- CH_Message:m
+                       ORDER BY c.deleted_ms ASC, c.conversation_id ASC LIMIT 1;
+        RoomCandidates = WithTraces UNION WithMessages;
+        Rooms = SELECT c FROM RoomCandidates:c
+                ORDER BY c.deleted_ms ASC, c.conversation_id ASC LIMIT 1;
+        Traces = SELECT t FROM Rooms:c -(CH_HAS_TRACE>)- CH_Trace:t
+                 WHERE t.conversation_id == c.conversation_id AND t.outdegree("CH_TRACE_OF") == 1
+                   AND t.finished_ms > 0
+                   AND (t.trace_state == "SUCCEEDED" OR t.trace_state == "FAILED"
+                        OR t.trace_state == "CANCELLED" OR t.trace_state == "LEGACY")
+                 ORDER BY t.trace_id ASC LIMIT 1;
+        IF Rooms.size() == 1 THEN
+          status = "blocked";
+          LiveTraces = SELECT t FROM Rooms:c -(CH_HAS_TRACE>)- CH_Trace:t LIMIT 1;
+          IF LiveTraces.size() == 0 THEN
+            Candidates = SELECT m FROM Rooms:c -(CH_HAS_MESSAGE>)- CH_Message:m
+                         WHERE m.conversation_id == c.conversation_id
+                           AND m.outdegree("CH_IN_CONVERSATION") == 1 AND m.turn_state != "RUNNING"
+                         ORDER BY m.sequence_no ASC, m.message_id ASC LIMIT batch_size;
+            QuestionRefs = SELECT m FROM Candidates:m -(CH_QUESTION_TRACE>)- CH_Trace:t
+                           ACCUM m.@linked_trace += true;
+            AnswerRefs = SELECT m FROM Candidates:m -(CH_ANSWER_TRACE>)- CH_Trace:t
+                         ACCUM m.@linked_trace += true;
+            Messages = SELECT m FROM Candidates:m WHERE NOT m.@linked_trace;
+          END;
+        END;
+      END;
+
+      IF Traces.size() == 1 THEN
+        status = "blocked";
+        Steps = SELECT s FROM Traces:t -(CH_HAS_STEP>)- CH_TraceStep:s
+                WHERE s.trace_id == t.trace_id AND s.outdegree("CH_STEP_OF") == 1
+                ORDER BY s.step_no ASC, s.step_id ASC LIMIT batch_size;
+        IF Steps.size() > 0 THEN
+          vertex_kind = "CH_TraceStep";
+          StepIds = SELECT s FROM Steps:s ACCUM @@ids += s.step_id;
+        ELSE
+          LiveSteps = SELECT s FROM Traces:t -(CH_HAS_STEP>)- CH_TraceStep:s LIMIT 1;
+          IF LiveSteps.size() == 0 THEN
+            EmptyTraces = SELECT t FROM Traces:t ACCUM @@ids += t.trace_id;
+            vertex_kind = "CH_Trace";
+          END;
+        END;
+      ELSE
+        IF Messages.size() > 0 THEN
+          vertex_kind = "CH_Message";
+          MessageIds = SELECT m FROM Messages:m ACCUM @@ids += m.message_id;
+        END;
+      END;
+
+      IF @@ids.size() > 0 THEN
+        status = "selected";
+        IF apply_batch THEN
+          FOREACH id IN @@ids DO
+            IF id IN expected_ids THEN @@matches += 1; END;
+          END;
+          status = "changed";
+          IF @@matches == @@ids.size() AND @@matches == expected_ids.size() THEN
+            IF vertex_kind == "CH_TraceStep" THEN DELETE s FROM Steps:s; END;
+            IF vertex_kind == "CH_Trace" THEN
+              DELETE t FROM Traces:t;
+            END;
+            IF vertex_kind == "CH_Message" THEN DELETE m FROM Messages:m; END;
+            status = "submitted";
+          END;
+        END;
+      END;
+    END;
+  END;
+  PRINT status, vertex_kind AS kind, @@ids AS ids;
+}

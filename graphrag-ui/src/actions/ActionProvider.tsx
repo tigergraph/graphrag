@@ -184,6 +184,7 @@ const ActionProvider: React.FC<ActionProviderProps> = ({
               response_type: "history",
               query_sources: msg.query_sources,
               answered_question: msg.answered_question,
+              conversation_id: msg.conversation_id || conversationId,
               message_id: msg.message_id,
               messageId: msg.message_id,
               feedback: msg.feedback,

@@ -1,0 +1,14 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase10b-b4bda957a812-eb752908da1a",
+    "image_id": "sha256:abd4d4c35b34c7919366990f3282609c5891a6ec698fe3451308a8961c89cc74",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "eb752908da1ac3f24c0c721a31a64f6f1a06addc0312e0343d9228417ac099b7"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase10b-b4bda957a812-492f5b2d29c9",
+    "image_id": "sha256:6cc9d02ae98fdb9116b03cf27ebd06ee4df8960827a275723413dfa139371088",
+    "source_sha256": "492f5b2d29c9ecedc05ad0b73fea04ffd6befed3611047e699abcd50cb142b40"
+  }
+}

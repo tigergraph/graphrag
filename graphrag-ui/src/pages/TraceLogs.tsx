@@ -79,7 +79,9 @@ interface PlanInfo {
 interface TraceData {
   originalQuery: string;
   conversationContext: string[];
-  status: "completed" | "in_progress" | "failed";
+  status: "completed" | "in_progress" | "failed" | "cancelled";
+  traceTruncated?: boolean;
+  omittedSteps?: number;
   sessionId: string;
   timing: {
     totalDuration: number;
@@ -243,7 +245,9 @@ function buildTraceFromMessage(message: any, userQuery?: string): TraceData {
   return {
     originalQuery: query,
     conversationContext: [`user: ${query}`],
-    status: "completed",
+    status: qs.trace_status === "FAILED" ? "failed" : qs.trace_status === "CANCELLED" ? "cancelled" : "completed",
+    traceTruncated: qs.is_truncated === true,
+    omittedSteps: qs.omitted_steps,
     sessionId,
     timing: {
       totalDuration: totalResponseTime,
@@ -937,6 +941,14 @@ const TraceLogs: FC<TraceLogsProps> = ({ messageIdProp, onClose }) => {
       )}
 
       <div className={isDialog ? "px-6 pt-16 pb-6 space-y-6" : "max-w-5xl mx-auto px-6 py-6 space-y-6"}>
+        {apiData?.query_sources?.trace_status && (
+          <div className="flex items-center gap-3 text-sm" role="status">
+            <StatusBadge status={trace.status} />
+            {trace.traceTruncated && <span>
+              Trace truncated{trace.omittedSteps ? ` (${trace.omittedSteps} steps omitted)` : ""}
+            </span>}
+          </div>
+        )}
         {/* Original Query */}
         <div className="bg-card border border-border rounded-lg p-5">
           <h2 className="text-sm font-semibold mb-2">Original Query</h2>

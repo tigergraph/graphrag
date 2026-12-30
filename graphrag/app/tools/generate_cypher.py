@@ -56,6 +56,9 @@ def run_cypher(conn, cypher: str) -> list:
     """Run an openCypher query in interpreted mode on the graph of ``conn``
     and return its result blocks. Raises the connection's exception with
     TigerGraph's message when the query fails."""
+    from history.knowledge import private_mode, cypher_read
+    if private_mode():
+        return cypher_read(conn, cypher)
     return conn.runInterpretedQuery(_interpreted(conn, cypher)) or []
 
 
@@ -106,6 +109,10 @@ def check_cypher(conn, cypher: str):
     a valid query, or None when the check is not available, so the caller
     runs the query to find out.
     """
+    from history.knowledge import private_mode
+    if private_mode():
+        # The local typed read adapter is the only execution boundary.
+        return None
     if _WRITE_CLAUSE.search(_STRING_LITERAL.sub('""', cypher)):
         return ["The query changes data. Write a query that only reads (MATCH ... RETURN)."]
     try:

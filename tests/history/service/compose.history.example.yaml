@@ -1,0 +1,46 @@
+services:
+  graphrag:
+    environment:
+      HISTORY_BACKEND: tigergraph
+      WEB_CONCURRENCY: "1"
+      UVICORN_WORKERS: "1"
+      HISTORY_TIGERGRAPH_URL: ${HISTORY_TIGERGRAPH_URL:?Set the private HTTPS history origin}
+      HISTORY_KNOWLEDGE_URL: ${HISTORY_KNOWLEDGE_URL:?Set the HTTPS knowledge authority origin}
+      HISTORY_BEARER_FILE: /run/secrets/history_bearer
+      HISTORY_DIGEST_KEY_FILE: /run/secrets/history_digest_key
+      HISTORY_IDENTITY_FILE: /run/secrets/history_identity
+      HISTORY_STORAGE_CA_FILE: /run/secrets/history_storage_ca
+      HISTORY_KNOWLEDGE_CA_FILE: /run/secrets/history_knowledge_ca
+      HISTORY_WRITER_FENCE_FILE: /var/lib/graphrag-history/writer.lock
+    secrets:
+      - history_bearer
+      - history_digest_key
+      - history_identity
+      - history_storage_ca
+      - history_knowledge_ca
+    volumes:
+      - history_writer_fence:/var/lib/graphrag-history
+    networks:
+      - default
+      - history_private
+
+secrets:
+  history_bearer:
+    file: ${HISTORY_BEARER_SOURCE:?Set the protected bearer token file}
+  history_digest_key:
+    file: ${HISTORY_DIGEST_KEY_SOURCE:?Set the protected stable digest key file}
+  history_identity:
+    file: ${HISTORY_IDENTITY_SOURCE:?Set the private operator registry file}
+  history_storage_ca:
+    file: ${HISTORY_STORAGE_CA_SOURCE:?Set the history CA file}
+  history_knowledge_ca:
+    file: ${HISTORY_KNOWLEDGE_CA_SOURCE:?Set the knowledge CA file}
+
+networks:
+  history_private:
+    external: true
+    name: ${HISTORY_NETWORK:?Set the private network name}
+
+volumes:
+  history_writer_fence:
+    name: ${HISTORY_FENCE_VOLUME:?Set the shared local volume for this history database}

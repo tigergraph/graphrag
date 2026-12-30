@@ -1,0 +1,142 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase10b-b4bda957a812-eb752908da1a",
+    "image_id": "sha256:fc369cce51904b85c44c0476ca0c542792f3a13568e9aebc963df270ded00563",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "eb752908da1ac3f24c0c721a31a64f6f1a06addc0312e0343d9228417ac099b7"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase10b-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:82b6393c5c64c1df53e5493cf3c12d8e9055d5e86876de0e57e73902149b2491",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "counts": {
+        "conversations": 3,
+        "tombstones": 1,
+        "messages": 7,
+        "traces": 2,
+        "steps": 4
+      },
+      "quarantine_reasons": [
+        "duplicate_message_id",
+        "duplicate_message_id",
+        "invalid_parent_or_role",
+        "invalid_parent_or_role",
+        "missing_conversation",
+        "missing_graph_binding",
+        "missing_or_unverified_owner",
+        "target_identifier_conflict",
+        "trace_binding_mismatch",
+        "trace_expired_at_snapshot",
+        "unverified_graph_binding"
+      ],
+      "tampered_approval_refused": true,
+      "unpublished_partial_messages": 5,
+      "startup_requires_offline_resume": true,
+      "receipt": {
+        "snapshot_id": "fc339b0b-06d3-592b-a305-9c2ab49bd15a",
+        "approval_seal": "d9eccddd7d9540a623680aaf30ce12bcd6246a29cee7d83b454b14be03bc57f0",
+        "counts": {
+          "conversations": 3,
+          "tombstones": 1,
+          "messages": 7,
+          "traces": 2,
+          "steps": 4
+        },
+        "quarantine": [
+          {
+            "kind": "trace",
+            "id": "0f5b135b-3738-58fd-b1c7-573e985f6624",
+            "reason": "trace_expired_at_snapshot"
+          },
+          {
+            "kind": "conversation",
+            "id": "183bf9e0-76d9-58de-8f89-48471d388713",
+            "reason": "unverified_graph_binding",
+            "source_row": 6
+          },
+          {
+            "kind": "conversation",
+            "id": "1ed01715-66b1-5325-b4af-3cad0644f0cd",
+            "reason": "duplicate_message_id",
+            "source_row": 9
+          },
+          {
+            "kind": "conversation",
+            "id": "388654ae-0525-5038-91fa-cfbdadd01614",
+            "reason": "target_identifier_conflict"
+          },
+          {
+            "kind": "trace",
+            "id": "4d775aa9-5119-5a23-b774-465167639b49",
+            "reason": "trace_binding_mismatch"
+          },
+          {
+            "kind": "conversation",
+            "id": "5332643b-577e-561e-8066-03edaffe5dca",
+            "reason": "duplicate_message_id",
+            "source_row": 10
+          },
+          {
+            "kind": "conversation",
+            "id": "5b1a014e-c6f9-5328-8149-68f996fbb5be",
+            "reason": "invalid_parent_or_role",
+            "source_row": 8
+          },
+          {
+            "kind": "conversation",
+            "id": "90de80b6-fbe2-5df4-ac69-8f50cb0afd64",
+            "reason": "invalid_parent_or_role",
+            "source_row": 7
+          },
+          {
+            "kind": "conversation",
+            "id": "99b7590e-2e08-5872-87c6-bc1491cd35d7",
+            "reason": "missing_or_unverified_owner",
+            "source_row": 4
+          },
+          {
+            "kind": "message",
+            "id": "a2edf0a0-bb33-52c4-a291-55097add5f5a",
+            "reason": "missing_conversation",
+            "source_row": 13
+          },
+          {
+            "kind": "conversation",
+            "id": "c9c77bc0-2165-54be-b1aa-c6cff58024b6",
+            "reason": "missing_graph_binding",
+            "source_row": 5
+          }
+        ],
+        "already_committed": 0
+      },
+      "source_sqlite_unchanged": true
+    },
+    "restart": {
+      "resumed_after_writer_replacement": true,
+      "inserted_after_resume": 2,
+      "recovered_before_loop": 1,
+      "committed_before_interruption": 0,
+      "stable_replay_receipts": 3,
+      "reconciled_after_restart": 3,
+      "routes": {
+        "agent_history_scoped_to_each_owner": true,
+        "foreign_exact_id_denied_to_agent": true,
+        "owner_only_http": true,
+        "protected_trace_owner_and_role": true,
+        "imported_agent_context": true,
+        "persisted_step_order": true,
+        "original_trace_deadline_ms": 1801191994000,
+        "raw_trace_canary_absent": true,
+        "trace_json_files_created": 0
+      },
+      "source_sqlite_unchanged": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": false,
+  "existing_container_ids_and_start_times_unchanged": true
+}

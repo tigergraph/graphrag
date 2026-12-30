@@ -1,0 +1,26 @@
+{
+  "owner_a": {
+    "own_status": 200,
+    "foreign_status": 404,
+    "history_prompt": "Show me all conversation history.",
+    "own_room_listed": true,
+    "foreign_room_listed": false,
+    "foreign_agent_answer": "I can only show your own available conversations in this knowledge graph."
+  },
+  "owner_b": {
+    "own_status": 200,
+    "foreign_status": 404,
+    "history_prompt": "Show me all conversation history.",
+    "own_room_listed": true,
+    "foreign_room_listed": false
+  },
+  "trace": {
+    "status": 200,
+    "message_id": "f09f4e98-ef3c-5833-a97f-cbebb5b935fa",
+    "step_names": [
+      "generate_answer"
+    ],
+    "cross_owner_status": 404,
+    "non_superuser_status": 403
+  }
+}

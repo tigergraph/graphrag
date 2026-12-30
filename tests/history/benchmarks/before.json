@@ -1,0 +1,1791 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase8-b4bda957a812-38e7dad344e6",
+    "image_id": "sha256:4a0af5fb28a03563fb0bb9f35127ff6dae92872a7327653e2e8dbe511e862e73",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "38e7dad344e6c6eecffa805712dee0c591bfdb6124d47fcf10dd16fb151fdfcc"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "fixture": {
+        "a": {
+          "rooms": 9999,
+          "messages": 99990,
+          "seconds": 15.73,
+          "first": "0b222491-6c2b-54d7-a846-45fe38edba8e",
+          "last": "3e4a1a4b-92e6-5f2a-be9c-e1a0e1f1507f"
+        },
+        "b": {
+          "rooms": 1,
+          "messages": 10,
+          "seconds": 0.03,
+          "first": "4d357c5c-18f7-5b97-b4d2-648a50b592d5",
+          "last": "4d357c5c-18f7-5b97-b4d2-648a50b592d5"
+        }
+      },
+      "exact_prompt_authorized": false,
+      "operations": {
+        "list_first_page": {
+          "n": 40,
+          "p50": 73.308,
+          "p95": 106.943,
+          "p99": 122.649,
+          "total": 3085.82,
+          "attempts": 40,
+          "throughput_per_second": 12.962,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "list_next_page": {
+          "n": 40,
+          "p50": 56.56,
+          "p95": 86.744,
+          "p99": 95.045,
+          "total": 2423.76,
+          "attempts": 40,
+          "throughput_per_second": 16.503,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "messages": {
+          "n": 40,
+          "p50": 61.813,
+          "p95": 81.136,
+          "p99": 88.642,
+          "total": 2542.95,
+          "attempts": 40,
+          "throughput_per_second": 15.729,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "context_service": {
+          "n": 40,
+          "p50": 43.571,
+          "p95": 56.781,
+          "p99": 95.488,
+          "total": 1832.07,
+          "attempts": 40,
+          "throughput_per_second": 21.832,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "trace": {
+          "n": 40,
+          "p50": 73.098,
+          "p95": 90.231,
+          "p99": 105.101,
+          "total": 3018.0,
+          "attempts": 40,
+          "throughput_per_second": 13.253,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "agent_list": {
+          "n": 20,
+          "p50": 1661.501,
+          "p95": 1965.399,
+          "p99": 2091.282,
+          "total": 33167.32,
+          "attempts": 20,
+          "throughput_per_second": 0.603,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "begin_service": {
+          "n": 32,
+          "p50": 828.951,
+          "p95": 983.173,
+          "p99": 986.721,
+          "total": 25677.91,
+          "attempts": 32,
+          "throughput_per_second": 1.246,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "finish_service": {
+          "n": 32,
+          "p50": 1545.638,
+          "p95": 1850.562,
+          "p99": 1982.882,
+          "total": 50081.57,
+          "attempts": 32,
+          "throughput_per_second": 0.639,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "feedback": {
+          "n": 32,
+          "p50": 235.1,
+          "p95": 313.051,
+          "p99": 394.805,
+          "total": 7761.64,
+          "attempts": 32,
+          "throughput_per_second": 4.123,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "delete": {
+          "n": 32,
+          "p50": 198.257,
+          "p95": 232.9,
+          "p99": 279.978,
+          "total": 6461.33,
+          "attempts": 32,
+          "throughput_per_second": 4.952,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "concurrent_read_20": {
+          "n": 400,
+          "p50": 1140.148,
+          "p95": 1564.083,
+          "p99": 2269.893,
+          "total": 479378.82,
+          "attempts": 400,
+          "throughput_per_second": 16.218,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "concurrent_begin_20": {
+          "n": 40,
+          "p50": 14271.596,
+          "p95": 15162.573,
+          "p99": 15567.966,
+          "total": 461520.24,
+          "attempts": 40,
+          "throughput_per_second": 1.304,
+          "error_rate": 0.0,
+          "errors": {}
+        },
+        "concurrent_finish_20": {
+          "n": 40,
+          "p50": 30748.834,
+          "p95": 31513.104,
+          "p99": 31793.111,
+          "total": 952772.39,
+          "attempts": 40,
+          "throughput_per_second": 0.642,
+          "error_rate": 0.0,
+          "errors": {}
+        }
+      },
+      "timings": {
+        "list_first_page": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 0.004,
+            "p95": 0.008,
+            "p99": 0.041,
+            "total": 0.23
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 68.385,
+            "p95": 97.209,
+            "p99": 114.691,
+            "total": 2860.16
+          }
+        },
+        "list_next_page": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 0.004,
+            "p95": 0.006,
+            "p99": 0.009,
+            "total": 0.16
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 51.613,
+            "p95": 78.588,
+            "p99": 89.487,
+            "total": 2211.53
+          }
+        },
+        "messages": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 0.004,
+            "p95": 0.007,
+            "p99": 0.022,
+            "total": 0.19
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 57.01,
+            "p95": 76.188,
+            "p99": 83.178,
+            "total": 2346.83
+          }
+        },
+        "context_service": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 0.004,
+            "p95": 0.007,
+            "p99": 0.019,
+            "total": 0.19
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 40.533,
+            "p95": 55.276,
+            "p99": 76.809,
+            "total": 1729.35
+          }
+        },
+        "trace": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 0.005,
+            "p95": 0.012,
+            "p99": 0.058,
+            "total": 0.27
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 68.879,
+            "p95": 86.167,
+            "p99": 99.904,
+            "total": 2819.42
+          }
+        },
+        "agent_list": {
+          "coordinator_wait": {
+            "n": 80,
+            "p50": 0.004,
+            "p95": 0.008,
+            "p99": 0.033,
+            "total": 0.39
+          },
+          "journal_reserve": {
+            "n": 40,
+            "p50": 28.497,
+            "p95": 43.067,
+            "p99": 44.884,
+            "total": 1197.39
+          },
+          "marker": {
+            "n": 40,
+            "p50": 27.273,
+            "p95": 41.617,
+            "p99": 45.392,
+            "total": 1171.46
+          },
+          "materialization": {
+            "n": 40,
+            "p50": 64.883,
+            "p95": 90.724,
+            "p99": 112.362,
+            "total": 2713.58
+          },
+          "verification": {
+            "n": 40,
+            "p50": 400.237,
+            "p95": 646.401,
+            "p99": 730.134,
+            "total": 16368.69
+          },
+          "publication": {
+            "n": 40,
+            "p50": 31.285,
+            "p95": 52.048,
+            "p99": 102.115,
+            "total": 1404.79
+          },
+          "journal_receipt": {
+            "n": 40,
+            "p50": 28.972,
+            "p95": 35.102,
+            "p99": 36.525,
+            "total": 1171.06
+          },
+          "coordinator_hold": {
+            "n": 80,
+            "p50": 215.229,
+            "p95": 913.676,
+            "p99": 1007.5,
+            "total": 33010.35
+          },
+          "trace_visibility": {
+            "n": 20,
+            "p50": 88.231,
+            "p95": 303.138,
+            "p99": 334.078,
+            "total": 2508.52
+          }
+        },
+        "begin_service": {
+          "coordinator_wait": {
+            "n": 32,
+            "p50": 0.004,
+            "p95": 0.019,
+            "p99": 0.035,
+            "total": 0.17
+          },
+          "journal_reserve": {
+            "n": 32,
+            "p50": 27.869,
+            "p95": 49.021,
+            "p99": 49.516,
+            "total": 978.28
+          },
+          "marker": {
+            "n": 32,
+            "p50": 27.802,
+            "p95": 47.901,
+            "p99": 49.365,
+            "total": 963.78
+          },
+          "materialization": {
+            "n": 32,
+            "p50": 55.379,
+            "p95": 81.307,
+            "p99": 98.553,
+            "total": 1914.75
+          },
+          "verification": {
+            "n": 32,
+            "p50": 575.751,
+            "p95": 699.156,
+            "p99": 712.135,
+            "total": 17438.49
+          },
+          "publication": {
+            "n": 32,
+            "p50": 29.688,
+            "p95": 40.611,
+            "p99": 52.761,
+            "total": 982.18
+          },
+          "journal_receipt": {
+            "n": 32,
+            "p50": 31.104,
+            "p95": 44.754,
+            "p99": 45.279,
+            "total": 1049.76
+          },
+          "coordinator_hold": {
+            "n": 32,
+            "p50": 827.482,
+            "p95": 981.648,
+            "p99": 985.388,
+            "total": 25624.15
+          }
+        },
+        "finish_service": {
+          "coordinator_wait": {
+            "n": 32,
+            "p50": 0.004,
+            "p95": 0.005,
+            "p99": 0.006,
+            "total": 0.12
+          },
+          "journal_reserve": {
+            "n": 32,
+            "p50": 27.528,
+            "p95": 58.182,
+            "p99": 127.944,
+            "total": 1037.59
+          },
+          "marker": {
+            "n": 32,
+            "p50": 26.596,
+            "p95": 45.201,
+            "p99": 46.636,
+            "total": 926.77
+          },
+          "materialization": {
+            "n": 32,
+            "p50": 71.69,
+            "p95": 125.928,
+            "p99": 133.468,
+            "total": 2488.94
+          },
+          "verification": {
+            "n": 32,
+            "p50": 477.746,
+            "p95": 1237.363,
+            "p99": 1494.061,
+            "total": 17523.45
+          },
+          "publication": {
+            "n": 32,
+            "p50": 28.578,
+            "p95": 40.73,
+            "p99": 46.523,
+            "total": 963.75
+          },
+          "trace_visibility": {
+            "n": 32,
+            "p50": 654.879,
+            "p95": 1298.925,
+            "p99": 1547.444,
+            "total": 23099.31
+          },
+          "journal_receipt": {
+            "n": 32,
+            "p50": 27.016,
+            "p95": 44.657,
+            "p99": 45.159,
+            "total": 967.65
+          },
+          "coordinator_hold": {
+            "n": 32,
+            "p50": 1544.074,
+            "p95": 1848.575,
+            "p99": 1979.656,
+            "total": 50025.46
+          }
+        },
+        "feedback": {
+          "coordinator_wait": {
+            "n": 32,
+            "p50": 0.004,
+            "p95": 0.006,
+            "p99": 0.007,
+            "total": 0.14
+          },
+          "journal_reserve": {
+            "n": 32,
+            "p50": 24.021,
+            "p95": 40.366,
+            "p99": 49.867,
+            "total": 854.88
+          },
+          "marker": {
+            "n": 32,
+            "p50": 25.011,
+            "p95": 35.371,
+            "p99": 38.714,
+            "total": 846.17
+          },
+          "materialization": {
+            "n": 32,
+            "p50": 23.749,
+            "p95": 37.211,
+            "p99": 38.5,
+            "total": 819.93
+          },
+          "verification": {
+            "n": 32,
+            "p50": 14.869,
+            "p95": 24.347,
+            "p99": 27.915,
+            "total": 517.31
+          },
+          "publication": {
+            "n": 32,
+            "p50": 25.039,
+            "p95": 36.468,
+            "p99": 45.732,
+            "total": 860.6
+          },
+          "journal_receipt": {
+            "n": 32,
+            "p50": 25.145,
+            "p95": 42.957,
+            "p99": 45.292,
+            "total": 873.76
+          },
+          "coordinator_hold": {
+            "n": 32,
+            "p50": 230.995,
+            "p95": 308.303,
+            "p99": 390.414,
+            "total": 7605.45
+          }
+        },
+        "delete": {
+          "coordinator_wait": {
+            "n": 32,
+            "p50": 0.004,
+            "p95": 0.009,
+            "p99": 0.02,
+            "total": 0.15
+          },
+          "journal_reserve": {
+            "n": 32,
+            "p50": 24.23,
+            "p95": 36.001,
+            "p99": 43.725,
+            "total": 822.14
+          },
+          "marker": {
+            "n": 32,
+            "p50": 25.645,
+            "p95": 33.105,
+            "p99": 39.184,
+            "total": 854.7
+          },
+          "materialization": {
+            "n": 32,
+            "p50": 11.747,
+            "p95": 16.79,
+            "p99": 24.238,
+            "total": 399.34
+          },
+          "verification": {
+            "n": 32,
+            "p50": 12.029,
+            "p95": 20.853,
+            "p99": 34.406,
+            "total": 419.34
+          },
+          "publication": {
+            "n": 32,
+            "p50": 24.451,
+            "p95": 39.099,
+            "p99": 40.575,
+            "total": 845.8
+          },
+          "journal_receipt": {
+            "n": 32,
+            "p50": 23.715,
+            "p95": 30.58,
+            "p99": 32.007,
+            "total": 789.38
+          },
+          "coordinator_hold": {
+            "n": 32,
+            "p50": 193.787,
+            "p95": 228.059,
+            "p99": 275.054,
+            "total": 6322.03
+          }
+        },
+        "concurrent_read_20": {
+          "coordinator_wait": {
+            "n": 400,
+            "p50": 1074.137,
+            "p95": 1485.628,
+            "p99": 2194.333,
+            "total": 451318.3
+          },
+          "coordinator_hold": {
+            "n": 400,
+            "p50": 53.863,
+            "p95": 84.822,
+            "p99": 137.061,
+            "total": 24340.86
+          }
+        },
+        "concurrent_begin_20": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 13295.391,
+            "p95": 14402.142,
+            "p99": 14508.322,
+            "total": 430053.36
+          },
+          "journal_reserve": {
+            "n": 40,
+            "p50": 27.558,
+            "p95": 38.323,
+            "p99": 41.556,
+            "total": 1151.47
+          },
+          "marker": {
+            "n": 40,
+            "p50": 27.602,
+            "p95": 35.375,
+            "p99": 38.762,
+            "total": 1129.87
+          },
+          "materialization": {
+            "n": 40,
+            "p50": 58.004,
+            "p95": 80.874,
+            "p99": 99.929,
+            "total": 2437.34
+          },
+          "verification": {
+            "n": 40,
+            "p50": 445.946,
+            "p95": 863.015,
+            "p99": 894.982,
+            "total": 20723.85
+          },
+          "publication": {
+            "n": 40,
+            "p50": 29.821,
+            "p95": 50.756,
+            "p99": 59.769,
+            "total": 1280.97
+          },
+          "journal_receipt": {
+            "n": 40,
+            "p50": 28.871,
+            "p95": 40.473,
+            "p99": 49.628,
+            "total": 1229.9
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 709.364,
+            "p95": 1105.081,
+            "p99": 1176.778,
+            "total": 30667.81
+          }
+        },
+        "concurrent_finish_20": {
+          "coordinator_wait": {
+            "n": 40,
+            "p50": 29128.926,
+            "p95": 29906.057,
+            "p99": 30104.951,
+            "total": 890235.26
+          },
+          "journal_reserve": {
+            "n": 40,
+            "p50": 29.804,
+            "p95": 46.822,
+            "p99": 73.328,
+            "total": 1272.48
+          },
+          "marker": {
+            "n": 40,
+            "p50": 30.202,
+            "p95": 44.201,
+            "p99": 51.883,
+            "total": 1274.17
+          },
+          "materialization": {
+            "n": 40,
+            "p50": 75.989,
+            "p95": 113.903,
+            "p99": 151.05,
+            "total": 3306.72
+          },
+          "verification": {
+            "n": 40,
+            "p50": 615.102,
+            "p95": 1200.895,
+            "p99": 1558.186,
+            "total": 25928.06
+          },
+          "publication": {
+            "n": 40,
+            "p50": 30.794,
+            "p95": 49.972,
+            "p99": 58.214,
+            "total": 1339.18
+          },
+          "trace_visibility": {
+            "n": 40,
+            "p50": 635.134,
+            "p95": 989.535,
+            "p99": 1233.818,
+            "total": 24010.65
+          },
+          "journal_receipt": {
+            "n": 40,
+            "p50": 30.799,
+            "p95": 60.633,
+            "p99": 73.414,
+            "total": 1397.82
+          },
+          "coordinator_hold": {
+            "n": 40,
+            "p50": 1559.325,
+            "p95": 1881.859,
+            "p99": 1926.652,
+            "total": 62305.2
+          }
+        }
+      },
+      "http": {
+        "list_first_page": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 14.953,
+            "p95": 23.241,
+            "p99": 25.884,
+            "total": 624.97
+          },
+          "authority_schema": {
+            "n": 80,
+            "p50": 8.568,
+            "p95": 13.958,
+            "p99": 18.383,
+            "total": 722.51
+          },
+          "ch_list_conversations": {
+            "n": 40,
+            "p50": 29.02,
+            "p95": 42.826,
+            "p99": 55.864,
+            "total": 1248.95
+          }
+        },
+        "list_next_page": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 8.858,
+            "p95": 14.647,
+            "p99": 26.76,
+            "total": 401.39
+          },
+          "authority_schema": {
+            "n": 80,
+            "p50": 4.312,
+            "p95": 7.572,
+            "p99": 17.176,
+            "total": 394.05
+          },
+          "ch_list_conversations": {
+            "n": 40,
+            "p50": 26.574,
+            "p95": 39.594,
+            "p99": 69.321,
+            "total": 1182.45
+          }
+        },
+        "messages": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 6.024,
+            "p95": 10.083,
+            "p99": 15.981,
+            "total": 269.08
+          },
+          "ch_write_snapshot": {
+            "n": 40,
+            "p50": 17.447,
+            "p95": 24.025,
+            "p99": 28.795,
+            "total": 745.61
+          },
+          "authority_schema": {
+            "n": 40,
+            "p50": 5.087,
+            "p95": 7.016,
+            "p99": 14.778,
+            "total": 223.25
+          },
+          "ch_get_messages": {
+            "n": 40,
+            "p50": 19.995,
+            "p95": 31.909,
+            "p99": 37.158,
+            "total": 867.96
+          }
+        },
+        "context_service": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 5.975,
+            "p95": 8.992,
+            "p99": 12.272,
+            "total": 259.31
+          },
+          "authority_schema": {
+            "n": 40,
+            "p50": 4.883,
+            "p95": 6.848,
+            "p99": 44.019,
+            "total": 244.35
+          },
+          "ch_get_context": {
+            "n": 40,
+            "p50": 23.832,
+            "p95": 29.599,
+            "p99": 31.759,
+            "total": 971.54
+          }
+        },
+        "trace": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 6.582,
+            "p95": 8.92,
+            "p99": 11.796,
+            "total": 271.29
+          },
+          "ch_write_snapshot": {
+            "n": 80,
+            "p50": 13.559,
+            "p95": 17.55,
+            "p99": 23.67,
+            "total": 1104.71
+          },
+          "authority_schema": {
+            "n": 40,
+            "p50": 5.205,
+            "p95": 6.535,
+            "p99": 7.471,
+            "total": 216.61
+          },
+          "ch_get_trace": {
+            "n": 40,
+            "p50": 22.444,
+            "p95": 32.059,
+            "p99": 33.219,
+            "total": 937.26
+          }
+        },
+        "agent_list": {
+          "authority_gsql": {
+            "n": 60,
+            "p50": 5.814,
+            "p95": 8.292,
+            "p99": 17.096,
+            "total": 373.91
+          },
+          "authority_schema": {
+            "n": 60,
+            "p50": 4.95,
+            "p95": 6.785,
+            "p99": 9.89,
+            "total": 311.51
+          },
+          "ch_write_snapshot": {
+            "n": 654,
+            "p50": 18.083,
+            "p95": 34.43,
+            "p99": 47.111,
+            "total": 13174.71
+          },
+          "upsert": {
+            "n": 260,
+            "p50": 15.229,
+            "p95": 22.511,
+            "p99": 30.337,
+            "total": 4168.83
+          },
+          "ch_list_conversations": {
+            "n": 20,
+            "p50": 26.726,
+            "p95": 44.021,
+            "p99": 48.211,
+            "total": 580.06
+          },
+          "ch_get_context": {
+            "n": 100,
+            "p50": 15.29,
+            "p95": 24.458,
+            "p99": 30.566,
+            "total": 1652.36
+          },
+          "ch_get_trace": {
+            "n": 50,
+            "p50": 19.814,
+            "p95": 30.32,
+            "p99": 44.917,
+            "total": 1004.12
+          }
+        },
+        "begin_service": {
+          "authority_gsql": {
+            "n": 32,
+            "p50": 5.838,
+            "p95": 7.829,
+            "p99": 7.948,
+            "total": 190.77
+          },
+          "authority_schema": {
+            "n": 32,
+            "p50": 4.705,
+            "p95": 6.382,
+            "p99": 7.27,
+            "total": 159.04
+          },
+          "ch_write_snapshot": {
+            "n": 552,
+            "p50": 17.457,
+            "p95": 30.633,
+            "p99": 45.283,
+            "total": 10138.86
+          },
+          "upsert": {
+            "n": 192,
+            "p50": 15.142,
+            "p95": 24.339,
+            "p99": 30.342,
+            "total": 3106.25
+          }
+        },
+        "finish_service": {
+          "authority_gsql": {
+            "n": 32,
+            "p50": 6.008,
+            "p95": 9.115,
+            "p99": 9.175,
+            "total": 207.54
+          },
+          "authority_schema": {
+            "n": 32,
+            "p50": 5.236,
+            "p95": 7.529,
+            "p99": 9.442,
+            "total": 175.59
+          },
+          "ch_write_snapshot": {
+            "n": 573,
+            "p50": 19.095,
+            "p95": 32.515,
+            "p99": 43.658,
+            "total": 11411.43
+          },
+          "upsert": {
+            "n": 224,
+            "p50": 14.813,
+            "p95": 24.905,
+            "p99": 32.802,
+            "total": 3646.54
+          },
+          "ch_get_trace": {
+            "n": 347,
+            "p50": 19.09,
+            "p95": 31.588,
+            "p99": 42.414,
+            "total": 7296.37
+          }
+        },
+        "feedback": {
+          "authority_gsql": {
+            "n": 32,
+            "p50": 6.328,
+            "p95": 9.885,
+            "p99": 13.607,
+            "total": 216.62
+          },
+          "ch_write_snapshot": {
+            "n": 352,
+            "p50": 12.155,
+            "p95": 19.501,
+            "p99": 25.481,
+            "total": 4599.57
+          },
+          "authority_schema": {
+            "n": 32,
+            "p50": 5.125,
+            "p95": 7.369,
+            "p99": 7.994,
+            "total": 171.39
+          },
+          "upsert": {
+            "n": 160,
+            "p50": 13.546,
+            "p95": 23.509,
+            "p99": 34.475,
+            "total": 2295.94
+          }
+        },
+        "delete": {
+          "authority_gsql": {
+            "n": 32,
+            "p50": 5.861,
+            "p95": 10.817,
+            "p99": 11.333,
+            "total": 205.76
+          },
+          "ch_write_snapshot": {
+            "n": 320,
+            "p50": 11.546,
+            "p95": 17.084,
+            "p99": 25.094,
+            "total": 3897.93
+          },
+          "authority_schema": {
+            "n": 32,
+            "p50": 4.918,
+            "p95": 6.968,
+            "p99": 12.28,
+            "total": 167.1
+          },
+          "upsert": {
+            "n": 128,
+            "p50": 13.553,
+            "p95": 19.971,
+            "p99": 25.575,
+            "total": 1846.06
+          }
+        },
+        "concurrent_read_20": {
+          "authority_gsql": {
+            "n": 400,
+            "p50": 7.501,
+            "p95": 14.598,
+            "p99": 31.435,
+            "total": 3648.79
+          },
+          "authority_schema": {
+            "n": 500,
+            "p50": 4.221,
+            "p95": 6.16,
+            "p99": 12.549,
+            "total": 2273.49
+          },
+          "ch_list_conversations": {
+            "n": 100,
+            "p50": 26.507,
+            "p95": 37.809,
+            "p99": 54.185,
+            "total": 2828.9
+          },
+          "ch_write_snapshot": {
+            "n": 300,
+            "p50": 16.766,
+            "p95": 29.756,
+            "p99": 74.319,
+            "total": 6215.79
+          },
+          "ch_get_messages": {
+            "n": 300,
+            "p50": 18.525,
+            "p95": 31.41,
+            "p99": 47.839,
+            "total": 6526.89
+          }
+        },
+        "concurrent_begin_20": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 6.811,
+            "p95": 9.692,
+            "p99": 13.35,
+            "total": 284.3
+          },
+          "authority_schema": {
+            "n": 40,
+            "p50": 4.647,
+            "p95": 6.892,
+            "p99": 9.57,
+            "total": 205.76
+          },
+          "ch_write_snapshot": {
+            "n": 678,
+            "p50": 17.403,
+            "p95": 27.444,
+            "p99": 47.94,
+            "total": 12057.43
+          },
+          "upsert": {
+            "n": 240,
+            "p50": 14.978,
+            "p95": 21.756,
+            "p99": 30.378,
+            "total": 3796.81
+          }
+        },
+        "concurrent_finish_20": {
+          "authority_gsql": {
+            "n": 40,
+            "p50": 6.929,
+            "p95": 11.056,
+            "p99": 15.005,
+            "total": 298.27
+          },
+          "authority_schema": {
+            "n": 40,
+            "p50": 5.031,
+            "p95": 8.036,
+            "p99": 8.9,
+            "total": 219.83
+          },
+          "ch_write_snapshot": {
+            "n": 758,
+            "p50": 21.252,
+            "p95": 37.359,
+            "p99": 52.311,
+            "total": 16555.74
+          },
+          "upsert": {
+            "n": 280,
+            "p50": 16.067,
+            "p95": 26.247,
+            "p99": 37.098,
+            "total": 4845.52
+          },
+          "ch_get_trace": {
+            "n": 361,
+            "p50": 20.142,
+            "p95": 34.362,
+            "p99": 50.536,
+            "total": 7898.12
+          }
+        }
+      },
+      "backend_resource": {
+        "peak_rss_kib": 251576,
+        "cpu_seconds": 27.703
+      },
+      "receipt": {
+        "a": {
+          "rooms": 9999,
+          "messages": 99990,
+          "seconds": 15.73,
+          "first": "0b222491-6c2b-54d7-a846-45fe38edba8e",
+          "last": "3e4a1a4b-92e6-5f2a-be9c-e1a0e1f1507f"
+        },
+        "b": {
+          "rooms": 1,
+          "messages": 10,
+          "seconds": 0.03,
+          "first": "4d357c5c-18f7-5b97-b4d2-648a50b592d5",
+          "last": "4d357c5c-18f7-5b97-b4d2-648a50b592d5"
+        }
+      }
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": false,
+  "existing_container_ids_and_start_times_unchanged": true,
+  "container_resources": [
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "111.86%",
+      "MemUsage": "3.649GiB / 8GiB",
+      "MemPerc": "45.61%",
+      "NetIO": "11.8MB / 36.9MB",
+      "BlockIO": "80.5MB / 1.06GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "107.10%",
+      "MemUsage": "99.14MiB / 15.35GiB",
+      "MemPerc": "0.63%",
+      "NetIO": "914B / 126B",
+      "BlockIO": "0B / 0B"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "179.75%",
+      "MemUsage": "3.649GiB / 8GiB",
+      "MemPerc": "45.61%",
+      "NetIO": "11.8MB / 36.9MB",
+      "BlockIO": "80.5MB / 1.06GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "1.37%",
+      "MemUsage": "148.1MiB / 15.35GiB",
+      "MemPerc": "0.94%",
+      "NetIO": "641kB / 30.9kB",
+      "BlockIO": "0B / 0B"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "106.18%",
+      "MemUsage": "3.648GiB / 8GiB",
+      "MemPerc": "45.60%",
+      "NetIO": "11.8MB / 36.9MB",
+      "BlockIO": "80.5MB / 1.06GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "0.20%",
+      "MemUsage": "149.4MiB / 15.35GiB",
+      "MemPerc": "0.95%",
+      "NetIO": "1.87MB / 70.7kB",
+      "BlockIO": "0B / 238kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "65.02%",
+      "MemUsage": "3.648GiB / 8GiB",
+      "MemPerc": "45.60%",
+      "NetIO": "11.8MB / 36.9MB",
+      "BlockIO": "80.5MB / 1.06GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "46.25%",
+      "MemUsage": "215.9MiB / 15.35GiB",
+      "MemPerc": "1.37%",
+      "NetIO": "2.11MB / 24.6MB",
+      "BlockIO": "0B / 242kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "257.69%",
+      "MemUsage": "3.716GiB / 8GiB",
+      "MemPerc": "46.45%",
+      "NetIO": "36.2MB / 37MB",
+      "BlockIO": "80.5MB / 1.07GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "50.98%",
+      "MemUsage": "215.9MiB / 15.35GiB",
+      "MemPerc": "1.37%",
+      "NetIO": "2.32MB / 81.8MB",
+      "BlockIO": "0B / 242kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "187.77%",
+      "MemUsage": "3.798GiB / 8GiB",
+      "MemPerc": "47.48%",
+      "NetIO": "93.2MB / 37.1MB",
+      "BlockIO": "80.5MB / 1.09GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "4.84%",
+      "MemUsage": "217.2MiB / 15.35GiB",
+      "MemPerc": "1.38%",
+      "NetIO": "2.73MB / 109MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "150.79%",
+      "MemUsage": "3.834GiB / 8GiB",
+      "MemPerc": "47.93%",
+      "NetIO": "120MB / 37.5MB",
+      "BlockIO": "80.5MB / 1.1GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "11.11%",
+      "MemUsage": "217.6MiB / 15.35GiB",
+      "MemPerc": "1.38%",
+      "NetIO": "3.14MB / 109MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "161.16%",
+      "MemUsage": "3.815GiB / 8GiB",
+      "MemPerc": "47.69%",
+      "NetIO": "121MB / 37.9MB",
+      "BlockIO": "80.5MB / 1.11GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "22.39%",
+      "MemUsage": "218.1MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "5.5MB / 110MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "168.12%",
+      "MemUsage": "3.862GiB / 8GiB",
+      "MemPerc": "48.27%",
+      "NetIO": "121MB / 39.8MB",
+      "BlockIO": "80.5MB / 1.11GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "10.14%",
+      "MemUsage": "218MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "7.31MB / 110MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "131.59%",
+      "MemUsage": "3.821GiB / 8GiB",
+      "MemPerc": "47.76%",
+      "NetIO": "121MB / 41.9MB",
+      "BlockIO": "80.5MB / 1.14GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "8.62%",
+      "MemUsage": "218MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "8.08MB / 110MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "141.45%",
+      "MemUsage": "3.818GiB / 8GiB",
+      "MemPerc": "47.72%",
+      "NetIO": "121MB / 42.6MB",
+      "BlockIO": "80.5MB / 1.14GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "9.78%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "8.86MB / 111MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "143.52%",
+      "MemUsage": "3.826GiB / 8GiB",
+      "MemPerc": "47.82%",
+      "NetIO": "122MB / 43.4MB",
+      "BlockIO": "80.5MB / 1.17GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "9.98%",
+      "MemUsage": "218.1MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "9.61MB / 111MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "119.96%",
+      "MemUsage": "3.819GiB / 8GiB",
+      "MemPerc": "47.74%",
+      "NetIO": "122MB / 44.1MB",
+      "BlockIO": "80.5MB / 1.19GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "8.24%",
+      "MemUsage": "218.1MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "10.3MB / 111MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "138.79%",
+      "MemUsage": "3.819GiB / 8GiB",
+      "MemPerc": "47.74%",
+      "NetIO": "122MB / 44.8MB",
+      "BlockIO": "80.5MB / 1.2GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.40%",
+      "MemUsage": "218.2MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "11MB / 112MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "125.26%",
+      "MemUsage": "3.817GiB / 8GiB",
+      "MemPerc": "47.71%",
+      "NetIO": "122MB / 45.5MB",
+      "BlockIO": "80.5MB / 1.21GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.94%",
+      "MemUsage": "218.2MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "11.7MB / 112MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "126.49%",
+      "MemUsage": "3.819GiB / 8GiB",
+      "MemPerc": "47.74%",
+      "NetIO": "123MB / 46.1MB",
+      "BlockIO": "80.5MB / 1.21GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.00%",
+      "MemUsage": "218.4MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "12.4MB / 112MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "103.53%",
+      "MemUsage": "3.821GiB / 8GiB",
+      "MemPerc": "47.76%",
+      "NetIO": "123MB / 46.8MB",
+      "BlockIO": "80.5MB / 1.23GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.35%",
+      "MemUsage": "218.2MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "13.1MB / 112MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "112.15%",
+      "MemUsage": "3.816GiB / 8GiB",
+      "MemPerc": "47.70%",
+      "NetIO": "123MB / 47.5MB",
+      "BlockIO": "80.5MB / 1.24GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.08%",
+      "MemUsage": "218.2MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "13.7MB / 113MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "135.26%",
+      "MemUsage": "3.824GiB / 8GiB",
+      "MemPerc": "47.80%",
+      "NetIO": "123MB / 48MB",
+      "BlockIO": "80.5MB / 1.25GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "5.25%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "14.1MB / 113MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "142.84%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.83%",
+      "NetIO": "124MB / 48.6MB",
+      "BlockIO": "80.5MB / 1.26GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "4.43%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "14.8MB / 113MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "126.40%",
+      "MemUsage": "3.823GiB / 8GiB",
+      "MemPerc": "47.79%",
+      "NetIO": "124MB / 49.2MB",
+      "BlockIO": "80.5MB / 1.27GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.36%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "15.6MB / 113MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "142.69%",
+      "MemUsage": "3.822GiB / 8GiB",
+      "MemPerc": "47.77%",
+      "NetIO": "124MB / 50.1MB",
+      "BlockIO": "80.5MB / 1.28GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.05%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "16.5MB / 114MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "144.09%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "124MB / 50.8MB",
+      "BlockIO": "80.5MB / 1.29GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "3.88%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "17.2MB / 114MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "150.12%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "124MB / 51.6MB",
+      "BlockIO": "80.5MB / 1.3GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "17.90%",
+      "MemUsage": "218.3MiB / 15.35GiB",
+      "MemPerc": "1.39%",
+      "NetIO": "18.5MB / 114MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "172.44%",
+      "MemUsage": "3.822GiB / 8GiB",
+      "MemPerc": "47.77%",
+      "NetIO": "125MB / 52.9MB",
+      "BlockIO": "80.5MB / 1.32GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "15.63%",
+      "MemUsage": "223.2MiB / 15.35GiB",
+      "MemPerc": "1.42%",
+      "NetIO": "20.2MB / 115MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "94.19%",
+      "MemUsage": "3.834GiB / 8GiB",
+      "MemPerc": "47.92%",
+      "NetIO": "125MB / 54.4MB",
+      "BlockIO": "80.5MB / 1.32GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "31.18%",
+      "MemUsage": "224.3MiB / 15.35GiB",
+      "MemPerc": "1.43%",
+      "NetIO": "22.7MB / 115MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "118.12%",
+      "MemUsage": "3.821GiB / 8GiB",
+      "MemPerc": "47.76%",
+      "NetIO": "126MB / 56.8MB",
+      "BlockIO": "80.5MB / 1.33GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "28.52%",
+      "MemUsage": "224.8MiB / 15.35GiB",
+      "MemPerc": "1.43%",
+      "NetIO": "25.2MB / 116MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "135.38%",
+      "MemUsage": "3.836GiB / 8GiB",
+      "MemPerc": "47.95%",
+      "NetIO": "126MB / 59.3MB",
+      "BlockIO": "80.5MB / 1.33GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "17.55%",
+      "MemUsage": "226.3MiB / 15.35GiB",
+      "MemPerc": "1.44%",
+      "NetIO": "27.7MB / 116MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "103.83%",
+      "MemUsage": "3.824GiB / 8GiB",
+      "MemPerc": "47.80%",
+      "NetIO": "126MB / 61.7MB",
+      "BlockIO": "80.5MB / 1.36GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.31%",
+      "MemUsage": "227.1MiB / 15.35GiB",
+      "MemPerc": "1.44%",
+      "NetIO": "28.3MB / 116MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "114.90%",
+      "MemUsage": "3.82GiB / 8GiB",
+      "MemPerc": "47.75%",
+      "NetIO": "127MB / 62.4MB",
+      "BlockIO": "80.5MB / 1.36GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.76%",
+      "MemUsage": "228.3MiB / 15.35GiB",
+      "MemPerc": "1.45%",
+      "NetIO": "29.1MB / 117MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "121.54%",
+      "MemUsage": "3.825GiB / 8GiB",
+      "MemPerc": "47.81%",
+      "NetIO": "127MB / 63MB",
+      "BlockIO": "80.5MB / 1.38GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.69%",
+      "MemUsage": "228.1MiB / 15.35GiB",
+      "MemPerc": "1.45%",
+      "NetIO": "29.8MB / 117MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "110.11%",
+      "MemUsage": "3.828GiB / 8GiB",
+      "MemPerc": "47.85%",
+      "NetIO": "127MB / 63.7MB",
+      "BlockIO": "80.5MB / 1.39GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "6.61%",
+      "MemUsage": "228.8MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "30.4MB / 117MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "125.04%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "127MB / 64.3MB",
+      "BlockIO": "80.5MB / 1.4GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.99%",
+      "MemUsage": "229.3MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "31.3MB / 117MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "134.74%",
+      "MemUsage": "3.828GiB / 8GiB",
+      "MemPerc": "47.85%",
+      "NetIO": "127MB / 65.2MB",
+      "BlockIO": "80.5MB / 1.41GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.66%",
+      "MemUsage": "229.8MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "32MB / 118MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "134.34%",
+      "MemUsage": "3.83GiB / 8GiB",
+      "MemPerc": "47.87%",
+      "NetIO": "128MB / 65.9MB",
+      "BlockIO": "80.5MB / 1.42GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.43%",
+      "MemUsage": "230.3MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "32.8MB / 118MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "153.24%",
+      "MemUsage": "3.83GiB / 8GiB",
+      "MemPerc": "47.87%",
+      "NetIO": "128MB / 66.6MB",
+      "BlockIO": "80.5MB / 1.43GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "7.17%",
+      "MemUsage": "230.2MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "33.6MB / 118MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "122.99%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "128MB / 67.5MB",
+      "BlockIO": "80.5MB / 1.44GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "8.53%",
+      "MemUsage": "230MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "34.4MB / 118MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "130.00%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "128MB / 68.2MB",
+      "BlockIO": "80.5MB / 1.45GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "9.82%",
+      "MemUsage": "229.8MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "35MB / 119MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "163.79%",
+      "MemUsage": "3.83GiB / 8GiB",
+      "MemPerc": "47.88%",
+      "NetIO": "129MB / 68.9MB",
+      "BlockIO": "80.5MB / 1.46GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "5.44%",
+      "MemUsage": "229.6MiB / 15.35GiB",
+      "MemPerc": "1.46%",
+      "NetIO": "35.6MB / 119MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "225.92%",
+      "MemUsage": "3.828GiB / 8GiB",
+      "MemPerc": "47.85%",
+      "NetIO": "129MB / 69.5MB",
+      "BlockIO": "80.5MB / 1.47GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-ad4b44f8f0",
+      "CPUPerc": "59.31%",
+      "MemUsage": "232.5MiB / 15.35GiB",
+      "MemPerc": "1.48%",
+      "NetIO": "36.4MB / 119MB",
+      "BlockIO": "0B / 1.94MB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "100.80%",
+      "MemUsage": "3.827GiB / 8GiB",
+      "MemPerc": "47.84%",
+      "NetIO": "129MB / 70.1MB",
+      "BlockIO": "80.5MB / 1.49GB"
+    }
+  ]
+}

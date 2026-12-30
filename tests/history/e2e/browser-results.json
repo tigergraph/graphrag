@@ -1,0 +1,131 @@
+{
+  "knowledge_fixture_created_and_read": true,
+  "knowledge_fixture_book": "Sable Orchard Almanac",
+  "knowledge_instance_id": "3b7d7726a7f0183300a85b1bd9992a9696a3ad1b386e9921157af27d8a6fa76d",
+  "history_instance_id": "43b7ab84423b53333c44eaddd176e2c3c20ffdef585b62bb54ccae086e3df88b",
+  "migration": {
+    "conversations": 3,
+    "tombstones": 1,
+    "messages": 7,
+    "traces": 2,
+    "steps": 4
+  },
+  "frontend": {
+    "container_id": "7647a40aaaa4536b2809b2f4a3a4fdf0e383730578847275e3724fd46ea4bb02",
+    "image_id": "sha256:6cc9d02ae98fdb9116b03cf27ebd06ee4df8960827a275723413dfa139371088",
+    "source_sha256": "492f5b2d29c9ecedc05ad0b73fea04ffd6befed3611047e699abcd50cb142b40"
+  },
+  "backend": {
+    "container_id": "4c9b45fe0aa374495720937347ded1dfb3b1ad743edd8b56b189548dc9d0396c",
+    "image_id": "sha256:abd4d4c35b34c7919366990f3282609c5891a6ec698fe3451308a8961c89cc74",
+    "source_sha256": "eb752908da1ac3f24c0c721a31a64f6f1a06addc0312e0343d9228417ac099b7"
+  },
+  "live_unmodified": {
+    "application_http": 200,
+    "response_matched_graph_title": false,
+    "trace_http": 200,
+    "step_names": [
+      "triage",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "answer"
+    ],
+    "tool_calls": [
+      {
+        "tool": "graphrag__get_schema",
+        "ok": true,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__structural_retrieve",
+        "ok": false,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__structural_retrieve",
+        "ok": false,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__structural_retrieve",
+        "ok": false,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__hybrid_search",
+        "ok": false,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__community_search",
+        "ok": false,
+        "note": ""
+      }
+    ],
+    "structural_tool_recorded": true,
+    "structural_tool_succeeded": false,
+    "terminal_status": "SUCCEEDED"
+  },
+  "live_with_api_reference_fixture": {
+    "application_http": 200,
+    "response_matched_graph_title": true,
+    "trace_http": 200,
+    "step_names": [
+      "triage",
+      "react_iteration",
+      "tool",
+      "react_iteration",
+      "tool",
+      "answer"
+    ],
+    "tool_calls": [
+      {
+        "tool": "graphrag__get_schema",
+        "ok": true,
+        "note": ""
+      },
+      {
+        "tool": "graphrag__structural_retrieve",
+        "ok": true,
+        "note": ""
+      }
+    ],
+    "structural_tool_recorded": true,
+    "structural_tool_succeeded": true,
+    "terminal_status": "SUCCEEDED"
+  },
+  "backend_after_restart": {
+    "container_id": "4c9b45fe0aa374495720937347ded1dfb3b1ad743edd8b56b189548dc9d0396c",
+    "image_id": "sha256:abd4d4c35b34c7919366990f3282609c5891a6ec698fe3451308a8961c89cc74",
+    "source_sha256": "eb752908da1ac3f24c0c721a31a64f6f1a06addc0312e0343d9228417ac099b7"
+  },
+  "browser": {
+    "owners_created_rooms": true,
+    "multi_turn_recall": true,
+    "room_a": "57ac1407-b948-58ae-ac7f-c35bce740a6c",
+    "room_b": "420a1ea0-c230-5dcc-ab54-893d29eaa985",
+    "answer_a": "f09f4e98-ef3c-5833-a97f-cbebb5b935fa",
+    "answer_b": "bae7c4fb-4184-5261-a02e-f0f75c42e089",
+    "agent_lists_owner_only": true,
+    "explicit_foreign_denied": true,
+    "foreign_http": 404,
+    "reload_retained_original_ids": true,
+    "trace_owner_and_superuser_checks": true,
+    "restart_retained_history_and_trace": true,
+    "migrated_conversation_trace_feedback_and_agent": true
+  },
+  "independent_database_owner_and_message_verification": true,
+  "independent_trace_verification_for_both_owners": true,
+  "legacy_trace_files_created": 0,
+  "original_container_fingerprint_unchanged": true
+}

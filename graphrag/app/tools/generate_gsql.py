@@ -73,6 +73,9 @@ class GenerateGSQL(BaseTool):
             str:
                 GSQL query for the question.
         """
+        from history.knowledge import private_mode
+        if private_mode():
+            raise ValueError("Generated GSQL is unavailable to this agent")
         PROMPT = PromptTemplate(
             template=self.llm.generate_gsql_prompt,
             input_variables=[

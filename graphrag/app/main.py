@@ -14,6 +14,7 @@
 
 import json
 import logging
+import os
 import time
 import uuid
 from base64 import b64decode
@@ -31,6 +32,8 @@ from common.db.connections import (get_db_connection_id_token,
 from common.logs.log import req_id_cv
 from common.logs.logwriter import LogWriter
 from common.metrics.prometheus_metrics import metrics as pmetrics
+from history.access import reject_request
+from history.runtime import history_lifespan
 
 from contextlib import asynccontextmanager
 
@@ -64,17 +67,18 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logging.getLogger(__name__).warning(f"agentic capability check skipped: {e}")
 
-    yield
-
-    # --- shutdown ---
-    # Close every cached external-MCP client and stop the dedicated event loop
-    # so stdio subprocesses don't outlive the worker.
     try:
-        from mcp_addons import shutdown_all, stop_loop, run_async
-        await run_async(shutdown_all())
-        stop_loop()
-    except Exception as e:
-        logging.getLogger(__name__).warning(f"mcp_addons shutdown failed: {e}")
+        from routers.ui import _parse_user_roles_detail
+        async with history_lifespan(app, _parse_user_roles_detail):
+            yield
+    finally:
+        # Close every cached external-MCP client and stop the dedicated event loop.
+        try:
+            from mcp_addons import shutdown_all, stop_loop, run_async
+            await run_async(shutdown_all())
+            stop_loop()
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"mcp_addons shutdown failed: {e}")
 
 
 if PRODUCTION:
@@ -85,12 +89,14 @@ if PRODUCTION:
 else:
     app = FastAPI(title="TigerGraph GraphRAG", lifespan=lifespan)
 
+app.state.history_backend = os.getenv("HISTORY_BACKEND", "legacy")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[] if os.getenv("HISTORY_BACKEND") == "tigergraph" else ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-History-Next-Cursor"],
 )
 
 app.include_router(routers.root_router, prefix=PATH_PREFIX)
@@ -126,7 +132,7 @@ async def get_basic_auth_credentials(request: Request):
         decoded_credentials = b64decode(encoded_credentials).decode("utf-8")
         username, _ = decoded_credentials.split(":", 1)
     except (ValueError, UnicodeDecodeError):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        return ""
 
     return username
 
@@ -163,14 +169,23 @@ async def log_requests(request: Request, call_next):
             "requestId": req_id,
         }
         LogWriter.audit_log(json.dumps(audit_log_entry), mask_pii=False)
-        update_metrics(start_time=start_time, label=request.url.path)
+        label = request.url.path
+        if request.app.state.history_backend == "tigergraph":
+            label = getattr(request.scope.get("route"), "path", "unmatched")
+        update_metrics(start_time=start_time, label=label)
 
     return response
 
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    graphname = request.url.components.path.split("/")[1]
+    path = request.scope["path"].removeprefix(PATH_PREFIX + "/")
+    graphname = path.split("/", 1)[0]
+    private = request.app.state.history_backend == "tigergraph"
+    if private:
+        denied = reject_request(request, path)
+        if denied is not None:
+            return denied
     if (
         graphname == ""
         or graphname == "docs"
@@ -180,14 +195,22 @@ async def auth_middleware(request: Request, call_next):
         # allow the UI endpoints to authenticate without knowing graph name
         or graphname == "ui"
     ):
-        return await call_next(request)
+        response = await call_next(request)
+        if private and graphname == "ui":
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     authorization = request.headers.get("Authorization")
     if authorization:
+        if private and (len(authorization.split()) != 2 or authorization.split()[0].lower() not in {"basic", "bearer"}):
+            return JSONResponse({"detail": "Invalid authorization"}, status_code=401)
         scheme, credentials = authorization.split()
         if scheme.lower() == "basic":
             LogWriter.info("Authenticating with basic auth")
-            username, password = b64decode(credentials).decode().split(":", 1)
+            try:
+                username, password = b64decode(credentials, validate=private).decode().split(":", 1)
+            except ValueError:
+                return JSONResponse({"detail": "Invalid authorization"}, status_code=401)
             credentials = HTTPBasicCredentials(username=username, password=password)
             try:
                 conn = get_db_connection_pwd(graphname, credentials)

@@ -1,0 +1,47 @@
+// Test queries installed only on the synthetic copy of the history schema.
+CREATE OR REPLACE QUERY ch_probe_mutation(
+  STRING owner_id, STRING conversation_id, STRING question_id, STRING trace_id,
+  STRING mode, STRING fault_id = "", BOOL read_committed = true
+) FOR GRAPH ChWriteProbe SYNTAX v2 {
+  EXCEPTION injected_abort(41001);
+  // The existing owner is updated so the abort check covers both new records
+  // and changes to records which were visible before the request.
+  INSERT INTO CH_User VALUES (owner_id, 2);
+  INSERT INTO CH_Conversation VALUES (
+    conversation_id, owner_id, "synthetic-graph", "Probe", "Atomicity fixture",
+    2, 2, 0, "ACTIVE", 1, 1, question_id, trace_id);
+  INSERT INTO CH_Message VALUES (
+    question_id, conversation_id, "", 1, trace_id, "synthetic-digest", "RUNNING",
+    "user", "Synthetic probe", "fixture", 2, 2, 0, 0, "", "", -1, "{}");
+  INSERT INTO CH_Trace VALUES (
+    trace_id, conversation_id, "synthetic-request", question_id, "", "classic", "RUNNING",
+    2, 0, 0, 0, -1, -1, -1, "", 1, "{}", 0, 0, false);
+  INSERT INTO CH_OWNS VALUES (owner_id, conversation_id);
+  INSERT INTO CH_HAS_MESSAGE VALUES (conversation_id, question_id);
+  INSERT INTO CH_HAS_TRACE VALUES (conversation_id, trace_id);
+  INSERT INTO CH_FOR_QUESTION VALUES (trace_id, question_id);
+
+  IF mode == "abort" THEN
+    RAISE injected_abort("Synthetic fault after all mutations");
+  END;
+  IF mode == "missing_edge" THEN
+    INSERT INTO CH_REPLIES_TO VALUES (question_id, question_id + "-absent");
+  END;
+  IF mode == "bad_primary_id" THEN
+    INSERT INTO CH_TraceStep VALUES (
+      fault_id, trace_id, 1, "probe", "fixture", 0, "null", "null", "null", false);
+  END;
+  PRINT "completed" AS status;
+}
+
+CREATE OR REPLACE QUERY ch_probe_read(STRING owner_id, BOOL read_committed = true)
+FOR GRAPH ChWriteProbe SYNTAX v2 {
+  SetAccum<STRING> @@owners;
+  @@owners += owner_id;
+  Owners = to_vertex_set(@@owners, "CH_User");
+  Conversations = SELECT c FROM Owners:u -(CH_OWNS>)- CH_Conversation:c;
+  Messages = SELECT m FROM Conversations:c -(CH_HAS_MESSAGE>)- CH_Message:m;
+  Traces = SELECT t FROM Conversations:c -(CH_HAS_TRACE>)- CH_Trace:t;
+  PRINT Owners[Owners.created_ms] AS owners, Conversations.size() AS conversations,
+        Messages.size() AS messages, Traces.size() AS traces;
+}

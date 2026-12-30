@@ -1,0 +1,145 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase8-b4bda957a812-38e7dad344e6",
+    "image_id": "sha256:4a0af5fb28a03563fb0bb9f35127ff6dae92872a7327653e2e8dbe511e862e73",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "38e7dad344e6c6eecffa805712dee0c591bfdb6124d47fcf10dd16fb151fdfcc"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "focused_preview_service": {
+        "n": 40,
+        "p50": 144.007,
+        "p95": 183.632,
+        "p99": 196.729,
+        "total": 5916.77,
+        "attempts": 40,
+        "throughput_per_second": 6.76,
+        "error_rate": 0.0,
+        "errors": {}
+      },
+      "query_counts": {
+        "ch_write_snapshot": 40,
+        "ch_list_conversations": 40,
+        "ch_get_context": 200
+      },
+      "receipt": {},
+      "exact_prompt_on_warm_fixture": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": false,
+  "existing_container_ids_and_start_times_unchanged": true,
+  "container_resources": [
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "98.75%",
+      "MemUsage": "3.957GiB / 8GiB",
+      "MemPerc": "49.46%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "104.11%",
+      "MemUsage": "113.8MiB / 15.35GiB",
+      "MemPerc": "0.72%",
+      "NetIO": "956B / 126B",
+      "BlockIO": "12.3kB / 0B"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "113.57%",
+      "MemUsage": "3.956GiB / 8GiB",
+      "MemPerc": "49.46%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "0.00%",
+      "MemUsage": "148.5MiB / 15.35GiB",
+      "MemPerc": "0.94%",
+      "NetIO": "752kB / 34kB",
+      "BlockIO": "12.3kB / 0B"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "55.09%",
+      "MemUsage": "3.957GiB / 8GiB",
+      "MemPerc": "49.46%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "0.18%",
+      "MemUsage": "148.9MiB / 15.35GiB",
+      "MemPerc": "0.95%",
+      "NetIO": "1.17MB / 47.8kB",
+      "BlockIO": "12.3kB / 238kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "52.26%",
+      "MemUsage": "3.957GiB / 8GiB",
+      "MemPerc": "49.46%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "0.21%",
+      "MemUsage": "149.5MiB / 15.35GiB",
+      "MemPerc": "0.95%",
+      "NetIO": "1.75MB / 69.1kB",
+      "BlockIO": "12.3kB / 238kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "55.42%",
+      "MemUsage": "3.956GiB / 8GiB",
+      "MemPerc": "49.45%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "3.92%",
+      "MemUsage": "211.9MiB / 15.35GiB",
+      "MemPerc": "1.35%",
+      "NetIO": "2.11MB / 215kB",
+      "BlockIO": "16.4kB / 242kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "140.41%",
+      "MemUsage": "3.991GiB / 8GiB",
+      "MemPerc": "49.88%",
+      "NetIO": "357MB / 109MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    },
+    {
+      "Name": "tg-phase9a-tigergraph-f85701d2b5",
+      "CPUPerc": "15.13%",
+      "MemUsage": "212.1MiB / 15.35GiB",
+      "MemPerc": "1.35%",
+      "NetIO": "3.36MB / 573kB",
+      "BlockIO": "16.4kB / 242kB"
+    },
+    {
+      "Name": "tg-phase2b-history",
+      "CPUPerc": "126.47%",
+      "MemUsage": "3.973GiB / 8GiB",
+      "MemPerc": "49.66%",
+      "NetIO": "358MB / 111MB",
+      "BlockIO": "81.7MB / 2.79GB"
+    }
+  ]
+}

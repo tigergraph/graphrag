@@ -1,0 +1,87 @@
+CREATE OR REPLACE QUERY ch_get_messages(
+  STRING principal_key, SET<STRING> graph_keys, STRING conversation_id,
+  INT page_size = 25, STRING before_id = "",
+  BOOL read_committed = true
+) FOR GRAPH ChatHistory SYNTAX v2 {
+  SetAccum<STRING> @@conversation_ids, @@message_ids;
+  MaxAccum<STRING> @@tail_id;
+  MaxAccum<UINT> @@last_seq;
+  SetAccum<VERTEX<CH_Message>> @@page;
+  ListAccum<STRING> @@page_ids;
+  STRING status = "not_found";
+  STRING next_before_id = "";
+  BOOL has_more = false;
+
+  IF page_size < 1 OR page_size > 100 THEN
+    status = "invalid_argument";
+  ELSE
+    @@conversation_ids += conversation_id;
+    Seed = to_vertex_set(@@conversation_ids, "CH_Conversation");
+    Authorized = SELECT c FROM Seed:c -(CH_OWNED_BY>)- CH_User:u
+                 WHERE u.principal_key == principal_key AND c.owner_key == principal_key
+                   AND c.outdegree("CH_OWNED_BY") == 1 AND c.lifecycle_state == "ACTIVE"
+                   AND c.deleted_ms == 0 AND c.graph_key IN graph_keys
+                 ACCUM @@tail_id += c.tail_message_id, @@last_seq += c.last_seq;
+    IF Authorized.size() == 1 THEN
+      STRING anchor_id = before_id;
+      IF anchor_id == "" THEN anchor_id = @@tail_id; END;
+      IF anchor_id == "" AND @@last_seq == 0 THEN
+        status = "ok";
+      ELSE
+        @@message_ids += anchor_id;
+        Anchor = to_vertex_set(@@message_ids, "CH_Message");
+        Current = SELECT m FROM Anchor:m -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                  WHERE m.conversation_id == conversation_id
+                    AND c.conversation_id == conversation_id
+                    AND m.outdegree("CH_IN_CONVERSATION") == 1
+                    AND m.sequence_no > 0 AND m.sequence_no <= @@last_seq
+                    AND (before_id != "" OR m.sequence_no == @@last_seq);
+        IF Current.size() == 1 THEN
+          status = "ok";
+          IF before_id != "" THEN
+            Current = SELECT p FROM Current:m -(CH_PREVIOUS>)- CH_Message:p
+                      WHERE m.outdegree("CH_PREVIOUS") == 1
+                        AND p.conversation_id == conversation_id
+                        AND p.outdegree("CH_IN_CONVERSATION") == 1
+                        AND p.sequence_no > 0 AND p.sequence_no < m.sequence_no;
+          END;
+          INT taken = 0;
+          WHILE Current.size() == 1 AND taken < page_size DO
+            Member = SELECT m FROM Current:m -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                     WHERE c.conversation_id == conversation_id
+                     ACCUM @@page += m, @@page_ids += m.message_id;
+            IF Member.size() == 0 THEN
+              status = "inconsistent_data";
+              BREAK;
+            END;
+            taken = taken + 1;
+            Current = SELECT p FROM Member:m -(CH_PREVIOUS>)- CH_Message:p
+                      WHERE m.outdegree("CH_PREVIOUS") == 1
+                        AND p.conversation_id == conversation_id
+                        AND p.outdegree("CH_IN_CONVERSATION") == 1
+                        AND p.sequence_no > 0 AND p.sequence_no < m.sequence_no;
+          END;
+          IF status == "ok" AND Current.size() == 1 THEN
+            Next = SELECT m FROM Current:m -(CH_IN_CONVERSATION>)- CH_Conversation:c
+                   WHERE c.conversation_id == conversation_id;
+            IF Next.size() == 1 THEN
+              has_more = true;
+              next_before_id = @@page_ids.get(@@page_ids.size() - 1);
+            ELSE
+              status = "inconsistent_data";
+            END;
+          END;
+        END;
+      END;
+    END;
+  END;
+
+  IF status != "ok" THEN @@page.clear(); END;
+  Collected = @@page;
+  Rows = SELECT m FROM Collected:m ORDER BY m.sequence_no ASC, m.message_id ASC;
+  PRINT status, has_more, next_before_id,
+    Rows[Rows.message_id, Rows.conversation_id, Rows.parent_id, Rows.sequence_no,
+         Rows.role_name, Rows.content_text, Rows.model_name, Rows.created_ms, Rows.updated_ms,
+         Rows.response_time_s, Rows.feedback_code, Rows.feedback_comment, Rows.response_kind,
+         Rows.answer_flag, Rows.sources_json] AS messages;
+}

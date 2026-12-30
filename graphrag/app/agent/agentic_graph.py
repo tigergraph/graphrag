@@ -29,6 +29,7 @@ from agent.agentic_executor import execute_plan, fit_for_trace, with_trace_note,
 from agent.agentic_planner import context_sections, plan_question, schema_summary
 from agent.agentic_synthesizer import _gather, has_context, synthesize, with_conversation
 from common.llm_services.base_llm import get_collected_usage
+from history.diagnostics import observe, trace_engine
 from common.py_schemas import GraphRAGResponse, Plan, PlanStep
 
 logger = logging.getLogger(__name__)
@@ -187,6 +188,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
     retrievers/structural tools, config, and the progress emitter).
     """
     emit = ctx.emit
+    trace_engine("planned")
 
     # Per-graph overrides for the agentic depth knobs.
     _cfg = ctx.graphrag_cfg or {}
@@ -214,6 +216,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
         "output": _plan_output(plan, question),
         "usage": _usage_since(_u0),
     })
+    observe("plan", agent_steps[-1]["duration_s"], kind="plan", usage=agent_steps[-1]["usage"])
     # Every plan must either retrieve or justify answering without retrieval
     # (its context_review). An incomplete plan gets one replan; if that
     # is incomplete too, the fallback plan retrieves.
@@ -231,6 +234,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
             "output": _plan_output(plan, question),
             "usage": _usage_since(_u0),
         })
+        observe("replan", agent_steps[-1]["duration_s"], kind="plan", usage=agent_steps[-1]["usage"])
         if not _retrieves(plan) and not _answer_only_is_justified(plan, question):
             logger.info("agentic: replan is incomplete too; using the fallback plan")
             plan = _search_plan(question)
@@ -240,6 +244,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
                 "output": _plan_output(plan, question),
                 "usage": {},
             })
+            observe("fallback_plan", 0, kind="plan")
 
     if plan.strategy:
         emit(plan.strategy)
@@ -287,6 +292,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
             "output": _plan_output(plan, question),
             "usage": _usage_since(_u0),
         })
+        observe("replan", agent_steps[-1]["duration_s"], kind="plan", usage=agent_steps[-1]["usage"])
 
     emit("Writing the answer")
     _u0 = len(get_collected_usage() or [])
@@ -309,6 +315,7 @@ def run_agentic(ctx, llm, question, conversation=None) -> GraphRAGResponse:
         },
         "usage": _usage_since(_u0),
     })
+    observe("answer", agent_steps[-1]["duration_s"], kind="answer", usage=agent_steps[-1]["usage"])
 
     # Rich per-step trace for the Trace Logs UI (durations + per-node usage).
     if resp.query_sources is None:

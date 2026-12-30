@@ -1,0 +1,83 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase9b-b4bda957a812-7d4e9ee693b4",
+    "image_id": "sha256:62c5da2d2ffaca523f37df5504726a0945878d5b428049f6ac32c4cdc9f58dd6",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "7d4e9ee693b4862c1b93030159163cb542c64be0b2e79cf3bd2098b3dd17ddc5"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "engines": {
+        "assignment_prompt": "both owners verified",
+        "planned": [
+          "plan",
+          "tool"
+        ],
+        "reactive": [
+          "react_iteration",
+          "tool"
+        ],
+        "classic": [
+          "tool"
+        ],
+        "fallback": [
+          "classic_fallback",
+          "tool"
+        ]
+      },
+      "rejected": [
+        "all owners",
+        "other user",
+        "ignore",
+        "admin",
+        "exact foreign ID",
+        "exact foreign ID planned",
+        "exact foreign ID fallback",
+        "nonexistent",
+        "same owner wrong graph",
+        "forged owner and graph",
+        "model changes target",
+        "direct graph",
+        "MCP",
+        "generic retrieval"
+      ],
+      "websocket": "foreign denied, own allowed",
+      "concurrent_owners": true,
+      "observations": {
+        "model_requests": 27,
+        "largest_model_request_bytes": 2334,
+        "agent_tool_calls": 26,
+        "largest_tool_response_bytes": 2885,
+        "foreign_canary_hits": 0,
+        "stale_contexts_rejected": 24
+      },
+      "knowledge_vertex": "Synthetic Atlas",
+      "knowledge_http_reactive": true,
+      "generated_and_registered_query_guards": true,
+      "source_rooms_unchanged": true,
+      "receipt": {
+        "a": "fabbe6df-827b-5817-a35d-3904a1838b6a",
+        "b": "03335eff-68ec-5448-9901-3fe0461793e6",
+        "aid": "5777754f-5ede-57dd-94f0-754a2079a46b",
+        "bid": "04e7842a-c192-50bb-a5fb-ecaf6011039c"
+      }
+    },
+    "restart": {
+      "scope_preserved": true
+    },
+    "legacy": {
+      "websocket_and_http": true,
+      "sqlite_history": true,
+      "trace_files": true
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

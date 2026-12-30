@@ -1,0 +1,72 @@
+{
+  "image": {
+    "tag": "graphrag-fork/graphrag:phase9a-after-b4bda957a812-25aa0a2b9f40",
+    "image_id": "sha256:14db8db515d8c01fc9a4c21f58f9c18ef1d5efb8df39eea51b6cc31a449139c9",
+    "base_image_id": "sha256:f35c194f6af5cd2a405db54a819575edf4ccffe0e7c4b5e94698c1b8d627008b",
+    "git_head": "b4bda957a812c1f27db0711c42328697fbef729c",
+    "source_sha256": "25aa0a2b9f4090df40b8801ce06b3efd5f0ea6153853de6b0370aa77a3c6f34c"
+  },
+  "frontend_build": {
+    "tag": "graphrag-fork/graphrag-ui:phase8-b4bda957a812-59f6d0ee2120",
+    "image_id": "sha256:2ed583f376b45ca27de704fc695fad1ed28d085cab06ca64c74261699b7aee8d",
+    "source_sha256": "59f6d0ee2120d36cf0698fdc5b68b9539bbfc38849ec258e3387f5bc750ad974"
+  },
+  "scenarios": {
+    "tigergraph": {
+      "engines": {
+        "classic": [
+          "entry",
+          "supportai",
+          "generate_answer"
+        ],
+        "planned": [
+          "plan",
+          "tool",
+          "answer"
+        ],
+        "reactive": [
+          "react_iteration",
+          "tool",
+          "tool",
+          "answer"
+        ]
+      },
+      "mutation_batches": 114,
+      "nonempty_journal_plans": 18,
+      "legacy_trace_json_files": 0,
+      "expired_trace_http_status": 404,
+      "truncated": {
+        "kept": 64,
+        "omitted": 8
+      },
+      "no_canaries_in_mutations_or_trace": true,
+      "verified": [
+        "owner plus superuser",
+        "readable answerless cancellation",
+        "failed trace",
+        "readback and ordered slash IDs",
+        "expired and deleted trace denial",
+        "safe progress and citations"
+      ],
+      "receipt": {
+        "answer_id": "81d21ac6-820c-5a0e-8779-6dd8ac726c76",
+        "interrupted_question": "b292d755-ab47-519a-a096-4d7fabe2ec39",
+        "interrupted_conversation": "481a3fa5-615d-5c37-b370-4484c5d81b3a",
+        "interrupted_key": "1af75c77-a1c2-4840-879c-05a85e35e7f8"
+      }
+    },
+    "restart": {
+      "recovered_finish_steps": 3,
+      "interrupted_trace_via_question_id": true,
+      "legacy_trace_json_files": 0
+    },
+    "legacy": {
+      "legacy_trace_endpoint": true,
+      "legacy_trace_json_files": 1,
+      "sqlite_messages": 2
+    }
+  },
+  "tigergraph_sqlite_unchanged": true,
+  "legacy_sqlite_changed": true,
+  "existing_container_ids_and_start_times_unchanged": true
+}

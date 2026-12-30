@@ -163,6 +163,9 @@ def ensure_libraries_installed(specs) -> None:
     Idempotent within a process and best-effort — a failed install is logged,
     not raised, so one bad addon can't block startup or chat.
     """
+    # Tarball installs can execute code with the backend's filesystem access.
+    if os.getenv("HISTORY_BACKEND", "legacy") != "legacy":
+        return
     for spec in specs or []:
         transport = getattr(spec, "transport", None)
         path = getattr(spec, "path", None)

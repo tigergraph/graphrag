@@ -31,6 +31,8 @@ from pydantic import BaseModel, Field
 from agent.Q import Q, DONE
 from agent.agentic_graph import run_agentic
 from agent.agentic_react import run_react
+from agent.agentic_executor import _usage_since
+from history.diagnostics import observe, private_trace_enabled, trace_engine
 from tools import GenerateCypher, GenerateFunction, MapQuestionToSchema
 from tools.graphrag_tools import GraphRAGToolContext
 
@@ -83,7 +85,10 @@ def _triage_question(llm, question, convo):
             _Triage, caller_name="agentic_triage",
         )
     except Exception as exc:
-        logger.warning(f"agentic triage skipped ({exc}); proceeding with retrieval")
+        if private_trace_enabled():
+            logger.warning("Agentic triage failed, proceeding with retrieval")
+        else:
+            logger.warning(f"agentic triage skipped ({exc}); proceeding with retrieval")
         return None
 
 
@@ -160,7 +165,12 @@ class AgenticAgent:
             # assistant itself directly, before any schema read, MCP discovery,
             # or retrieval. Only short-circuits when the model is confident no
             # knowledge-graph lookup is needed AND produced an answer.
+            trace_engine("triage")
+            triage_started = time.perf_counter()
             triage = _triage_question(self.llm, question, convo)
+            if private_trace_enabled():
+                observe("triage", time.perf_counter() - triage_started, kind="model",
+                        usage=_usage_since(0), ok=triage is not None)
             if triage is not None and not triage.needs_retrieval and triage.answer.strip():
                 self.emit_progress(DONE)
                 LogWriter.info(
@@ -249,11 +259,15 @@ class AgenticAgent:
                 )
                 if not _looks_like_no_tool_support(run_exc):
                     raise
-                logger.warning(
-                    f"request_id={req_id_cv.get()} agentic run hit a tool-calling "
-                    f"failure ({str(run_exc)[:200]}); disabling Agentic for this "
-                    "model and falling back to the classic engine"
-                )
+                if private_trace_enabled():
+                    observe("classic_fallback", 0)
+                    logger.warning("Agentic tool support unavailable, using Classic")
+                else:
+                    logger.warning(
+                        f"request_id={req_id_cv.get()} agentic run hit a tool-calling "
+                        f"failure ({str(run_exc)[:200]}); disabling Agentic for this "
+                        "model and falling back to the classic engine"
+                    )
                 mark_tool_calling_unsupported(self.llm.config)
                 from agent.agent import make_agent
                 classic = make_agent(
@@ -288,7 +302,8 @@ class AgenticAgent:
             metrics.llm_query_error_total.labels(self.model_name).inc()
             LogWriter.error(f"request_id={req_id_cv.get()} FAILURE agentic question_for_agent")
             import traceback
-            traceback.print_exc()
+            if not private_trace_enabled():
+                traceback.print_exc()
             raise e
         finally:
             self.emit_progress(DONE)

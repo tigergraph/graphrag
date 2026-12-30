@@ -134,6 +134,9 @@ class FindExistingQuery(BaseTool):
             target_edge_attributes (Dict[str, List[str]]):
                 The dictionary of edge attributes the question mentions, in the form {"edge_type": ["attr1", "attr2"]}
         """
+        from history.knowledge import private_mode
+        if private_mode():
+            raise ToolException("Registered queries are unavailable to this agent")
         LogWriter.info(f"request_id={req_id_cv.get()} ENTRY FindExistingQuery._run()")
 
         if target_vertex_types == [] and target_edge_types == []:
